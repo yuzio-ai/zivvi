@@ -10,13 +10,15 @@
 
 | 区域 | 定稿规则 |
 | --- | --- |
-| 顶部 Header | 左侧展示 SF Symbol 与审批类型（「执行命令」/「修改文件」），右侧固定 `◷ MM:SS` 等宽倒计时（`caption` Regular，常态 `secondaryText`，最后 30 秒切换 `warningText`，无闪烁或呼吸动画）。弹窗打开期间发生超时时，切换为「已超时」警示态，保持上下文只读可见。 |
-| 操作意图（Intent） | 作为唯一视觉主标题（`title2` Semibold，允许自然换行，不与倒计时争抢宽度）。优先取 `toolSummary` / `summary`，两者皆空且 `request.title` 不与下方命令/文件路径重复时使用 `request.title`，否则回退到「执行 Shell 命令」或「修改文件」。移除主界面的「授权使用 `<tool>` 执行 `<kind>` 操作？」说明行。 |
-| 目标路径（Target） | 移除「会话目录」「目标文件」「涉及文件」文字前缀及灰色胶囊底色，改用文件夹/文件图标与无底色文字；支持文本选择、悬停 `.help` 完整绝对路径提示及复制完整绝对路径。命令审批在工作目录与会话目录不一致时显式展示实际执行目录，并按需列出涉及文件；修改文件按文件分组两级展示（项目内目录次级色 + 文件名 `.callout` Medium 主色；项目外保留绝对路径），超长路径自然换行。 |
-| 命令（Shell） | 容器采用 `ZivviTheme.mutedSurface` + `8 pt` 圆角（提高对比度下保留 `1 pt` `border` 描边），移除标题栏分割线。左侧保留轻量 `Shell` 标识，右侧常显默认开启的自动换行开关与复制完整原始命令按钮；正文沿用与对话区一致的系统等宽纯文本，禁止省略号截断，超长内部滚动。 |
-| 编辑差异（File Diff） | 按文件分组展示 Unified Diff。容器采用无边框 `mutedSurface` + `8 pt` 圆角（提高对比度保留描边），顶部栏左侧显示 `Diff`，右侧显示 `+N −M` 等宽统计及复制完整 Unified Diff 文本按钮。内容使用 `ToolEditDiff` 逐行差异（低饱和度行背景 + 正常 `primaryText` 代码文字 + 语义色 `−`/`+` 标识 + 成对增删行的行内字符级差异背景 + 行尾换行变化标注），无真实行号时不虚构行号，移除逐行分割线，超长支持内部垂直与横向滚动。 |
+| 顶部 Header | 左侧展示线性功能图标与审批类型（「执行命令」/「修改文件」），使用[图标规范中的 Lightning 映射](../ICONOGRAPHY.md#2-两类资产与使用优先级)。右侧固定 `◷ MM:SS` 等宽倒计时（`caption` Regular，常态 `secondaryText`，最后 30 秒切换 `warningText`，无闪烁或呼吸动画）。弹窗打开期间发生超时时，切换为「已超时」警示态，禁用允许并保留只读详情。 |
+| 操作意图（Intent） | 作为唯一视觉主标题（`title2` Semibold），自然换行，禁止单行截断，预留倒计时宽度。优先取 `toolSummary` / `summary`，两者皆空且 `request.title` 不与下方命令/文件路径重复时使用 `request.title`，否则回退到「执行 Shell 命令」或「修改文件」。移除主界面的「授权使用 `<tool>` 执行 `<kind>` 操作？」说明行。 |
+| 目标路径（Target） | 移除「会话目录」「目标文件」「涉及文件」文字前缀及灰色胶囊底色，改用文件夹/文件图标与无底色文字。支持文本选择、悬停 `.help` 完整绝对路径提示及复制完整绝对路径。命令审批展示执行目录及请求提供的涉及文件。工作目录与会话目录不一致时显式展示实际执行目录。修改文件按文件分组两级展示（项目内目录次级色 + 文件名 `.callout` Medium 主色，项目外保留绝对路径），超长路径自然换行。 |
+| 命令（Shell） | 左侧保留轻量 `Shell` 标识，右侧常显默认开启的自动换行开关与复制完整原始命令按钮。正文沿用与对话区一致的系统等宽纯文本，禁止省略号截断，超长内部滚动。 |
+| 编辑差异（File Diff） | 按文件分组展示 Unified Diff。顶部栏左侧显示 `Diff`，右侧显示 `+N −M` 等宽统计及复制完整 Unified Diff 文本按钮。内容使用 `ToolEditDiff` 逐行差异（低饱和度行背景 + 正常 `primaryText` 代码文字 + 语义色 `−`/`+` 标识 + 成对增删行的行内字符级差异背景 + 行尾换行变化标注），无真实行号时不虚构行号，移除逐行分割线，超长支持内部垂直与横向滚动。 |
 | 技术详情（Disclosure） | 默认折叠，标题统一为「技术详情」（复用 `FlatDisclosureStyle` 与 `FlatDisclosureChevron`），整行可点击并在折叠态保留悬停/焦点复制 JSON 按钮；展开/收起使用 `180 ms` 过渡（遵循「减少动态效果」）。展开后不套额外卡片，直接平铺 `Tool`、`Action`、`会话目录`、`执行超时`（如有）及语法高亮的 `JSON`（保留换行开关与复制）。 |
 | 操作区（Footer） | 上方以 `subtleDivider` 分隔，右对齐原生控件尺寸按钮。标准二元选项呈现「拒绝」（绑定 `.cancelAction` / Esc）与「允许本次」（沿用 `FlatControlButtonStyle(.prominent)` 中性强调，不绑定 `.defaultAction`，避免输入时误触 Return 授权）；多选项平铺展示请求提供的选项。超时态仅展示「关闭」（Esc）。 |
+
+Shell 与 File Diff 共用 `ZivviTheme.mutedSurface` 和 `8 pt` 圆角。常规对比度下无边框及标题栏分割线。提高对比度时保留 `1 pt` 的 `ZivviTheme.border` 描边。
 
 ## 路径与复制
 
@@ -33,8 +35,8 @@
 
 ## 尺寸与组件
 
-- 命令与文件编辑弹窗沿用 `640 pt`（常规）与 `700 pt`（长命令行/长路径）宽度档；工作台较窄时，宽度上限为可用宽度减去两侧各 `24 pt`。弹窗高度跟随内容，上限为 `min(可用高度 × 80%, 可用高度 - 48 pt)`，达到上限后正文内部滚动，底部操作区保持可见。 [ApprovalSheetLayout](../../../Zivvi/Features/Composer/InteractionView.swift) · [UnifiedApprovalSheet](../../../Zivvi/Features/Composer/UnifiedApprovalSheet.swift)
-- 间距沿用 `ZivviSpacing`（`dialogSectionGap = 16 pt`、`dialogItemGap = 8 pt`、`dialogLabelGap = 4 pt`、`contentInset = 12 pt`），字号沿用四档 `ZivviTypography`。颜色使用 `pageBackground`、`mutedSurface`、`primaryText`、`secondaryText`、`subtleDivider`、`warningText`、`diffAddition` 与 `diffDeletion`。 [设计令牌](../../../DESIGN_TOKEN.md) · [主题](../../../Zivvi/DesignSystem/ZivviTheme.swift)
+- 命令与文件编辑弹窗沿用 `640 pt`（常规）与 `700 pt`（长命令行/长路径）宽度档。工作台较窄时，宽度上限为可用宽度减去两侧各 `24 pt`。短内容时弹窗紧致收缩，高度上限为 `min(可用高度 × 80%, 可用高度 - 48 pt)`，达到上限后正文内部滚动，底部操作区保持可见。 [ApprovalSheetLayout](../../../Zivvi/Features/Composer/InteractionView.swift) · [UnifiedApprovalSheet](../../../Zivvi/Features/Composer/UnifiedApprovalSheet.swift)
+- 间距沿用 `ZivviSpacing` 的 `dialogSectionGap`、`dialogItemGap`、`dialogLabelGap` 和 `contentInset`，字号沿用四档 `ZivviTypography`。颜色使用 `pageBackground`、`mutedSurface`、`primaryText`、`secondaryText`、`subtleDivider`、`warningText`、`diffAddition` 与 `diffDeletion`。 [对话框间距](../../../DESIGN_TOKEN.md#对话框间距) · [主题](../../../Zivvi/DesignSystem/ZivviTheme.swift)
 - 展开行复用 `FlatDisclosureStyle`，底部与工具栏按钮沿用 `FlatControlButtonStyle`。 [展开控件](../../../Zivvi/DesignSystem/FlatDisclosureStyle.swift) · [按钮样式](../../../Zivvi/DesignSystem/FlatControlButtonStyle.swift)
 
 <details>

@@ -88,15 +88,15 @@ Scripts/run-isolated-verify.sh --scheme Zivvi --action test \
   --only-testing ZivviTests/Workbench20Tests/testAntigravityQuotaParsingAndMultiPeriodLowestMetric
 ```
 
-合成 ACP 集成验证可运行 `Scripts/run-isolated-verify.sh --tool acp-compat-probe -- --suite fake`。更多用法见 [验证工具说明](Verification/README.md)。开发诊断可用 `--state-dir` 指向独立的工作区存储目录。
+合成 ACP 集成验证可运行 `Scripts/run-isolated-verify.sh --tool acp-compat-probe -- --suite fake`。更多用法见[验证工具说明](Verification/README.md)及[诊断隔离配置](Verification/README.md#隔离验证操作)。
 
 ## 设计与报告
 
-- [产品与架构设计](DESIGN.md) · [设计令牌](DESIGN_TOKEN.md) · [应用图标](docs/design/app-icon/README.md) · [第三方资源声明](THIRD-PARTY-NOTICES.md)
-- [工作台 2.0 布局](DESIGN_TOKEN.md#工作台-20-布局与功能组件尺寸) · [项目文件与编辑区](docs/design/project-file-preview.md#工作台-20) · [账户额度](docs/design/antigravity-quota.md)
-- [会话详情](docs/design/session-detail-ui-v5.md) · [运行时间线](docs/design/session-run-timeline.md) · [输入区](docs/design/composer-send-mode-placement.md) · [设置](docs/design/settings-organization.md) · [确认弹窗](docs/design/confirmation-dialogs.md)
+- [UI/UX 设计与专项规格](DESIGN.md) · [设计令牌](DESIGN_TOKEN.md) · [软件架构与技术契约](ARCHITECTURE.md)
+- [应用图标](docs/design/app-icon/README.md) · [第三方资源声明](THIRD-PARTY-NOTICES.md)
 
 ### 历史验收报告
 
+- [初版设计及历史阶段规划](docs/history/initial-design-2026-11-18.md) · [设计系统候选验收 · 2026-11-26](docs/reports/design-system-20261126.md)
 - [Pi 协议与进程监督](docs/reports/pi-rpc-compatibility/SUPERVISION.md) · [运行时集成](docs/reports/runtime-integration/REPORT.md) · [工作台恢复](docs/reports/workspace-recovery/REPORT.md)
 - [原生交互](docs/reports/interaction-performance/REPORT.md) · [性能验收](docs/reports/interaction-performance/PERFORMANCE.md) · [领域投影基线](docs/reports/runtime-integration/PERFORMANCE.md)

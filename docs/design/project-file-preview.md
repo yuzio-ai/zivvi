@@ -7,7 +7,7 @@
 - 编辑区显示路径并提供复制。文本显示行号并可编辑和保存，Markdown 默认使用格式预览，可切换到编辑模式。文件刷新与外部打开均由编辑区提供。未保存的文件遇到外部修改时显示冲突处理入口。
 - 会话内文件链接可打开编辑区对应文件。有行号的链接直接打开源码。交接文件按交接记录的工作目录和路径校验。
 
-[项目文件树](../../Zivvi/Features/Sessions/ProjectNavigatorFilesView.swift) · [编辑区](../../Zivvi/Features/Workbench/WorkbenchEditorArea.swift) · [Markdown 排版](markdown-rendering/typography-profiles.md) · [布局与尺寸](../../DESIGN_TOKEN.md#工作台-20-布局与功能组件尺寸)
+[项目文件树](../../Zivvi/Features/Sessions/ProjectNavigatorFilesView.swift) · [编辑区](../../Zivvi/Features/Workbench/WorkbenchEditorArea.swift) · [Markdown 排版](markdown-rendering/typography-profiles.md) · [布局与尺寸](../../DESIGN_TOKEN.md#工作台-20-布局与功能组件尺寸) · [文件访问与保存契约](../../ARCHITECTURE.md#执行权限与本地服务)
 
 ## 旧版会话文件面板
 

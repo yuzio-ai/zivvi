@@ -41,3 +41,30 @@ Scripts/run-isolated-verify.sh --tool acp-compat-probe -- --suite real --command
 | `fake` | 基于 `Verification/Fixtures/fake-acp.py` 回归握手、版本不兼容、流式回合、工具与 Diff 映射、权限审批/取消、取消中断、`session/load` 回放与监督清理 | 无 |
 | `local` | 针对本机真实 ACP v1 Agent（默认 `agy acp`）执行无推理 `initialize` / `session/new` / 能力与模式/模型字段探测及监督退出清洁度检查 | 无 |
 | `real` | 显式授权后的真实模型对话、工具执行、权限交互、取消与恢复验证 | 有 |
+
+## 隔离验证操作
+
+本节适用于工程验证和已获授权的原生验收，执行边界见[项目规范](../AGENTS.md#构建与验证)。
+
+[隔离脚本](../Scripts/run-isolated-verify.sh)默认使用当前工作区快照，将源码、DerivedData、结果包和夹具收拢在单一临时目录。用 `--archive` 或 `--source-dir` 指定其他源码，按需传入 `--patch` 和 `--overlay`。正常退出时默认清理。收到 `SIGINT` 或 `SIGTERM` 时先终止当前验证进程组，再清理。
+
+编译和测试用 `--scheme` / `--action`。首个失败即停止并返回该次 `xcodebuild` 的退出码。集成验证使用 `--tool`，工具参数放在 `--` 之后。用 `-- <command...>` 运行自定义命令，构建使用 `ZIVVI_DERIVED_DATA`。脚本保留自定义命令的失败退出码。验证命令成功后，证据导出或清理失败仍会使脚本以非零状态退出。完整参数见脚本的 `--help`。
+
+需要增量构建或保留本地调试 App 时，复用仓库根目录下的 `build/`，传入 `-derivedDataPath build`。`build/` 和 `.verification-runs/` 均已被 Git 忽略。
+
+按[项目规范](../AGENTS.md#构建与验证)为诊断 App 使用独立 Bundle Identifier 与隔离目录。通过启动参数 `--state-dir <dir>` 或内嵌 `DiagnosticsConfiguration.json` 的 `--state-dir` 键指定临时工作台目录。启动参数优先。 [配置读取](../Zivvi/App/AppSettings.swift)
+
+## 证据与清理
+
+- 用 `--evidence-dir` 指定本次运行的新目录。脚本在证据完整复制后发布目录。只保留交付、复核或排查所需的摘要、必要日志片段和截图。交接证据放入对应的 `.yuzio/cohestra/handoffs/<task>/`，其他本地证据可放入 `.verification-runs/`。正式文档与交付物引用导出后的路径。
+- 内置和自定义结果包均需显式传入 `--save-xcresult`，通过 Xcode 的引用对象检查后才导出。取消时跳过结果包。重跑后及时清理被替代且没有证据引用的结果包、日志和夹具。
+- 导出必要证据后，删除本任务的临时构建目录、导出的 `.app` 和无需保留的运行输出。共享 `build/` 的清理时机与并行保护按[项目规范](../AGENTS.md#构建与验证)执行。验证过程中启动过临时路径或非标准目录里的 `Zivvi.app` 时，删除前须从 LaunchServices 注销（`lsregister -u <app-path>`），也可在删除后清理失效注册，避免系统「打开」和 Spotlight 保留重复图标。
+- 因阻塞确需保留现场时才使用 `--keep-on-failure`，交付时注明保留路径、原因和清理条件。
+
+### 手动隔离
+
+无法使用包装脚本时，按以下方式手动隔离。
+
+1. 用 `mktemp -d "${TMPDIR:-/tmp}/zivvi-<task>-XXXXXX"` 创建单一根目录并保存到 `SANDBOX_DIR`。将临时源码、DerivedData、App、夹具、日志和测试结果放在该目录内。
+2. 用 `trap 'rm -rf "$SANDBOX_DIR"' EXIT` 绑定退出清理。退出前按本节规则导出证据。
+3. 交付前确认临时目录及其中的 `Zivvi.app` 已删除。若启动过临时 App，按本节规则处理 LaunchServices 注册。

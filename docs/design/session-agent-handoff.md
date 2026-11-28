@@ -6,7 +6,7 @@
 
 会话接力（handoff）是 **Zivvi 编排层的执行权转移**。用户决定何时换 Agent。Zivvi 保存对话顺序和交接内容，目标 Agent 在同一工作目录创建独立的运行时会话。下一条消息由目标 Agent 执行，结果追加到原对话。原 Agent 的历史、事件和运行时标识仍归原会话段。
 
-接力与现有编排路线的关系见 [总体设计 §5.2–5.3](../../DESIGN.md)。模型切换调整当前 Agent 的配置。委派建立有返回路径的父子任务，父 Agent 可在收到结果后继续。接力在同一条对话中顺序交棒，用户仍可浏览每段的执行记录。首版交付手动接力，自动路由、故障自动换 Agent、Agent 主动发起接力和并行协作留待后续设计。
+接力属于[现行会话编排](../../ARCHITECTURE.md#交接存储与恢复)。模型切换调整当前 Agent 的配置。接力在同一条对话中顺序交棒，用户仍可浏览每段的执行记录。早期委派方案设想建立有返回路径的父子任务，父 Agent 可在收到结果后继续。首版交付手动接力，自动路由、故障自动换 Agent、Agent 主动发起接力和并行协作留待后续设计。 [委派历史方案 §5.3](../../docs/history/initial-design-2026-11-18.md#53-基于-pi-的并行调度与-subagent-编排phase-2)
 
 ACP v1 的 `session/new` 创建新会话，`session/load` 恢复原 Agent 持有的会话。Zivvi 用新会话加首条 prompt 实现跨 Agent 延续。目标 Agent 能看到交接内容和用户选入的摘录。模型内部上下文、未公开推理、工具进程和旧审批回执仍留在各自的执行边界内。 [ACP 会话管理](https://agentclientprotocol.com/protocol/v1/session-setup) · [ACP 消息轮次](https://agentclientprotocol.com/protocol/v1/prompt-turn)
 
@@ -88,7 +88,7 @@ ACP 目标首条提交会一并保存启动实例的清理标识。Zivvi 异常�
 | 3 | ACP 首条提交装配，复用附件和授权路径 | 合成夹具捕获新会话收到的完整请求，核对目标配置、目录、交接范围和后续消息 |
 | 4 | `ModelConfigurationPanel`、`ComposerView`、Workbench 装配、时间线投影和本地化 | 正常输入入口完成预览、切换、恢复和再次接力。侧栏归属、焦点、读取位置及现有模型切换通过回归 |
 
-文档随实施同步 [模型选择器设计](session-model-picker.md)、[时间线设计](session-run-timeline.md) 和 [总体设计的架构与历史部分](../../DESIGN.md)。核对项目删除、历史导入、应用重启、冷启动恢复、快捷键入口和设置默认值的相关调用方。
+文档随实施同步 [模型选择器设计](session-model-picker.md)、[时间线设计](session-run-timeline.md) 和[现行软件架构](../../ARCHITECTURE.md#交接存储与恢复)。核对项目删除、历史导入、应用重启、冷启动恢复、快捷键入口和设置默认值的相关调用方。
 
 建议单实现者负责跨层契约与固定候选，独立 reviewer 核对旧数据迁移、写入顺序、生产发送入口及迟到事件。涉及数据丢失、错误 Agent 执行、重复发送、权限继承或无法恢复的发现阻止验收。作者整改后由原 reviewer 复查现场及相邻失败路径。
 

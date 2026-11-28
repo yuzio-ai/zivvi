@@ -1,0 +1,67 @@
+# Zivvi 软件架构
+
+Zivvi 负责项目、会话、状态编排及用户交互。接入的本地 ACP Agent 负责其会话内的模型推理与工具执行，模型请求由 Agent 交给其配置的服务。工作台采用 SwiftUI 和 AppKit 原生实现，当前路径直接连接本地 Agent 进程。使用与配置见 [README](README.md)，界面约定见 [UI/UX 设计](DESIGN.md)。
+
+## 模块与装配
+
+下表列出 [Xcode 工程](Zivvi.xcodeproj/project.pbxproj)中主应用及其随附模块的职责与直接仓库内 target 依赖。
+
+| Target | 职责 | 直接依赖 |
+| --- | --- | --- |
+| `Zivvi` | App 装配、Features、DesignSystem、本地服务、资源与诊断 | `AgentRuntimeCore`、`OrchestrationCore`、`WorkspacePersistence`、`ACPRuntimeAdapter`、`ProcessSupervision`、`CProcessInspection`、`zivvi-supervisor` |
+| [AgentRuntimeCore](Modules/AgentRuntimeCore/) | 中立运行时接口、领域事件、能力、历史模型及 FakeRuntime | — |
+| [OrchestrationCore](Modules/OrchestrationCore/) | 工作台和会话控制、草稿、接力及时间线投影 | `AgentRuntimeCore` |
+| [WorkspacePersistence](Modules/WorkspacePersistence/) | 使用 SwiftData 实现工作台存储接口 | `OrchestrationCore` |
+| [ACPRuntimeAdapter](Modules/ACPRuntimeAdapter/) | ACP 能力协商、连接池、请求与领域事件映射、历史回放和客户端服务 | `AgentRuntimeCore`、`ProcessSupervision` |
+| [ProcessSupervision](Modules/ProcessSupervision/) | JSON-RPC stdio 传输、进程身份和受管进程清理 | `CProcessInspection` |
+| [zivvi-supervisor](ZivviSupervisor/) | 内嵌的独立监督进程，监护受管进程组 | `ProcessSupervision`、`CProcessInspection` |
+| [CProcessInspection](Modules/CProcessInspection/) | Darwin 进程身份检查 | — |
+
+[AppSettings.bootstrap](Zivvi/App/AppSettings.swift) 组装存储、`WorkspaceController`、运行时工厂与应用级 ACP 连接池。App target 的链接依赖和 Features 层的源码约束分别适用。Features 层边界见 [项目规范](AGENTS.md#工程入口与代码位置)。界面消费领域及编排状态，适配器处理后端协议差异。接入新 Runtime 时按其会话、权限和能力语义核对接口及受影响界面。
+
+## 状态所有权
+
+| 对象 | 所有权与标识 |
+| --- | --- |
+| 项目和工作目录 | `ProjectRecord` 的稳定 ID 标识项目。用户可重新定位目录，同名目录不会自动合并。会话可使用项目工作区或显式选定的 Worktree，恢复和执行按会话绑定的实际目录核对。未绑定会话可换目录并保留草稿。已绑定会话换目录时在目标目录新建会话并带上草稿及附件。已绑定的 Worktree 不可用时提示原因，阻止执行并保留原绑定。 |
+| 本地对话 | `WorkspaceController` 按本地会话 ID 管理项目归属、活动段、草稿和持久化编辑。`SessionController` 管理单个会话的连接、轮次、交互、送达和对话投影。查看对象和执行对象可以不同。 |
+| 运行时会话和交接段 | 本地段 ID 标识各段，工作台按段记录保存顺序。本地索引以 `projectID + runtimeID + runtimeSessionID` 核对活跃段和冻结段的来源身份。传输中的执行、审批及事件归属按连接实例、后端 `sessionId`、请求和工具调用标识核对。冻结段保留原来源，活动段的后端执行历史归对应 Agent。 |
+| 提交和轮次 | 点击发送时固定提交内容与模式，连接期间的新编辑仍是草稿。提交记录的本地 ID 用于核对送达，轮次投影表达运行结果。运行时接受提交与轮次完成分别判断。 |
+
+启动、发送、关闭和接力等关键控制操作按会话协调。停止和审批回复各有状态约束，运行期间可以继续编辑草稿。不同手动会话可并行，同目录会话可看到彼此写入的文件。工具改动归属依据已记录的轮次与来源，当前 Git 状态单独呈现，归属不全时标记覆盖范围。 [状态模型](Modules/OrchestrationCore/WorkspaceModels.swift) · [会话控制](Modules/OrchestrationCore/SessionController.swift) · [改动归属](docs/design/session-switch-presentation.md)
+
+## ACP 连接与会话
+
+[连接与多会话契约](docs/design/acp-shared-connection.md)维护启动配置维度、预连接、握手能力、独立进程回退、认证、重连、历史及 `session/close` 的详细规则。预连接只启动和握手。新会话需要已启用的 Agent。已有会话保留原绑定，Agent 不可用时提示用户处理。运行时能力按具体 Agent 和连接启用。`RuntimeCapability` 包含测试运行时可实现的通用能力，当前 ACP 适配器未提供 `queuedPrompts`。 [运行时接口](Modules/AgentRuntimeCore/Runtime.swift) · [连接池](Modules/ACPRuntimeAdapter/ACPConnectionPool.swift) · [运行控制](docs/design/session-run-timeline.md#运行控制)
+
+共享传输按 `sessionId` 分发会话事件，并按 JSON-RPC 请求 ID 关联响应和取消。早到事件有界暂存并在确认会话归属后交付。历史回放、迟到事件与实时执行按会话、实例及读取代际核对。普通停止请求取消当前轮，终态按原轮次结果确认。关闭指定会话以及终止整个受管连接各有独立的生命周期。未确认进程清理时，受影响的执行入口继续阻塞。 [事件路由](Modules/ACPRuntimeAdapter/ACPSharedHost.swift) · [传输与清理](Modules/ProcessSupervision/JSONRPCProcess.swift)
+
+JSON-RPC 使用按 LF 分帧的 stdout，stderr 独立用于诊断。接收有界并施加反压，写入应用 `F_SETNOSIGPIPE`。请求、启动和关闭采用有界等待。连接关闭时结束未决请求，状态修改结果未知时需要核对，避免自动重试。监督器用实例标记、已观测谱系与进程身份确认受管对象，按需升级终止信号。受管清理确认只说明进程生命周期结果。 [传输实现](Modules/ProcessSupervision/JSONRPCProcess.swift) · [监督实现](ZivviSupervisor/SupervisedProcess.swift)
+
+## 交接、存储与恢复
+
+用户手动接力时，Zivvi 在同一对话中冻结旧段并设置下一段 Agent。目标 Agent 在原工作目录创建独立运行时会话，首条实际发送按用户确认携带交接资料。选择「不携带历史」时只发用户原文及本轮附件。模型切换使用当前 Agent，接力转移下一段执行权。历史归属、有限上下文、切换顺序和失败恢复以[会话接力契约](docs/design/session-agent-handoff.md#3-历史归属与存储)及其[切换事务](docs/design/session-agent-handoff.md#5-切换事务与恢复)为准。自动委派及 Rust Mini Agent 的旧规划见[历史基线](docs/history/initial-design-2026-11-18.md)。
+
+[SwiftDataWorkspaceStore](Modules/WorkspacePersistence/SwiftDataWorkspaceStore.swift) 通过 actor 读写单个版本化元数据快照。只传递中立数据，关闭 SwiftData 自动保存及 CloudKit。revision 防止旧写入覆盖新状态。冻结历史按段存放在独立目录，先写内容再提交引用，成功提交后才回收无引用段。活动段按 Agent 能力回放，本地尾部缓存提供有限的只读内容。缓存与后端执行历史各有自己的覆盖范围。
+
+普通编辑约 250 ms 合并保存。发送前须保存关联标识与提交意图，写入失败时保留内存草稿并阻止新任务。工作台存储读取失败时阻止执行并保留原数据库，禁止自动重建或覆盖。崩溃或重启后恢复可确认的历史与已保存草稿。未决提交保留为待核对，等待可确认的回执、历史关联或用户处置。相同文本不能单独作为执行证据。恢复过程禁止自动重启推理、重发未知提交或执行旧队列。持久化格式变更须验证旧草稿、关联标识及稳定 ID 的迁移。 [工作台读写与发送](Modules/OrchestrationCore/WorkspaceController.swift) · [重试与确认](docs/design/session-run-timeline.md#失败后重试)
+
+启动时按当前段的后端标识移除内置 Pi 会话索引及其草稿，清理内置 Pi 专用环境配置与模型偏好。原 JSONL 保留在原位置，当前绑定 ACP 的会话保留已有冻结段。原应用支持路径兼容和数据位置见 [本地数据与恢复](README.md#本地数据与恢复)。
+
+## 执行权限与本地服务
+
+- Agent 负责认证。客户端文件读写与终端能力按 Agent 配置，默认关闭。启用后，会话的[客户端服务](Modules/ACPRuntimeAdapter/ACPClientServices.swift)按能力和请求归属处理。文件访问限于会话目录，写入受保护的项目配置或执行入口须经确认。终端启动时校验工作目录，命令按当前 macOS 用户权限运行。工作台的权限响应只适用于该次请求和执行实例，失效的请求不能再次授权。后端执行侧约束须按实际 Agent 验证。 [文件访问边界](Modules/ACPRuntimeAdapter/ACPProjectFiles.swift) · [审批协议与验收](docs/design/tool-approval-dialog/README.md#实施与验收)
+- 受管范围限于可核对身份的同用户进程。当前 App target 禁用了 App Sandbox。App Sandbox、不同签名及公开分发环境需要各自复验。浏览历史不触发推理，也不授权执行。 [工程设置](Zivvi.xcodeproj/project.pbxproj) · [初版监督验收边界](docs/reports/pi-rpc-compatibility/SUPERVISION.md)
+- 禁止在会话、草稿或日志中保存明文密钥。诊断日志须默认过滤 API Key、Authorization Header 等敏感信息，与用户主动查看的会话历史分开，禁止直接记录完整 Prompt、草稿或工具输出。日志脱敏的全路径覆盖仍待核对。工程证据按[项目验证规则](AGENTS.md#构建与验证)留存。
+- [项目文件读写](Zivvi/Services/ProjectFilesReader.swift)校验项目根目录、打开目标和保存 revision。保存遇到外部变更时走冲突处理。对应界面见[项目文件与编辑区](docs/design/project-file-preview.md#工作台-20)。
+- 自动会话标题按确认接收的首条正文触发，认证、回退和工具边界见[常用设置](README.md#常用设置)。[账户额度读取](docs/design/antigravity-quota.md#读取与更新)与会话用量分开。会话内的累计 Token、估算费用和上下文占用分别表达，缺失的数据按未知或不可用处理。
+
+## 投影与验证
+
+协议事件按身份和接收顺序处理。界面可合并更新，影响状态的事件仍需保留。会话投影、Markdown 解析和原生渲染分开管理，长历史按需加载，缓存有界。流式显示和交互验收见 [Markdown 排版](docs/design/markdown-rendering/typography-profiles.md#phase-3--流式与性能)及 [UI/UX 设计](DESIGN.md#视觉与交互验收)。
+
+[工程验证](Verification/README.md)提供逻辑用例、FakeRuntime 投影基线和合成 ACP 探针。涉及具体 Agent 的兼容结论应记录后端版本、协议版本与通过场景。涉及原生交互和性能的结论按实际候选及测量条件记录。历史证据和阶段范围见 [README](README.md#历史验收报告)及[初版设计](docs/history/initial-design-2026-11-18.md)。
+
+### 历史契约待核对
+
+初版要求首次激活未知仓库前展示工作目录与实际执行权限风险。当前源码审查确认了目录与客户端权限校验，首次执行提示的实现及适用范围仍待核对。 [初版安全约定](docs/history/initial-design-2026-11-18.md#73-认证日志与风险呈现)

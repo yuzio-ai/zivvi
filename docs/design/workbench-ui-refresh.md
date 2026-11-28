@@ -2,7 +2,7 @@
 
 **设计已确认** · 2026-11-18 · 适用于 Phase 2 开始前的单任务工作台。
 
-本文保留 Phase 2 前的分区和布局基线。现行停止、会话状态、工具折叠及轮次摘要采用[会话运行控制与时间线](session-run-timeline.md)。
+本文保留 Phase 2 前的分区和布局基线以及[长历史已知问题](#已知问题)。现行布局见[工作台 2.0](../../DESIGN.md#现行工作台决策)，停止、会话状态、工具折叠及轮次摘要采用[会话运行控制与时间线](session-run-timeline.md)。
 
 [已选视觉稿 v1](workbench-ui-refresh-v1.png) 使用「查看 Native A 的历史，同时 Native B 正在执行」的示例。可执行条件、模型信息和快捷键以现有工作台规则为准。
 
@@ -101,6 +101,6 @@
 
 ## 项目依据
 
-- [产品设计 §4 · 信息架构与交互](../../DESIGN.md#4-信息架构与交互)
+- [初版设计 §4 · 信息架构与交互](../history/initial-design-2026-11-18.md#4-信息架构与交互)
 - [工作台装配](../../Zivvi/Features/Workbench/WorkbenchView.swift) · [对话渲染](../../Zivvi/Features/Transcript/NativeTranscript.swift) · [消息输入](../../Zivvi/Features/Composer/ComposerView.swift)
 - [M3 产品行为](../reports/interaction-performance/REPORT.md) · [M3 原生性能验收](../reports/interaction-performance/NATIVE-PIXELS.md)
