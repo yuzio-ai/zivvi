@@ -146,7 +146,6 @@ final class ApprovalScrollView: NSScrollView, NSLayoutManagerDelegate {
         hasVerticalScroller = false
         hasHorizontalScroller = false
         autohidesScrollers = true
-        contentView.copiesOnScroll = true
         textView.layoutManager?.delegate = self
         documentView = textView
     }
