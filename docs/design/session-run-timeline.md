@@ -16,7 +16,7 @@ ACP 会话运行时仍可编辑草稿、附加文件或停止本轮。受当前 
 
 普通停止入口位于输入区，顶栏按条件保留进程清理入口。输入区的「停止」和菜单快捷键 `⌘.` 都作用于当前查看的会话。当前会话可以停止时，快捷键才可用。要停止后台任务，先通过跨会话运行提示返回目标会话，再点击「停止」或按 `⌘.`。智能体发起的权限请求在审批面板中处理。
 
-**待复测。** 源码中输入区的停止按钮显隐排除 `uncertain`，菜单快捷键的启用依赖 `canStop`，后者没有同一显隐条件。待按已确认的停止及进程恢复规则核对实际窗口中的可用状态。 [输入区](../../Zivvi/Features/Composer/ComposerView.swift) · [菜单](../../Zivvi/App/ZivviApp.swift) · [会话控制](../../Modules/OrchestrationCore/SessionController.swift)
+结果待核实时，普通停止不可用。输入区隐藏普通停止按钮，菜单「停止当前执行」及 `⌘.` 禁用。按当前状态使用待核对提交或受管进程恢复入口。 [输入区](../../Zivvi/Features/Composer/ComposerView.swift) · [菜单](../../Zivvi/App/ZivviApp.swift) · [会话控制](../../Modules/OrchestrationCore/SessionController.swift)
 
 ## 顶栏与会话卡片
 

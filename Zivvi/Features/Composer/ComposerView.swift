@@ -47,9 +47,7 @@ struct ComposerView: View {
     }
 
     private var showsStopButton: Bool {
-        isViewedSessionActive && controller.connection == .connected &&
-            (controller.isStopping || (controller.phase != .uncertain &&
-                (controller.phase.isActive || !controller.queue.isEmpty)))
+        isViewedSessionActive && controller.showsStopControl
     }
 
     private var showsSendModeMenu: Bool {
@@ -194,7 +192,10 @@ struct ComposerView: View {
             if isFocused { onInputFocused?() }
         }
         .onChange(of: sessionConfigurationDisabled) { _, disabled in
-            if disabled, panel?.configuresSession == true, !savingModel { setPanel(nil) }
+            if disabled, panel?.configuresSession == true, !savingModel {
+                guard panel != .model || workspace.storageError == nil else { return }
+                setPanel(nil)
+            }
         }
         .onChange(of: panelsBlocked) { _, blocked in
             if blocked { setPanel(nil) }
@@ -490,7 +491,7 @@ struct ComposerView: View {
 
     private var stopButton: some View {
         let stopping = controller.isStopping
-        let enabled = !stopping && reference.map { workspace.canStop($0.id) } == true
+        let enabled = reference.map { workspace.canStop($0.id) } == true
         return Button(action: onStop) {
             primaryActionLabel(
                 tint: ZivviTheme.iconYellow,

@@ -137,7 +137,9 @@ import OrchestrationCore
                 Divider()
                 let selectedID = workspace?.selected?.id
                 Button("停止当前执行") {
-                    if let workspace { Task { await workspace.stopViewedSession() } }
+                    if let workspace, let selectedID {
+                        Task { await workspace.stop(selectedID) }
+                    }
                 }
                 .keyboardShortcut(".", modifiers: .command)
                 .disabled(selectedID.map { workspace?.canStop($0) == true } != true)

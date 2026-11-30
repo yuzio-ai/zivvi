@@ -80,12 +80,18 @@ private final class ControlledRuntime: AgentRuntime, @unchecked Sendable {
     func testClearQueueResultSurvivesAbortFailureAndKeepsEditor() async {
         let store = SessionController(), runtime = ControlledRuntime(stopFailure: true)
         await store.connect(runtime); store.draft = "run"; await store.sendDraft()
+        XCTAssertTrue(store.showsStopControl)
+        XCTAssertTrue(store.canStop)
         store.draft = "仍在编辑"; await store.stop(); await drain()
         XCTAssertEqual(store.draft, "仍在编辑"); XCTAssertEqual(store.recoveredDrafts.map(\.text), ["已清出"])
         XCTAssertEqual(store.phase, .uncertain)
+        XCTAssertEqual(store.connection, .connected)
+        XCTAssertFalse(store.showsStopControl)
+        XCTAssertFalse(store.canStop)
         let id = store.recoveredDrafts[0].id; store.restoreDraft(id)
         XCTAssertEqual(store.draft, "仍在编辑\n\n已清出")
-        _ = await store.disconnect(force: true)
+        let disconnected = await store.disconnect(force: true)
+        XCTAssertTrue(disconnected)
     }
     func testRepeatedRecoveryEventIsDeduplicated() async {
         let store = SessionController(), runtime = ControlledRuntime()

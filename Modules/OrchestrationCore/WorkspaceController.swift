@@ -1177,8 +1177,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
     }
 
     public func stop(_ id: UUID) async {
-        guard !isShuttingDown, let controller = execution(for: id),
-              !sessionOperations.contains(id) || !controller.interactions.isEmpty else { return }
+        guard canStop(id), let controller = execution(for: id) else { return }
         await controller.stop()
         _ = await flush()
     }
@@ -1524,8 +1523,10 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             availableRuntimeIDs.contains { $0 != reference.runtimeID }
     }
 
-    @discardableResult public func setSessionRuntime(_ runtimeID: String, for id: UUID) async -> Bool {
-        guard initialized, !isOperating(on: id), storageError == nil,
+    @discardableResult public func setSessionRuntime(
+        _ runtimeID: String, selection: RuntimeSelection? = nil, modelName: String? = nil, for id: UUID
+    ) async -> Bool {
+        guard initialized, !isOperating(on: id),
               isRuntimeAvailable(runtimeID),
               let reference = state.sessions.first(where: { $0.id == id && $0.archivedAt == nil }),
               !reference.hasBoundRuntime,
@@ -1544,14 +1545,11 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             snapshot.sessions[index].resumableSession = nil
             snapshot.sessions[index].cachedHistoryItems = nil
             let initialModel = snapshot.modelPreferences(forRuntime: runtimeID).defaultModel
-            if let model = initialModel {
-                snapshot.sessions[index].pendingSelection = .init(provider: model.provider, modelID: model.modelID)
-                snapshot.sessions[index].pendingModelName = model.name
-            } else {
-                snapshot.sessions[index].pendingSelection = nil
-                snapshot.sessions[index].pendingModelName = nil
+            snapshot.sessions[index].pendingSelection = selection ?? initialModel.map {
+                RuntimeSelection(provider: $0.provider, modelID: $0.modelID)
             }
-            snapshot.sessions[index].modelSource = .global
+            snapshot.sessions[index].pendingModelName = selection == nil ? initialModel?.name : modelName
+            snapshot.sessions[index].modelSource = selection == nil ? .global : .session
         }
         if saved, let view = presentations[id] {
             view.loadError = nil

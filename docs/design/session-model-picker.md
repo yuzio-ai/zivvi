@@ -23,7 +23,7 @@
 - 选择模型后重新读取它支持的档位。仅恢复该模型已保存且仍支持的档位，其余情况使用「默认」。晚到结果仅在 agent、模型及查询轮次均匹配时应用。没有可调档位时显示只读「运行时默认」。加载、失败和重试放在推理区。推理配置准备完成后才能保存。
 - 「取消」丢弃本次暂选。「保存」一次提交全部选择。原有会话操作保护、待应用提示和保存失败重试继续适用。保留输入框模型按钮的锚点、快捷键与来源提示，按钮的辅助功能名称和无摘要时的提示采用「智能体与模型」。
 
-**源码差异。** 未绑定会话选中另一 Agent 时，当前面板随即调用 `setSessionRuntime` 保存运行时。这早于「保存」，关闭面板的「取消」路径也没有回滚该选择。涉及首次发送前的 Agent 暂选，仍以本节保存和取消约定为准。 [模型选择器](../../Zivvi/Features/Settings/ModelConfigurationPanel.swift) · [持久化入口](../../Modules/OrchestrationCore/WorkspaceController.swift)
+首次发送前，切换 Agent 只更新面板暂选并读取目标 Agent 的目录及档位。「保存」将目标和选择的配置一次写入原会话，保留草稿与附件。读取目录成功且未选择模型时，保存后沿用目标 Agent 的默认配置。取消或关闭浮层丢弃暂选，写入失败时保留暂选供重试。 [模型选择器](../../Zivvi/Features/Settings/ModelConfigurationPanel.swift) · [持久化入口](../../Modules/OrchestrationCore/WorkspaceController.swift)
 
 ## 宽窄布局
 

@@ -1447,6 +1447,68 @@ final class ACPWorkspaceTests: XCTestCase {
         _ = await workspace.disconnectAll()
     }
 
+    func testDraftAgentAndModelSaveTogetherAfterProbeAndStorageFailure() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = ACPMemoryWorkspaceStore()
+        let targetModel = RuntimeModel(provider: "other", modelID: "model-b", name: "Model B")
+        let workspace = WorkspaceController(
+            store: store,
+            inspectRuntimeModels: { runtimeID, _ in
+                XCTAssertEqual(runtimeID, "acp:second")
+                return RuntimeConfigurationOptions(models: [targetModel], thinkingLevels: ["high"])
+            },
+            runtimeFactory: { _, _, _ in
+                XCTFail("Changing a draft target must not connect the session.")
+                return FakeRuntime()
+            }
+        )
+        await workspace.start()
+        workspace.setACPAgents([.customACP(id: "acp:first", name: "First", executablePath: "/unused"),
+                                .customACP(id: "acp:second", name: "Second", executablePath: "/unused")])
+        _ = await workspace.addProject(root)
+        let sessionID = try XCTUnwrap(workspace.selected?.id)
+        let controller = try XCTUnwrap(workspace.viewed?.controller)
+        let attachment = root.appendingPathComponent("attachment.txt")
+        controller.draft = "Draft to keep"
+        controller.draftFiles = [attachment]
+        _ = await workspace.flush()
+
+        let before = await store.load()
+        let catalogue = try await workspace.modelCatalogue(forRuntime: "acp:second")
+        let options = try await workspace.configurationOptions(forRuntime: "acp:second", model: targetModel)
+        XCTAssertEqual(catalogue, [targetModel])
+        XCTAssertEqual(options.thinkingLevels, ["high"])
+        let afterProbe = await store.load()
+        XCTAssertEqual(afterProbe.revision, before.revision)
+        XCTAssertEqual(workspace.selected?.runtimeID, "acp:first")
+
+        let selection = RuntimeSelection(provider: targetModel.provider, modelID: targetModel.modelID, thinking: "high")
+        await store.setFailure(true)
+        let failed = await workspace.setSessionRuntime("acp:second", selection: selection, modelName: targetModel.name, for: sessionID)
+        XCTAssertFalse(failed)
+        XCTAssertNotNil(workspace.storageError)
+        XCTAssertEqual(workspace.selected?.runtimeID, "acp:first")
+        let afterFailure = await store.load()
+        XCTAssertEqual(afterFailure.revision, before.revision)
+
+        await store.setFailure(false)
+        let saved = await workspace.setSessionRuntime("acp:second", selection: selection, modelName: targetModel.name, for: sessionID)
+        XCTAssertTrue(saved)
+        XCTAssertNil(workspace.storageError)
+        let committed = await store.load()
+        XCTAssertEqual(committed.revision, before.revision + 2)
+        let session = try XCTUnwrap(committed.sessions.first { $0.id == sessionID })
+        XCTAssertEqual(session.runtimeID, "acp:second")
+        XCTAssertEqual(session.pendingSelection, selection)
+        XCTAssertEqual(session.pendingModelName, targetModel.name)
+        XCTAssertEqual(session.modelSource, .session)
+        XCTAssertEqual(session.draft, "Draft to keep")
+        XCTAssertEqual(session.draftFiles, [attachment])
+        XCTAssertEqual(workspace.selected?.pendingSelection, selection)
+    }
+
     func testRuntimeSwitchingModelRoutingAndACPModePersistence() async throws {
         let root = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

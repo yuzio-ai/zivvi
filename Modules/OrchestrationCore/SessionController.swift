@@ -366,7 +366,12 @@ public struct TranscriptToolSummary: Equatable {
     }
     public var draftPrompt: UserPrompt { .init(text: draft, mode: mode, files: draftFiles) }
     func matchesDraft(_ prompt: UserPrompt) -> Bool { draft == prompt.text && draftFiles == prompt.files && mode == prompt.mode }
-    public var canStop: Bool { connection == .connected && !stopPending && (!regularPending || !interactions.isEmpty) && (phase.isActive || !queue.isEmpty) }
+    public var showsStopControl: Bool {
+        connection == .connected && phase != .uncertain && (isStopping || phase.isActive || !queue.isEmpty)
+    }
+    public var canStop: Bool {
+        showsStopControl && !isStopping && (!regularPending || !interactions.isEmpty)
+    }
     public var canConnect: Bool { connection == .disconnected && !commandPending }
     public init(clock: any RuntimeClock = SystemRuntimeClock()) { self.clock = clock }
     public func connect(_ newRuntime: any AgentRuntime, history: [HistoryItem] = [], turns: [HistoryTurnInfo] = [], recordedTurns: [RecordedTurnRecord] = [], recordedMessages: [RecordedMessageRecord] = [], historyOnly: Bool = false) async {

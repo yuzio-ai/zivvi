@@ -40,9 +40,8 @@ struct ModelConfigurationPanel: View {
     @State private var loadedLevelRequest: LevelRequest?
     @State private var reloadModels = 0
     @State private var reloadLevels = 0
-    @State private var switchingRuntime = false
     @State private var handoffPreview: SessionHandoffPreview?
-    @State private var handoffTargetID: String?
+    @State private var stagedRuntimeID: String?
     @State private var handoffContext = ""
     @State private var handoffDraft: SessionHandoffDraft?
     @State private var omitHistory = false
@@ -53,9 +52,9 @@ struct ModelConfigurationPanel: View {
         workspace.state.sessions.first(where: { $0.id == reference.id }) ?? reference
     }
     private var currentRuntimeID: String { currentReference.runtimeID }
-    private var catalogueRuntimeID: String { handoffTargetID ?? currentRuntimeID }
+    private var catalogueRuntimeID: String { stagedRuntimeID ?? currentRuntimeID }
     private var selection: RuntimeSelection? {
-        handoffTargetID == nil ? currentReference.pendingSelection ?? currentReference.selection : nil
+        stagedRuntimeID == nil ? currentReference.pendingSelection ?? currentReference.selection : nil
     }
     private var selectedModel: RuntimeModel? { loadingModels ? nil : models.first { $0.id == modelKey } }
     private var preferences: WorkspaceModelPreferences { workspace.modelPreferences(forRuntime: catalogueRuntimeID) }
@@ -72,9 +71,9 @@ struct ModelConfigurationPanel: View {
         return available.contains(currentRuntimeID) ? available : [currentRuntimeID] + available
     }
     private var modelRequest: ModelRequest {
-        .init(catalogue: .init(runtimeID: catalogueRuntimeID, staged: handoffTargetID != nil),
-              revision: handoffTargetID == nil ? workspace.execution(for: reference.id)?.session?.configurationRevision : nil,
-              waitsForSessionOperation: handoffTargetID == nil && workspace.isOperating(on: reference.id),
+        .init(catalogue: .init(runtimeID: catalogueRuntimeID, staged: stagedRuntimeID != nil),
+              revision: stagedRuntimeID == nil ? workspace.execution(for: reference.id)?.session?.configurationRevision : nil,
+              waitsForSessionOperation: stagedRuntimeID == nil && workspace.isOperating(on: reference.id),
               retry: reloadModels)
     }
     private var loadingModels: Bool { loadedModelRequest != modelRequest }
@@ -86,11 +85,11 @@ struct ModelConfigurationPanel: View {
         return draft
     }
     private var canSave: Bool {
-        guard !saving, !switchingRuntime, !workspace.isOperating(on: reference.id) else { return false }
+        guard !saving, !workspace.isOperating(on: reference.id) else { return false }
         if editingHandoff { return handoffPreview != nil }
         guard !loadingModels, modelError == nil, runtimeAvailable else { return false }
-        if handoffPreview != nil {
-            return handoffTargetID != nil &&
+        if handoffPreview != nil || stagedRuntimeID != nil {
+            return stagedRuntimeID != nil &&
                 (selectedModel == nil || loadedLevelRequest == levelRequest)
         }
         return selectedModel != nil && loadedLevelRequest == levelRequest
@@ -115,7 +114,7 @@ struct ModelConfigurationPanel: View {
         let request = levelRequest
         VStack(alignment: .leading, spacing: 10) {
             if !editingHandoff { agentControls }
-            if handoffPreview == nil, let source = currentReference.modelSource, source != .session {
+            if handoffPreview == nil, stagedRuntimeID == nil, let source = currentReference.modelSource, source != .session {
                 if source == .global && currentReference.pendingSelection == nil && currentReference.selection == nil {
                     Text("来源：全局 · 跟随 Agent 默认").zivviFont(.caption).foregroundStyle(ZivviTheme.secondaryText)
                 } else {
@@ -124,13 +123,13 @@ struct ModelConfigurationPanel: View {
             }
             if !editingHandoff {
                 catalogue
-                    .disabled(saving || switchingRuntime)
+                    .disabled(saving)
                     .onChange(of: modelKey) { saveError = nil }
             }
             if let handoffPreview {
                 if !editingHandoff { ZivviDivider() }
                 HandoffContextEditor(preview: handoffPreview,
-                                     target: editingHandoff || handoffTargetID != nil
+                                     target: editingHandoff || stagedRuntimeID != nil
                                          ? workspace.runtimeDisplayName(for: catalogueRuntimeID) : nil,
                                      draft: $handoffDraft, context: $handoffContext, omitHistory: $omitHistory)
                     .disabled(saving)
@@ -143,7 +142,7 @@ struct ModelConfigurationPanel: View {
         }
         .buttonStyle(FlatControlButtonStyle())
         .anchoredPopoverCard(width: width)
-        .interactiveDismissDisabled(saving || switchingRuntime || showsReasoningMenu)
+        .interactiveDismissDisabled(saving || showsReasoningMenu)
         .onKeyPress(.escape) {
             guard showsReasoningMenu else { return .ignored }
             showsReasoningMenu = false
@@ -186,7 +185,7 @@ struct ModelConfigurationPanel: View {
                 .disabled(workspace.handoffBlockReason(for: reference.id) != nil)
             }
         }
-        .disabled(saving || switchingRuntime)
+        .disabled(saving)
     }
 
     @ViewBuilder private var catalogue: some View {
@@ -313,7 +312,7 @@ struct ModelConfigurationPanel: View {
         if loadingModels {
             FlatProgressView("正在读取模型…").controlSize(.small)
         } else if selectedModel == nil {
-            Text(handoffTargetID != nil ? "使用目标智能体的默认模型。" :
+            Text(stagedRuntimeID != nil ? "使用目标智能体的默认模型。" :
                  selection == nil ? "请先选择模型。" : "已保存的模型当前不可用，请从列表中重新选择。")
                 .foregroundStyle(.secondary)
         } else if let levelError, levelError.request == levelRequest {
@@ -371,13 +370,13 @@ struct ModelConfigurationPanel: View {
                 Toggle("不携带历史", isOn: $omitHistory)
                     .toggleStyle(.checkbox)
                     .zivviFont(.caption)
-                    .disabled(saving || switchingRuntime)
+                    .disabled(saving)
             }
-            if saving || switchingRuntime { FlatProgressView().controlSize(.small) }
+            if saving { FlatProgressView().controlSize(.small) }
             Spacer()
             Button("取消", role: .cancel, action: close)
                 .keyboardShortcut(.cancelAction)
-                .disabled(saving || switchingRuntime)
+                .disabled(saving)
             Button(handoffPreview != nil ? "保存交接" : "保存", action: save)
                 .buttonStyle(FlatControlButtonStyle(treatment: .prominent)).disabled(!canSave)
         }
@@ -402,49 +401,32 @@ struct ModelConfigurationPanel: View {
     }
 
     private func switchRuntime(to nextRuntimeID: String) {
-        if handoffPreview != nil && !editingHandoff {
-            guard nextRuntimeID != catalogueRuntimeID else { return }
-            handoffTargetID = nextRuntimeID == currentRuntimeID ? nil : nextRuntimeID
-            let model = workspace.modelPreferences(forRuntime: nextRuntimeID).defaultModel
-            modelKey = handoffTargetID == nil ? (selection.map { $0.provider + "/" + $0.modelID } ?? "") : (model?.id ?? "")
-            models = []
-            levels = []
-            thinking = ""
-            thinkingModelID = nil
-            modelSearch = ""
-            saveError = nil
-            // Revisiting a target must wait for its new catalogue before saving.
-            reloadModels += 1
-            return
+        guard !saving, nextRuntimeID != catalogueRuntimeID,
+              canSwitchAgent || (handoffPreview != nil && !editingHandoff) else { return }
+        stagedRuntimeID = nextRuntimeID == currentRuntimeID ? nil : nextRuntimeID
+        if stagedRuntimeID == nil {
+            modelKey = selection.map { $0.provider + "/" + $0.modelID } ?? ""
+        } else {
+            modelKey = preferences.defaultModel?.id ?? ""
         }
-        guard canSwitchAgent, !saving, !switchingRuntime, nextRuntimeID != currentRuntimeID else { return }
-        switchingRuntime = true
+        models = []
+        levels = []
+        thinking = ""
+        thinkingModelID = nil
+        modelSearch = ""
+        modelError = nil
+        levelError = nil
         saveError = nil
-        Task {
-            let switched = await workspace.setSessionRuntime(nextRuntimeID, for: reference.id)
-            switchingRuntime = false
-            guard isCurrentSession else { return }
-            if switched {
-                let updated = currentReference.pendingSelection ?? currentReference.selection
-                modelKey = updated.map { $0.provider + "/" + $0.modelID } ?? ""
-                thinking = ""
-                thinkingModelID = nil
-                models = []
-                levels = []
-                modelError = nil
-                levelError = nil
-                loadedLevelRequest = nil
-                reloadModels += 1
-            } else {
-                saveError = workspace.storageError ?? workspace.error ?? String(localized: "暂时无法切换智能体，请重试。")
-            }
-        }
+        loadedLevelRequest = nil
+        // Revisiting a target must wait for its new catalogue before saving.
+        reloadModels += 1
     }
 
     private func save() {
         guard canSave, isCurrentSession else { return }
         saving = true
         saveError = nil
+        let targetRuntimeID = stagedRuntimeID
         let model = selectedModel
         let selection = model.map { RuntimeSelection(provider: $0.provider, modelID: $0.modelID, thinking: thinking.isEmpty ? nil : thinking) }
         Task {
@@ -453,16 +435,24 @@ struct ModelConfigurationPanel: View {
                 let saved: Bool
                 if editingHandoff {
                     saved = await workspace.updateHandoffContext(effectiveContext, draft: effectiveDraft, for: reference.id)
-                } else if let handoffPreview, let handoffTargetID {
-                    saved = try await workspace.commitHandoff(handoffPreview, to: handoffTargetID, selection: selection,
+                } else if let handoffPreview, let targetRuntimeID {
+                    saved = try await workspace.commitHandoff(handoffPreview, to: targetRuntimeID, selection: selection,
                                                                modelName: model?.name, context: effectiveContext,
                                                                draft: effectiveDraft, for: reference.id)
+                } else if let targetRuntimeID {
+                    saved = await workspace.setSessionRuntime(targetRuntimeID, selection: selection,
+                                                             modelName: model?.name, for: reference.id)
                 } else if let selection {
                     saved = await workspace.saveSelection(selection, name: model?.name, for: reference.id)
                 } else { return }
                 guard isCurrentSession else { return }
                 if saved { close() }
-                else { saveError = workspace.storageError ?? workspace.error ?? String(localized: "暂时无法应用模型配置，请重试。") }
+                else {
+                    let fallback = targetRuntimeID != nil && handoffPreview == nil
+                        ? String(localized: "暂时无法切换智能体，请重试。")
+                        : String(localized: "暂时无法应用模型配置，请重试。")
+                    saveError = workspace.storageError ?? workspace.error ?? fallback
+                }
             } catch {
                 saveError = (error as? RuntimeFailure)?.detail ?? String(localized: "无法保存交接历史，请重试。")
             }
@@ -517,8 +507,8 @@ struct ModelConfigurationPanel: View {
         levelError = nil
         guard runtimeAvailable, let model = request.model else { return }
         do {
-            let availableLevels = if let handoffTargetID {
-                try await workspace.configurationOptions(forRuntime: handoffTargetID, model: model).thinkingLevels
+            let availableLevels = if request.catalogue.catalogue.staged {
+                try await workspace.configurationOptions(forRuntime: request.catalogue.catalogue.runtimeID, model: model).thinkingLevels
             } else {
                 try await workspace.thinkingLevels(for: reference.id, model: model)
             }
