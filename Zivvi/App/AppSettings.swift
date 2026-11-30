@@ -430,6 +430,7 @@ enum ComposerSendShortcut: String, CaseIterable {
 
     func beginAuthenticationShutdown() {
         authenticationShuttingDown = true
+        for control in historyControls.values { control.revokePendingWrites() }
         loginTerminal.beginShutdown()
     }
 

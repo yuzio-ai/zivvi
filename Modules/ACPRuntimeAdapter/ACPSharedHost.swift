@@ -17,9 +17,11 @@ final class ACPSharedHost: @unchecked Sendable {
     private var router = ACPSessionRouter<UUID>()
     private var ended = false
     private var retiring = false
+    private var acceptsNewControls = true
     private var unknownCreation: UUID?
     private var pendingCleanup: [UUID: ACPConnection] = [:]
     private var admitsNewWork = true
+    private var admittedControls = Set<ObjectIdentifier>()
     private var incompatible = false
 
     init(configuration: ACPConfiguration, receipts: URL, terminalAuthentication: Bool,
@@ -45,11 +47,15 @@ final class ACPSharedHost: @unchecked Sendable {
 
     func attach(_ endpoint: ACPConnection) throws {
         try lock.withLock {
-            guard !retiring, !ended, !incompatible, root.client.isRunning else { throw unavailable() }
+            guard !retiring, !ended, !incompatible, root.client.isRunning,
+                  !endpoint.isControl || acceptsNewControls else { throw unavailable() }
             if let receipt = endpoint.configuration.handoffCleanup {
                 try receipt.recordSharedConnection(id)
             }
             endpoints[endpoint.instanceID] = endpoint
+            if endpoint.isControl {
+                _ = admissionLock.withLock { admittedControls.insert(ObjectIdentifier(endpoint)) }
+            }
         }
     }
 
@@ -57,6 +63,9 @@ final class ACPSharedHost: @unchecked Sendable {
         lock.withLock {
             // Responses bypass the inbound queue. Deliver earlier frames before changing the session mapping.
             route(root.client.rpc.drainInbound().messages)
+            if endpoint.isControl {
+                _ = admissionLock.withLock { admittedControls.remove(ObjectIdentifier(endpoint)) }
+            }
             endpoints.removeValue(forKey: endpoint.instanceID)
             pendingCleanup.removeValue(forKey: endpoint.instanceID)
             for id in router.detach(endpoint.instanceID) {
@@ -70,9 +79,11 @@ final class ACPSharedHost: @unchecked Sendable {
 
     func revokeControls(retiringHost: Bool = false) {
         let controls = lock.withLock { () -> [ACPConnection] in
-            if retiringHost {
-                retiring = true
-                admissionLock.withLock { admitsNewWork = false }
+            if retiringHost { retiring = true }
+            acceptsNewControls = false
+            admissionLock.withLock {
+                if retiringHost { admitsNewWork = false }
+                admittedControls.removeAll()
             }
             let controls = endpoints.values.filter(\.isControl)
             for control in controls {
@@ -86,10 +97,22 @@ final class ACPSharedHost: @unchecked Sendable {
         for control in controls { _ = control.sharedConnectionEnded(clean: true, failed: false) }
     }
 
+    func resumeControls() {
+        lock.withLock {
+            guard !retiring, !ended else { return }
+            acceptsNewControls = true
+        }
+    }
+
     // The transport attempts only the first nonblocking write under this lock.
     func admitRequest(_ write: () throws -> Void) throws {
+        try admitLinkedWrite(write, control: nil)
+    }
+
+    private func admitLinkedWrite(_ write: () throws -> Void, control: ACPConnection?) throws {
         try admissionLock.withLock {
             guard admitsNewWork else { throw retiredFailure() }
+            if let control, !admittedControls.contains(ObjectIdentifier(control)) { throw unavailable() }
             try write()
         }
     }
@@ -143,10 +166,17 @@ final class ACPSharedHost: @unchecked Sendable {
         }
     }
 
-    func sendLinkedRequest(from endpoint: ACPConnection, call: ACPCall) throws -> JSONRPCID {
+    func sendLinkedRequest(from endpoint: ACPConnection, call: ACPCall,
+                           writeGate: ACPWriteGate?) throws -> JSONRPCID {
+        let control = endpoint.isControl ? endpoint : nil
         var registered: JSONRPCID?
         do {
-            return try root.protocolClient.start(call, writeGate: admitRequest) { [self] id in
+            return try root.protocolClient.start(call, writeGate: { write in
+                try self.admitLinkedWrite({
+                    if let writeGate { try writeGate(write) }
+                    else { try write() }
+                }, control: control)
+            }) { [self] id in
                 try lock.withLock {
                     guard !retiring else { throw retiredFailure() }
                     guard !ended, endpoints[endpoint.instanceID] === endpoint else { throw unavailable() }
@@ -238,7 +268,10 @@ final class ACPSharedHost: @unchecked Sendable {
             if ended, pendingCleanup.isEmpty { return nil }
             if !ended {
                 ended = true
-                admissionLock.withLock { admitsNewWork = false }
+                admissionLock.withLock {
+                    admitsNewWork = false
+                    admittedControls.removeAll()
+                }
                 pendingCleanup = endpoints
                 endpoints.removeAll()
                 router = ACPSessionRouter()

@@ -137,6 +137,8 @@ public actor ACPConnectionPool {
     public func shutdown(force: Bool = false) async -> Bool {
         shuttingDown = true
         let currentSlots = Array(slots.values) + Array(retiringSlots.values)
+        let existingHosts = shutdownHosts(in: currentSlots)
+        for host in existingHosts.values { host.revokeControls() }
         for slot in currentSlots {
             slot.retry?.cancel()
             slot.retry = nil
@@ -150,10 +152,9 @@ public actor ACPConnectionPool {
             slot.startupID = nil
         }
         var clean = true
-        let hosts = Dictionary((currentSlots.compactMap(\.host) + retired.values).map { ($0.id, $0) },
-                               uniquingKeysWith: { first, _ in first })
+        let hosts = shutdownHosts(in: currentSlots)
+        for host in hosts.values where existingHosts[host.id] == nil { host.revokeControls() }
         for host in hosts.values {
-            host.revokeControls()
             if !force, !host.isEmpty, host.isRunning {
                 clean = false
                 continue
@@ -173,11 +174,20 @@ public actor ACPConnectionPool {
         return clean
     }
 
+    private func shutdownHosts(in slots: [Slot]) -> [UUID: ACPSharedHost] {
+        Dictionary((slots.compactMap(\.host) + retired.values).map { ($0.id, $0) },
+                   uniquingKeysWith: { first, _ in first })
+    }
+
     public func resume() {
         shuttingDown = false
-        for slot in slots.values where slot.host?.isRunning != true && !slot.dedicated {
-            if let host = slot.host { hostChanged(host.id) }
-            else { start(slot) }
+        for slot in slots.values where !slot.dedicated {
+            if let host = slot.host {
+                host.resumeControls()
+                if !host.isRunning { hostChanged(host.id) }
+            } else {
+                start(slot)
+            }
         }
     }
 

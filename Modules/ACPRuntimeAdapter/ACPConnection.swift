@@ -89,7 +89,8 @@ final class ACPConnection: @unchecked Sendable {
         precheckedEnvironment: [String: String]? = nil,
         terminalAuthentication: Bool = false,
         deferDisconnectEvents: Bool = false,
-        startPump: Bool = true
+        startPump: Bool = true,
+        initializeWriteGate: ACPWriteGate? = nil
     ) throws {
         self.configuration = config
         self.instanceID = instanceID
@@ -146,7 +147,8 @@ final class ACPConnection: @unchecked Sendable {
 
         do {
             self.initializeResult = try Self.performInitialize(client: protocolClient, permissions: clientServices.advertisedPermissions,
-                                                               terminalAuthentication: self.terminalAuthentication)
+                                                               terminalAuthentication: self.terminalAuthentication,
+                                                               writeGate: initializeWriteGate)
         } catch {
             transport.crash()
             do {
@@ -191,7 +193,7 @@ final class ACPConnection: @unchecked Sendable {
     // MARK: - Handshake & Session Lifecycle
 
     private static func performInitialize(client: ACPClient, permissions: RuntimeACPClientPermissions,
-                                          terminalAuthentication: Bool) throws -> ACPInitializeResult {
+                                          terminalAuthentication: Bool, writeGate: ACPWriteGate?) throws -> ACPInitializeResult {
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         let capabilities: Record = [
             "fs": [
@@ -206,7 +208,9 @@ final class ACPConnection: @unchecked Sendable {
         let response: JSONRPCResponse
         do {
             response = try client.initializeResponse(info: .init(name: "zivvi", title: "Zivvi", version: appVersion),
-                                                     capabilities: capabilities, timeout: defaultControlTimeout)
+                                                     capabilities: capabilities, timeout: defaultControlTimeout, writeGate: writeGate)
+        } catch let cancellation as CancellationError {
+            throw cancellation
         } catch {
             throw ACPEventMapper.failure(String(describing: error))
         }
@@ -298,7 +302,7 @@ final class ACPConnection: @unchecked Sendable {
         return method
     }
 
-    func authenticateAgent(methodID: String) async throws {
+    func authenticateAgent(methodID: String, writeGate: ACPWriteGate? = nil) async throws {
         try Task.checkCancellation()
         guard isAvailable else {
             throw RuntimeFailure(.connection, String(localized: "连接在启动期间中断。", bundle: #bundle))
@@ -308,7 +312,7 @@ final class ACPConnection: @unchecked Sendable {
         }
         let response: JSONRPCResponse
         do {
-            let rpcID = try sendLinkedRequest(.authenticate(methodID: methodID))
+            let rpcID = try sendLinkedRequest(.authenticate(methodID: methodID), writeGate: writeGate)
             defer { finishLinkedRequest(rpcID) }
             response = try await client.rpc.awaitResponse(id: rpcID, timeout: 300, notifyPeerOnCancel: true)
         } catch is CancellationError {
@@ -339,7 +343,8 @@ final class ACPConnection: @unchecked Sendable {
                      appendedArguments: method.arguments, environmentOverrides: method.environment)
     }
 
-    func reopenAfterTerminalAuthentication(instanceID: UUID? = nil, deferDisconnectEvents: Bool = false) throws -> ACPConnection {
+    func reopenAfterTerminalAuthentication(instanceID: UUID? = nil, deferDisconnectEvents: Bool = false,
+                                           initializeWriteGate: ACPWriteGate? = nil) throws -> ACPConnection {
         try Task.checkCancellation()
         if let cleanup = configuration.handoffCleanup {
             guard cleanup.isConfirmed else {
@@ -349,7 +354,7 @@ final class ACPConnection: @unchecked Sendable {
         }
         return try ACPConnection(configuration: configuration, instanceID: instanceID ?? self.instanceID, sink: sink,
                                  precheckedEnvironment: launchEnvironment, terminalAuthentication: terminalAuthentication,
-                                 deferDisconnectEvents: deferDisconnectEvents)
+                                 deferDisconnectEvents: deferDisconnectEvents, initializeWriteGate: initializeWriteGate)
     }
 
     var isAvailable: Bool {
@@ -392,9 +397,9 @@ final class ACPConnection: @unchecked Sendable {
         broker.cancelAll()
     }
 
-    func sendLinkedRequest(_ call: ACPCall) throws -> JSONRPCID {
-        if let sharedHost { return try sharedHost.sendLinkedRequest(from: self, call: call) }
-        return try protocolClient.start(call)
+    func sendLinkedRequest(_ call: ACPCall, writeGate: ACPWriteGate? = nil) throws -> JSONRPCID {
+        if let sharedHost { return try sharedHost.sendLinkedRequest(from: self, call: call, writeGate: writeGate) }
+        return try protocolClient.start(call, writeGate: writeGate)
     }
 
     func finishLinkedRequest(_ id: JSONRPCID) {

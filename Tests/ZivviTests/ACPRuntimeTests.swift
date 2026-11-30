@@ -555,6 +555,136 @@ final class ACPRuntimeTests: XCTestCase {
         try restored.close(force: false)
     }
 
+    func testSharedShutdownRejectsUnwrittenDeleteAndLetsStartedDeleteFinishWriting() async throws {
+        let root = try makeTempDir()
+        let pool = ACPConnectionPool()
+        addTeardownBlock {
+            _ = await pool.shutdown(force: true)
+            try FileManager.default.removeItem(at: root)
+        }
+        let wire = root.appendingPathComponent("wire.jsonl")
+        let arm = root.appendingPathComponent("delete.arm")
+        let release = arm.deletingPathExtension().appendingPathExtension("release")
+        let config = fakeConfig(workspace: root, extraArgs: [
+            "--v1-extended", "--receipt-path", wire.path, "--request-first-byte-gate", arm.path
+        ])
+        await pool.configure([config], receipts: root.appendingPathComponent("receipts"), sequence: 1)
+        let runtime = ACPRuntime(configuration: config, pool: pool)
+        _ = try await runtime.connect()
+        let connected = try await pool.connection(for: config)
+        let host = try XCTUnwrap(connected)
+        let started = try await ACPAgentConnection.open(config, pool: pool)
+        let queued = try await ACPAgentConnection.open(config, pool: pool)
+
+        // Hold the peer after a prefix of a frame larger than the pipe buffer.
+        try Data().write(to: arm)
+        let startedDelete = Task { try await started.delete(sessionID: String(repeating: "x", count: 1_048_576)) }
+        defer {
+            try? Data().write(to: release)
+            startedDelete.cancel()
+        }
+        try await Self.waitForWireEvent("request_first_byte", at: wire)
+        let queuedDelete = Task { try await queued.delete(sessionID: "unwritten-delete") }
+        defer { queuedDelete.cancel() }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while host.root.client.rpc.bufferStatus.pendingRequests < 2, .now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(host.root.client.rpc.bufferStatus.pendingRequests, 2)
+
+        // The live session keeps the transport open after revoking both history controls.
+        let cleanWhileSessionOpen = await pool.shutdown()
+        XCTAssertFalse(cleanWhileSessionOpen)
+        XCTAssertTrue(host.isRunning)
+        // Simulate a control that received the host from the pool before shutdown.
+        XCTAssertThrowsError(try ACPConnection(configuration: config, instanceID: UUID(), sink: RuntimeEventChannel(),
+                                               host: host, deferDisconnectEvents: false, isControl: true)) {
+            XCTAssertEqual(($0 as? RuntimeFailure)?.kind, .connection)
+        }
+        XCTAssertEqual(host.root.client.rpc.bufferStatus.pendingRequests, 0)
+        try Data().write(to: release)
+
+        guard case .failure = await startedDelete.result, case .failure(let rejected) = await queuedDelete.result else {
+            return XCTFail("Revoked history callers should finish without claiming a successful delete")
+        }
+        XCTAssertEqual((rejected as? RuntimeFailure)?.kind, .connection)
+        try await Self.waitForWireEvent("session/delete", at: wire)
+        try await runtime.close(force: false)
+        let recorded = try String(contentsOf: wire, encoding: .utf8)
+        XCTAssertEqual(recorded.components(separatedBy: #""event": "session/delete""#).count - 1, 1)
+        XCTAssertFalse(recorded.contains("unwritten-delete"))
+        await pool.resume()
+        let reopened = try await ACPAgentConnection.open(config, pool: pool)
+        let resumedHostID = await reopened.sharedConnectionID
+        XCTAssertEqual(resumedHostID, host.id)
+        _ = try await reopened.list(cursor: nil)
+        try await reopened.close()
+        let cleanAfterClose = await pool.shutdown()
+        XCTAssertTrue(cleanAfterClose)
+        try await started.close()
+        try await queued.close()
+    }
+
+    @MainActor
+    func testHistoryShutdownRevokesDedicatedWritesBeforeClosingAndCanReopen() async throws {
+        let root = try makeTempDir()
+        let wire = root.appendingPathComponent("wire.jsonl")
+        let profile = RuntimeAgentProfile.customACP(name: "Fixture", executablePath: "/usr/bin/python3",
+            arguments: ["-u", fakeACPURL.path, "--v1-extended", "--receipt-path", wire.path])
+        let settings = AppSettings()
+        settings.acpAgents = [profile]
+        addTeardownBlock { @MainActor in
+            _ = await settings.stopAndConfirmHistoryCleanup()
+            try FileManager.default.removeItem(at: root)
+        }
+        let beforeQuit = try await settings.openACPControl(agentID: profile.id, directory: root)
+        settings.beginAuthenticationShutdown()
+        do {
+            try await beforeQuit.delete(sessionID: "unwritten-delete")
+            XCTFail("History delete reached the Agent after shutdown began")
+        } catch is CancellationError {}
+        let clean = await settings.stopAndConfirmHistoryCleanup()
+        XCTAssertTrue(clean)
+
+        settings.resumeAuthentication()
+        let afterAbort = try await settings.openACPControl(agentID: profile.id, directory: root)
+        try await afterAbort.delete(sessionID: "new-control-delete")
+        try await settings.closeACPHistoryControl(afterAbort)
+        let recorded = try String(contentsOf: wire, encoding: .utf8)
+        XCTAssertFalse(recorded.contains("unwritten-delete"))
+        XCTAssertTrue(recorded.contains("new-control-delete"))
+    }
+
+    func testHistoryShutdownRejectsDedicatedInitializeBeforeFirstByte() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let wire = root.appendingPathComponent("wire.jsonl")
+        let config = fakeConfig(workspace: root, extraArgs: ["--receipt-path", wire.path])
+
+        let control = ACPAgentConnection(configuration: config)
+        addTeardownBlock { try await control.close() }
+        control.revokePendingWrites()
+        do {
+            try await control.connect()
+            XCTFail("A revoked history control opened a connection")
+        } catch is CancellationError {}
+        try await control.close()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: wire.path))
+
+        // The gate is reached after supervisor startup, at the first write attempt.
+        XCTAssertThrowsError(try ACPConnection(configuration: config, instanceID: UUID(), sink: RuntimeEventChannel(),
+                                               supervisionRoot: root, initializeWriteGate: { _ in
+            throw CancellationError()
+        })) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: wire.path))
+        let receipts = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        let supervisor = try XCTUnwrap(receipts.first { $0.lastPathComponent.hasPrefix("zivvi-supervision-") })
+        let data = try Data(contentsOf: supervisor.appendingPathComponent("status.json"))
+        let status = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? Record)
+        XCTAssertEqual(status["state"] as? String, "clean")
+        XCTAssertEqual(status["remaining"] as? Int, 0)
+    }
+
     @MainActor
     func testGracefulShutdownCancelsHistoryQueriesInSharedAndDedicatedModes() async throws {
         let root = try makeTempDir()
@@ -712,10 +842,14 @@ final class ACPRuntimeTests: XCTestCase {
     private static func waitForExit(_ identity: ProcessIdentity) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
         while .now < deadline {
-            guard let current = ProcessIdentity.read(identity.pid), current.sameProcess(as: identity), current.live else { return }
+            if let current = ProcessIdentity.read(identity.pid) {
+                if !current.sameProcess(as: identity) || !current.live { return }
+            } else if Darwin.kill(identity.pid, 0) == -1, errno == ESRCH {
+                return
+            }
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTFail("Fixture process did not exit")
+        throw RuntimeFailure(.supervision, "Fixture process did not exit")
     }
 
     private static func waitForEndOfEvents(_ ended: LockedBox<Bool>) async throws {
@@ -891,7 +1025,7 @@ final class ACPRuntimeTests: XCTestCase {
                 XCTAssertTrue(closed)
             } else {
                 XCTAssertEqual(controller.connection, .disconnected)
-                XCTAssertEqual(controller.failure?.kind, .connection)
+                XCTAssertEqual(controller.failure?.kind, .connection, controller.failure?.detail ?? "Missing failure")
                 XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
             }
         }
@@ -1013,7 +1147,7 @@ final class ACPRuntimeTests: XCTestCase {
                 try await control.close()
             } else {
                 let closed = await controller.disconnect(force: true)
-                XCTAssertTrue(closed)
+                XCTAssertTrue(closed, controller.failure?.detail ?? "Cleanup remained blocked")
             }
         }
     }

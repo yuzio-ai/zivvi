@@ -3,8 +3,25 @@ import Foundation
 import AgentRuntimeCore
 import ProcessSupervision
 
+private final class ACPControlWriteAdmission: @unchecked Sendable {
+    private let lock = NSLock()
+    private var revoked = false
+
+    func revoke() {
+        lock.withLock { revoked = true }
+    }
+
+    func admit(_ write: () throws -> Void) throws {
+        try lock.withLock {
+            guard !revoked else { throw CancellationError() }
+            try write()
+        }
+    }
+}
+
 /// A supervised connection for Agent operations outside a running workbench session.
 public actor ACPAgentConnection: RuntimeAgentControl {
+    private nonisolated let writeAdmission = ACPControlWriteAdmission()
     private var bridge: ACPConnection?
     private let configuration: ACPConfiguration
     private let channel: RuntimeEventChannel
@@ -52,6 +69,8 @@ public actor ACPAgentConnection: RuntimeAgentControl {
 
     public func connect() async throws {
         try Task.checkCancellation()
+        let admission = writeAdmission
+        try admission.admit {}
         guard !closing, !connecting, startingBridge == nil, bridge == nil, startupCleanup == nil else { throw unsupported() }
         connecting = true
         defer { connecting = false }
@@ -60,6 +79,7 @@ public actor ACPAgentConnection: RuntimeAgentControl {
         let supportsTerminal = terminalAuthenticator != nil
         let host = try await pool?.connection(for: config)
         try Task.checkCancellation()
+        try admission.admit {}
         guard !closing else { throw CancellationError() }
         if let host {
             let endpoint = try ACPConnection(configuration: config, instanceID: UUID(), sink: sink,
@@ -69,8 +89,14 @@ public actor ACPAgentConnection: RuntimeAgentControl {
         }
         try await startBridge {
             try ACPConnection(configuration: config, instanceID: UUID(), sink: sink,
-                              terminalAuthentication: supportsTerminal, deferDisconnectEvents: true)
+                              terminalAuthentication: supportsTerminal, deferDisconnectEvents: true,
+                              initializeWriteGate: admission.admit)
         }
+    }
+
+    /// Revokes writes that have yet to reach the pipe, even while the actor is submitting a request.
+    public nonisolated func revokePendingWrites() {
+        writeAdmission.revoke()
     }
 
     public func close() async throws {
@@ -115,7 +141,7 @@ public actor ACPAgentConnection: RuntimeAgentControl {
             throw RuntimeFailure(.setup, String(localized: "ACP Agent 不支持此登录方式。", bundle: #bundle))
         }
         if method.kind == .agent {
-            try await bridge.authenticateAgent(methodID: methodID)
+            try await bridge.authenticateAgent(methodID: methodID, writeGate: writeAdmission.admit)
             await pool?.authenticated(on: bridge.sharedHost)
             return
         }
@@ -139,6 +165,7 @@ public actor ACPAgentConnection: RuntimeAgentControl {
         if let previousHost = bridge.sharedHost, let pool {
             if let host = try await pool.reconnectAfterLogin(configuration, replacing: previousHost) {
                 try Task.checkCancellation()
+                try writeAdmission.admit {}
                 guard !closing else { throw CancellationError() }
                 self.bridge = try ACPConnection(configuration: configuration, instanceID: UUID(), sink: channel,
                                                 host: host, deferDisconnectEvents: false, isControl: true)
@@ -148,13 +175,19 @@ public actor ACPAgentConnection: RuntimeAgentControl {
             return
         }
 
+        let admission = writeAdmission
+        try admission.admit {}
         try await startBridge {
-            try bridge.reopenAfterTerminalAuthentication(instanceID: UUID(), deferDisconnectEvents: true)
+            try bridge.reopenAfterTerminalAuthentication(instanceID: UUID(), deferDisconnectEvents: true,
+                                                        initializeWriteGate: admission.admit)
         }
     }
 
     private func startBridge(_ create: @escaping @Sendable () throws -> ACPConnection) async throws {
-        let start = Task.detached { try create() }
+        let start = Task.detached {
+            try Task.checkCancellation()
+            return try create()
+        }
         startingBridge = start
         defer { startingBridge = nil }
         let candidate: ACPConnection
@@ -225,7 +258,7 @@ public actor ACPAgentConnection: RuntimeAgentControl {
                          allowedError: Int? = nil) async throws -> JSONRPCResponse {
         try Task.checkCancellation()
         let bridge = try connectedBridge()
-        let id = try bridge.sendLinkedRequest(call)
+        let id = try bridge.sendLinkedRequest(call, writeGate: writeAdmission.admit)
         defer { bridge.finishLinkedRequest(id) }
         let response = try await bridge.client.rpc.awaitResponse(id: id, timeout: timeout, notifyPeerOnCancel: true)
         if let error = response.error, error.code != allowedError {

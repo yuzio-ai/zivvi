@@ -49,6 +49,7 @@ def parse_args():
     parser.add_argument("--ignore-session-close", action="store_true")
     parser.add_argument("--session-new-gate", default="")
     parser.add_argument("--session-list-gate", default="")
+    parser.add_argument("--request-first-byte-gate", default="")
     parser.add_argument("--exit-on-session-close", action="store_true")
     parser.add_argument("--close-queued-update", action="store_true")
     parser.add_argument("--session-mutation-result", choices=["object", "null", "array", "number-meta", "null-meta"], default="object")
@@ -1097,8 +1098,19 @@ class FakeACPServer:
             box["response"] = message
             done.set()
 
+    def gated_request_lines(self):
+        arm = pathlib.Path(self.args.request_first_byte_gate)
+        release = arm.with_suffix(".release")
+        while prefix := sys.stdin.read(1):
+            if arm.exists():
+                arm.unlink()
+                self.record_receipt("request_first_byte")
+                self.wait_for_gate(release)
+            yield prefix + sys.stdin.readline()
+
     def serve(self):
-        for raw_line in sys.stdin:
+        lines = self.gated_request_lines() if self.args.request_first_byte_gate else sys.stdin
+        for raw_line in lines:
             line = raw_line.strip()
             if not line:
                 continue
