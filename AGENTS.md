@@ -5,6 +5,7 @@
 ## 工程入口与代码位置
 
 - 使用 [Zivvi.xcodeproj](Zivvi.xcodeproj) 的共享 `Zivvi` scheme 构建主应用和运行两组单元测试。新增源码、资源或测试时，确认目标 target 已包含该文件。
+- [Packages/SwiftACP](Packages/SwiftACP/) 提供独立的 `ACP` 库和 `ACPTests`。协议和帧传输在包内，应用策略、权限和监督回执在宿主模块。包内使用 SwiftPM 独立验证，再按影响面验证 Xcode 消费方。
 - `Features/` 的项目模块依赖限于 `AgentRuntimeCore` 和 `OrchestrationCore`，不得直接引用 `ACPRuntimeAdapter` 或 ACP 原始协议类型、解析后端会话文件或持有 SwiftData 模型。
 - 本地化目录 `Localizable.xcstrings` 分布在 `Zivvi`、`OrchestrationCore`、`ACPRuntimeAdapter` 和 `AgentRuntimeCore`，新增或删改用户可见文案时同步维护所属 target 的词条并清理过期键。变更第三方图标或服务商标识时同步更新 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 

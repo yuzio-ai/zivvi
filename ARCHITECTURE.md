@@ -8,12 +8,13 @@ Zivvi 负责项目、会话、状态编排及用户交互。接入的本地 ACP 
 
 | Target | 职责 | 直接依赖 |
 | --- | --- | --- |
-| `Zivvi` | App 装配、Features、DesignSystem、本地服务、资源与诊断 | `AgentRuntimeCore`、`OrchestrationCore`、`WorkspacePersistence`、`ACPRuntimeAdapter`、`ProcessSupervision`、`CProcessInspection`、`zivvi-supervisor` |
+| `Zivvi` | App 装配、Features、DesignSystem、本地服务、资源与诊断 | `AgentRuntimeCore`、`OrchestrationCore`、`WorkspacePersistence`、`ACPRuntimeAdapter`、`ProcessSupervision`、`CProcessInspection`、`zivvi-supervisor`、`ACP`（嵌入与签名） |
 | [AgentRuntimeCore](Modules/AgentRuntimeCore/) | 中立运行时接口、领域事件、能力、历史模型及 FakeRuntime | — |
 | [OrchestrationCore](Modules/OrchestrationCore/) | 工作台和会话控制、草稿、接力及时间线投影 | `AgentRuntimeCore` |
 | [WorkspacePersistence](Modules/WorkspacePersistence/) | 使用 SwiftData 实现工作台存储接口 | `OrchestrationCore` |
-| [ACPRuntimeAdapter](Modules/ACPRuntimeAdapter/) | ACP 能力协商、连接池、请求与领域事件映射、历史回放和客户端服务 | `AgentRuntimeCore`、`ProcessSupervision` |
-| [ProcessSupervision](Modules/ProcessSupervision/) | JSON-RPC stdio 传输、进程身份和受管进程清理 | `CProcessInspection` |
+| [ACPRuntimeAdapter](Modules/ACPRuntimeAdapter/) | 连接和会话端点策略、运行时投影、历史回放、权限与本地客户端服务 | `AgentRuntimeCore`、`ACP`、`ProcessSupervision` |
+| [SwiftACP / ACP](Packages/SwiftACP/) | ACP v1 客户端与 wire 模型、JSON-RPC 请求关联、会话路由、可注入完整帧传输及 macOS stdio | — |
+| [ProcessSupervision](Modules/ProcessSupervision/) | 受监督 stdio 装配、进程身份、stderr 和清理回执 | `ACP`、`CProcessInspection` |
 | [zivvi-supervisor](ZivviSupervisor/) | 内嵌的独立监督进程，监护受管进程组 | `ProcessSupervision`、`CProcessInspection` |
 | [CProcessInspection](Modules/CProcessInspection/) | Darwin 进程身份检查 | — |
 
@@ -34,9 +35,9 @@ Zivvi 负责项目、会话、状态编排及用户交互。接入的本地 ACP 
 
 [连接与多会话契约](docs/design/acp-shared-connection.md)维护启动配置维度、预连接、握手能力、独立进程回退、认证、重连、历史及 `session/close` 的详细规则。预连接只启动和握手。新会话需要已启用的 Agent。已有会话保留原绑定，Agent 不可用时提示用户处理。运行时能力按具体 Agent 和连接启用。`RuntimeCapability` 包含测试运行时可实现的通用能力，当前 ACP 适配器未提供 `queuedPrompts`。 [运行时接口](Modules/AgentRuntimeCore/Runtime.swift) · [连接池](Modules/ACPRuntimeAdapter/ACPConnectionPool.swift) · [运行控制](docs/design/session-run-timeline.md#运行控制)
 
-共享传输按 `sessionId` 分发会话事件，并按 JSON-RPC 请求 ID 关联响应和取消。早到事件有界暂存并在确认会话归属后交付。历史回放、迟到事件与实时执行按会话、实例及读取代际核对。普通停止请求取消当前轮，终态按原轮次结果确认。关闭指定会话以及终止整个受管连接各有独立的生命周期。未确认进程清理时，受影响的执行入口继续阻塞。 [事件路由](Modules/ACPRuntimeAdapter/ACPSharedHost.swift) · [传输与清理](Modules/ProcessSupervision/JSONRPCProcess.swift)
+SwiftACP 按精确的 `sessionId` 字节和 JSON-RPC ID 路由会话事件及请求，早到事件有界暂存。Host 串行派发并控制绑定时机，负责打开、关闭、退役和待核对状态。历史回放、迟到事件与实时执行按会话、实例及读取代际核对。普通停止取消当前轮，终态按原轮次结果确认。 [协议路由](Packages/SwiftACP/Sources/ACP/ACPSessionRouter.swift) · [宿主派发](Modules/ACPRuntimeAdapter/ACPSharedHost.swift)
 
-JSON-RPC 使用按 LF 分帧的 stdout，stderr 独立用于诊断。接收有界并施加反压，写入应用 `F_SETNOSIGPIPE`。请求、启动和关闭采用有界等待。连接关闭时结束未决请求，状态修改结果未知时需要核对，避免自动重试。监督器用实例标记、已观测谱系与进程身份确认受管对象，按需升级终止信号。受管清理确认只说明进程生命周期结果。 [传输实现](Modules/ProcessSupervision/JSONRPCProcess.swift) · [监督实现](ZivviSupervisor/SupervisedProcess.swift)
+协议引擎按接收序号处理帧，并将响应直接交给请求等待器。stdio 按 LF 分帧，接收有界并施加反压，写入应用 `F_SETNOSIGPIPE`。共享连接的退役检查覆盖首个成功写入字节。连接关闭时结束未决请求，状态修改结果未知时需要核对，避免自动重试。ProcessSupervision 独立读取 stderr，按实例标记、已观测谱系与进程身份核对受管对象及清理。会话释放、传输结束与监督清理分别确认。 [收发引擎](Packages/SwiftACP/Sources/ACP/JSONRPCConnection.swift) · [进程装配](Modules/ProcessSupervision/JSONRPCProcess.swift) · [监督进程](ZivviSupervisor/SupervisedProcess.swift) · [能力矩阵与迁移](docs/design/swift-acp-sdk.md)
 
 ## 交接、存储与恢复
 

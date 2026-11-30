@@ -61,6 +61,8 @@
 - 对话和输入见[会话详情](docs/design/session-detail-ui-v5.md)、[输入区发送方式](docs/design/composer-send-mode-placement.md)、[智能体与模型](docs/design/session-model-picker.md)和[接力展示](docs/design/session-switch-presentation.md)。接力步骤与存储契约共用[会话接力规格](docs/design/session-agent-handoff.md#2-用户流程)。
 - 设置和前景面板见[设置组织](docs/design/settings-organization.md)、[智能体设置](docs/design/provider-settings.md)、[确认弹窗](docs/design/confirmation-dialogs.md)和[审批弹窗](docs/design/tool-approval-dialog/README.md)。
 
+- ACP 连接和多会话行为见[常驻连接契约](docs/design/acp-shared-connection.md)，模块与 SDK 边界见[软件架构](ARCHITECTURE.md#acp-连接与会话)。
+
 ### 视觉与交互验收
 
 实施 UI 改动前，对照本节、受影响页面的现行规格、共享 Token 和组件。默认交付按项目规则记录工程结果，包括构建、功能和回归。

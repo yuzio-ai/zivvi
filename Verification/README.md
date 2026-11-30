@@ -24,6 +24,24 @@ Scripts/run-isolated-verify.sh --scheme Zivvi --action test \
 
 XCTest 进程通过 `QuotaCLIProcessPolicy` 跳过 Codex 和 Antigravity 额度探测。其他诊断可使用 `--fake` 或 `ZIVVI_DISABLE_QUOTA_PROBES=1`。
 
+## SwiftACP 独立验证
+
+独立包的测试只导入公开的 `ACP` API。真实 Pipe、受监督进程、共享连接退役、授权和历史恢复由 Xcode 宿主测试覆盖。
+
+```sh
+Scripts/run-isolated-verify.sh -- swift build --package-path Packages/SwiftACP
+Scripts/run-isolated-verify.sh -- swift test --package-path Packages/SwiftACP
+Scripts/run-isolated-verify.sh --scheme Zivvi --action test \
+  --only-testing ProcessSupervisionTests \
+  --only-testing ZivviTests/ACPRuntimeTests \
+  --only-testing ZivviTests/ACPWorkspaceTests \
+  --only-testing ZivviTests/ACPOnlyMigrationTests \
+  --only-testing ZivviTests/ACPSessionTitleTests \
+  --only-testing ZivviTests/SessionHandoffTests
+```
+
+在外层沙箱拒绝启动 SwiftPM 的嵌套 Manifest 沙箱时，独立零依赖包可以在已隔离工作区内给 `swift build` 或 `swift test` 增加 `--disable-sandbox`。 [包入口](../Packages/SwiftACP/README.md)
+
 ## ACP 兼容性探针
 
 独立验证 ACP v1（`protocolVersion: 1`）客户端传输、握手、模型/模式探测、权限交互、取消中断、会话恢复（`session/load`）及 `zivvi-supervisor` 进程树监督清理。支持无外部依赖的合成夹具 `Verification/Fixtures/fake-acp.py` 以及真实 ACP v1 Agent（默认自动探测 Antigravity CLI `agy acp`）。

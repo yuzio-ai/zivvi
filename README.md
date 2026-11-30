@@ -88,6 +88,8 @@ Scripts/run-isolated-verify.sh --scheme Zivvi --action test \
   --only-testing ZivviTests/Workbench20Tests/testAntigravityQuotaParsingAndMultiPeriodLowestMetric
 ```
 
+[SwiftACP](Packages/SwiftACP/README.md) 与 Zivvi 共用仓库，通过 Xcode 本地 Swift Package 使用。SDK 可独立构建和测试。
+
 合成 ACP 集成验证可运行 `Scripts/run-isolated-verify.sh --tool acp-compat-probe -- --suite fake`。更多用法见[验证工具说明](Verification/README.md)及[诊断隔离配置](Verification/README.md#隔离验证操作)。
 
 ## 设计与报告
