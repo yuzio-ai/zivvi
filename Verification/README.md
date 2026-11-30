@@ -42,6 +42,10 @@ Scripts/run-isolated-verify.sh --tool acp-compat-probe -- --suite real --command
 | `local` | 针对本机真实 ACP v1 Agent（默认 `agy acp`）执行无推理 `initialize` / `session/new` / 能力与模式/模型字段探测及监督退出清洁度检查 | 无 |
 | `real` | 显式授权后的真实模型对话、工具执行、权限交互、取消与恢复验证 | 有 |
 
+探针报告默认写入 `.verification-runs/acp-compat-probe/<runID>/`。指定 `--output` 时使用新目录或空目录。每个 `--arg` 的下一项原样传给 Agent。报告保留用例、结果、耗时、失败类别及可用的数值协议错误码。能力、会话元数据和命令参数只记计数或状态。日志记录用例结果及失败类别。原始错误、Agent 进程输出和夹具回执留在验证执行过程。
+
+通过隔离脚本的 `--tool` 和 `--evidence-dir` 自动导出 JSON 时，使用探针的默认输出位置。
+
 ## 隔离验证操作
 
 本节适用于工程验证和已获授权的原生验收，执行边界见[项目规范](../AGENTS.md#构建与验证)。

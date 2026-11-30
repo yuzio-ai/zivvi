@@ -11,72 +11,123 @@ let projectRoot = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .deletingLastPathComponent()
     .deletingLastPathComponent()
-let args = CommandLine.arguments
+struct ProbeOptions {
+    private var values: [String: String] = [:]
+    private(set) var agentArguments: [String] = []
+    private(set) var supervised = true
+    private(set) var allowsRealPermissions = false
 
-@MainActor
-func option(_ name: String, _ fallback: String? = nil) -> String? {
-    guard let index = args.firstIndex(of: name), args.indices.contains(index + 1) else { return fallback }
-    return args[index + 1]
-}
-
-@MainActor
-func repeatedOption(_ name: String) -> [String] {
-    var values: [String] = []
-    var index = 0
-    while index < args.count {
-        if args[index] == name, index + 1 < args.count {
-            values.append(args[index + 1])
-            index += 2
-        } else {
-            index += 1
+    init?(_ arguments: ArraySlice<String>) {
+        var remaining = arguments.makeIterator()
+        while let option = remaining.next() {
+            switch option {
+            case "--suite", "--command", "--proxy", "--prompt", "--output", "--cwd":
+                guard let value = remaining.next() else { return nil }
+                values[option] = values[option] ?? value
+            case "--arg":
+                guard let value = remaining.next() else { return nil }
+                agentArguments.append(value)
+            case "--unsupervised":
+                supervised = false
+            case "--allow-permissions":
+                allowsRealPermissions = true
+            default:
+                return nil
+            }
         }
     }
-    return values
+
+    subscript(_ option: String) -> String? { values[option] }
 }
 
-let suite = option("--suite", "fake") ?? "fake"
-try require(["fake", "local", "real"].contains(suite), "Unknown --suite '\(suite)'. Expected fake, local, or real.")
+guard let options = ProbeOptions(CommandLine.arguments.dropFirst()) else {
+    FileHandle.standardError.write(Data("Invalid ACP probe options.\n".utf8))
+    exit(1)
+}
+let suite = options["--suite"] ?? "fake"
+guard ["fake", "local", "real"].contains(suite) else {
+    FileHandle.standardError.write(Data("Invalid --suite. Expected fake, local, or real.\n".utf8))
+    exit(1)
+}
 
-let explicitCommand = option("--command")
-let explicitArgs = repeatedOption("--arg")
+let explicitCommand = options["--command"]
 let defaultAntigravity = ACPConfiguration.detectedAntigravityPath() ?? "/opt/homebrew/bin/agy"
 let targetCommand = explicitCommand ?? defaultAntigravity
 let targetArgs: [String] = {
-    if !explicitArgs.isEmpty { return explicitArgs }
+    if !options.agentArguments.isEmpty { return options.agentArguments }
     if explicitCommand == nil || URL(fileURLWithPath: targetCommand).lastPathComponent == "agy" {
         return ["acp"]
     }
     return []
 }()
 
-let proxy = option("--proxy", "") ?? ""
-let supervised = !args.contains("--unsupervised")
-let allowRealPermissions = args.contains("--allow-permissions")
-let customPrompt = option("--prompt")
+let proxy = options["--proxy"] ?? ""
+let supervised = options.supervised
+let allowRealPermissions = options.allowsRealPermissions
+let customPrompt = options["--prompt"]
+let explicitCWD = options["--cwd"]
 let fakeFixtureURL = projectRoot.appendingPathComponent("Verification/Fixtures/fake-acp.py")
+if suite == "fake", !fm.isReadableFile(atPath: fakeFixtureURL.path) {
+    FileHandle.standardError.write(Data("The ACP probe fixture is unavailable.\n".utf8))
+    exit(1)
+}
 
-let runID = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-") + "-" + suite
+let timestamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+let runID = "\(timestamp)-\(suite)-\(UUID().uuidString)"
 let defaultOutput = projectRoot.appendingPathComponent(".verification-runs/acp-compat-probe/\(runID)")
-let output = URL(fileURLWithPath: option("--output", defaultOutput.path) ?? defaultOutput.path)
-try fm.createDirectory(at: output, withIntermediateDirectories: true)
-
+let output = URL(fileURLWithPath: options["--output"] ?? defaultOutput.path)
+let outputLock = output.appendingPathComponent(".acp-probe-in-progress", isDirectory: true)
 let tempWork = fm.temporaryDirectory.appendingPathComponent("Zivvi-acp-compat-probe-\(UUID().uuidString)")
-try fm.createDirectory(at: tempWork, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-defer { try? fm.removeItem(at: tempWork) }
+do {
+    try fm.createDirectory(at: output, withIntermediateDirectories: true)
+} catch {
+    FileHandle.standardError.write(Data("Could not prepare ACP probe directories.\n".utf8))
+    exit(1)
+}
+guard mkdir(outputLock.path, 0o700) == 0 else {
+    FileHandle.standardError.write(Data("Could not reserve ACP probe output directory.\n".utf8))
+    exit(1)
+}
+guard (try? fm.contentsOfDirectory(atPath: output.path)) == [outputLock.lastPathComponent] else {
+    _ = rmdir(outputLock.path)
+    FileHandle.standardError.write(Data("ACP probe output directory must be empty.\n".utf8))
+    exit(1)
+}
+do {
+    try fm.createDirectory(at: tempWork, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+} catch {
+    _ = rmdir(outputLock.path)
+    FileHandle.standardError.write(Data("Could not prepare ACP probe directories.\n".utf8))
+    exit(1)
+}
 
-let baseCWD: URL = {
-    if let explicitCWD = option("--cwd") {
-        return URL(fileURLWithPath: explicitCWD, isDirectory: true)
+@MainActor
+func finishProbe(_ status: Int32) -> Never {
+    try? fm.removeItem(at: tempWork)
+    guard rmdir(outputLock.path) == 0 else {
+        FileHandle.standardError.write(Data("Could not release ACP probe output directory.\n".utf8))
+        exit(1)
     }
-    return tempWork
-}()
+    exit(status)
+}
 
 var results: [Record] = []
+var resultWriteFailed = false
 
 @MainActor
 func save(_ value: Any, _ name: String) throws {
     let data = try JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed])
     try data.write(to: output.appendingPathComponent(name), options: .atomic)
+}
+
+func probeFailureSummary(_ error: any Error) -> (kind: String, rpcCode: Int?) {
+    switch error {
+    case let failure as RuntimeFailure: return (failure.kind.rawValue, nil)
+    case let rpcError as JSONRPCError: return ("jsonRPC", rpcError.code)
+    case is ProbeError: return ("probeCheck", nil)
+    case is CancellationError: return ("cancelled", nil)
+    default: return ("unexpected", nil)
+    }
 }
 
 @MainActor
@@ -87,10 +138,21 @@ func runCase(_ id: String, _ body: @MainActor () async throws -> Record) async {
         results.append(["case": id, "status": "pass", "seconds": Date().timeIntervalSince(started), "evidence": evidence])
         print("PASS \(id)")
     } catch {
-        results.append(["case": id, "status": "fail", "seconds": Date().timeIntervalSince(started), "error": String(describing: error)])
-        print("FAIL \(id): \(error)")
+        let failure = probeFailureSummary(error)
+        var result: Record = ["case": id, "status": "fail", "seconds": Date().timeIntervalSince(started),
+                              "failureKind": failure.kind]
+        if let rpcCode = failure.rpcCode { result["rpcErrorCode"] = rpcCode }
+        results.append(result)
+        print("FAIL \(id) (\(failure.kind))")
     }
-    try? save(results, "results.json")
+    do {
+        try save(results, "results.json")
+    } catch {
+        if !resultWriteFailed {
+            FileHandle.standardError.write(Data("Could not write ACP probe results.\n".utf8))
+        }
+        resultWriteFailed = true
+    }
 }
 
 /// Collects `AgentEvent`s from an `ACPRuntime` stream on a background task.
@@ -164,17 +226,9 @@ func fakeConfiguration(
     )
 }
 
-@MainActor
-func sanitizeKeys(_ record: Record?) -> [String] {
-    guard let record else { return [] }
-    return record.keys.sorted()
-}
-
 // MARK: - Fake Suite (Zero External Dependencies)
 
 if suite == "fake" {
-    try require(fm.isReadableFile(atPath: fakeFixtureURL.path), "Missing fake-acp.py fixture at \(fakeFixtureURL.path)")
-
     await runCase("acp-compat/fake/check-connection") {
         let cwd = try makeSubdir("fake-check")
         let healthy = await ACPRuntime.checkConnection(fakeConfiguration(workspace: cwd))
@@ -196,14 +250,13 @@ if suite == "fake" {
         try require(!options.models.isEmpty && !options.thinkingLevels.isEmpty, "inspectModels returned empty metadata")
 
         return [
-            "agentName": healthy.agentName ?? NSNull(),
-            "agentVersion": healthy.agentVersion ?? NSNull(),
+            "agentInfoPresent": healthy.agentName != nil || healthy.agentVersion != nil,
             "modesCount": healthy.capabilitiesSummary.modesCount,
             "modelsCount": healthy.capabilitiesSummary.modelsCount,
             "mismatchRejected": true,
             "authDetected": true,
-            "inspectedModels": options.models.map(\.modelID),
-            "inspectedThinkingLevels": options.thinkingLevels
+            "inspectedModelCount": options.models.count,
+            "inspectedThinkingLevelCount": options.thinkingLevels.count
         ]
     }
 
@@ -414,9 +467,6 @@ if suite == "fake" {
             try require(ProcessIdentity.read(pid).map { $0.sameProcess(as: terminal) } != true,
                         "Session close left a terminal process running")
         } catch {
-            if let data = try? Data(contentsOf: receipts) {
-                try? data.write(to: output.appendingPathComponent("client-receipts.jsonl"))
-            }
             try? await runtime.close(force: true)
             throw error
         }
@@ -494,7 +544,7 @@ if suite == "fake" {
 
         try await runtime.close(force: false)
         return [
-            "sessionID": session.id,
+            "hasSessionId": !session.id.isEmpty,
             "hasAssistantText": hasAssistantText,
             "hasNativeDiff": hasNativeDiff,
             "hasPlan": hasPlan,
@@ -663,7 +713,7 @@ if suite == "fake" {
 
 if suite == "local" {
     await runCase("acp-compat/local/initialize-and-session-new") {
-        let cwd = option("--cwd") != nil ? baseCWD : try makeSubdir("local-probe")
+        let cwd = try explicitCWD.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? makeSubdir("local-probe")
         let config = ACPConfiguration(
             executable: URL(fileURLWithPath: targetCommand),
             arguments: targetArgs,
@@ -681,12 +731,11 @@ if suite == "local" {
             supervised: supervised,
             supervisionRoot: tempWork
         )
-
-        var observed: Record = [
-            "command": config.executable.path,
-            "arguments": config.arguments,
-            "supervised": supervised
-        ]
+        var closed = false
+        defer {
+            if !closed { try? transport.close(timeout: 5) }
+        }
+        var observed: Record = ["supervised": supervised]
 
         let initParams: Record = [
             "protocolVersion": ACPProtocol.supportedVersion,
@@ -701,7 +750,7 @@ if suite == "local" {
             params: initParams,
             timeout: 15
         )
-        try require(!initResp.isError, "initialize returned JSON-RPC error: \(initResp.error?.description ?? "unknown")")
+        if let error = initResp.error { throw error }
         guard let initRecord = initResp.resultRecord else {
             throw ProbeError.failure("initialize returned non-object result")
         }
@@ -710,11 +759,6 @@ if suite == "local" {
         }
         try require(parsedInit.protocolVersion == 1, "Expected protocolVersion == 1, got \(parsedInit.protocolVersion)")
 
-        let agentInfoSummary: Record = [
-            "name": parsedInit.agentInfo?.name ?? NSNull(),
-            "title": parsedInit.agentInfo?.title ?? NSNull(),
-            "version": parsedInit.agentInfo?.version ?? NSNull()
-        ]
         let capabilitiesSummary: Record = [
             "loadSession": parsedInit.agentCapabilities.loadSession,
             "imagePrompt": parsedInit.agentCapabilities.promptCapabilities.image,
@@ -723,15 +767,11 @@ if suite == "local" {
             "mcpHTTP": parsedInit.agentCapabilities.mcpCapabilities.http,
             "mcpSSE": parsedInit.agentCapabilities.mcpCapabilities.sse
         ]
-        let authMethodsSummary: [Record] = parsedInit.authMethods.map { method in
-            ["id": method.id, "name": method.name]
-        }
         let initializeSummary: Record = [
             "protocolVersion": parsedInit.protocolVersion,
-            "topLevelKeys": sanitizeKeys(initRecord),
-            "agentInfo": agentInfoSummary,
+            "agentInfoPresent": parsedInit.agentInfo != nil,
             "agentCapabilities": capabilitiesSummary,
-            "authMethods": authMethodsSummary
+            "authMethodCount": parsedInit.authMethods.count
         ]
         observed["initialize"] = initializeSummary
 
@@ -749,38 +789,22 @@ if suite == "local" {
             observed["sessionNew"] = errorSummary
         } else if let sessionRecord = sessionResp.resultRecord {
             let meta = ACPSessionMetadata.parse(sessionRecord)
-            let defaultProvider = parsedInit.agentInfo?.name ?? "acp"
-            let modesList: [Record] = meta.availableModesList().map { mode in
-                ["id": mode.id, "name": mode.name]
-            }
-            let modelsList: [Record] = meta.availableRuntimeModels(defaultProvider: defaultProvider).map { model in
-                ["id": model.modelID, "name": model.name]
-            }
-            let configOptionsList: [Record] = meta.configOptions.map { option in
-                [
-                    "id": option.id,
-                    "category": option.category ?? NSNull(),
-                    "currentValue": option.currentValue,
-                    "optionCount": option.options.count
-                ]
-            }
             let sessionSummary: Record = [
-                "topLevelKeys": sanitizeKeys(sessionRecord),
                 "hasSessionId": (sessionRecord["sessionId"] as? String)?.isEmpty == false,
-                "currentModeId": meta.currentModeID() ?? NSNull(),
-                "modes": modesList,
-                "currentModelId": meta.currentModelID() ?? NSNull(),
-                "models": modelsList,
-                "configOptions": configOptionsList
+                "hasCurrentMode": meta.currentModeID() != nil,
+                "modeCount": meta.availableModesList().count,
+                "hasCurrentModel": meta.currentModelID() != nil,
+                "modelCount": meta.availableRuntimeModels(defaultProvider: "acp").count,
+                "configOptionCount": meta.configOptions.count
             ]
             observed["sessionNew"] = sessionSummary
         }
 
         try transport.close(timeout: 5)
-        let supervisionState = transport.supervisionStatus["state"] as? String ?? (supervised ? "unknown" : "unsupervised")
-        observed["supervisionState"] = supervisionState
+        closed = true
         if supervised {
-            try require(supervisionState == "clean", "Expected clean supervised shutdown, got \(supervisionState)")
+            try require(transport.supervisionStatus["state"] as? String == "clean", "Expected clean supervised shutdown")
+            observed["supervisedCleanupConfirmed"] = true
         }
 
         try save(observed, "local-probe-observed.json")
@@ -788,7 +812,7 @@ if suite == "local" {
     }
 
     await runCase("acp-compat/local/runtime-self-check") {
-        let cwd = option("--cwd") != nil ? baseCWD : try makeSubdir("local-self-check")
+        let cwd = try explicitCWD.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? makeSubdir("local-self-check")
         let config = ACPConfiguration(
             executable: URL(fileURLWithPath: targetCommand),
             arguments: targetArgs,
@@ -801,25 +825,24 @@ if suite == "local" {
         try require(check.protocolVersion == .compatible(1), "Expected protocolVersion compatible(1), got \(check.protocolVersion)")
         try require(!check.cleanupUnconfirmed, "Supervised cleanup was not confirmed")
 
-        var inspectedModels: [String] = []
-        var inspectedThinking: [String] = []
+        var inspectedModelCount = 0
+        var inspectedThinkingLevelCount = 0
         if check.isReady {
             let options = try await ACPRuntime.inspectModels(config, model: nil)
-            inspectedModels = options.models.map(\.modelID)
-            inspectedThinking = options.thinkingLevels
+            inspectedModelCount = options.models.count
+            inspectedThinkingLevelCount = options.thinkingLevels.count
         }
 
         return [
             "isReady": check.isReady,
-            "agentName": check.agentName ?? NSNull(),
-            "agentVersion": check.agentVersion ?? NSNull(),
+            "agentInfoPresent": check.agentName != nil || check.agentVersion != nil,
             "authRequired": check.authRequired,
             "loadSession": check.capabilitiesSummary.loadSession,
             "imagePrompt": check.capabilitiesSummary.imagePrompt,
             "modesCount": check.capabilitiesSummary.modesCount,
             "modelsCount": check.capabilitiesSummary.modelsCount,
-            "inspectedModels": inspectedModels,
-            "inspectedThinkingLevels": inspectedThinking,
+            "inspectedModelCount": inspectedModelCount,
+            "inspectedThinkingLevelCount": inspectedThinkingLevelCount,
             "cleanupUnconfirmed": check.cleanupUnconfirmed
         ]
     }
@@ -829,7 +852,7 @@ if suite == "local" {
 
 if suite == "real" {
     await runCase("acp-compat/real/connect-prompt-and-resume") {
-        let cwd = option("--cwd") != nil ? baseCWD : try makeSubdir("real-turn")
+        let cwd = try explicitCWD.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? makeSubdir("real-turn")
         let config = ACPConfiguration(
             executable: URL(fileURLWithPath: targetCommand),
             arguments: targetArgs,
@@ -889,9 +912,9 @@ if suite == "real" {
         }
 
         return [
-            "sessionID": session.id,
-            "model": session.model,
-            "modeID": session.modeID ?? NSNull(),
+            "hasSessionId": !session.id.isEmpty,
+            "hasModel": session.modelID != nil,
+            "hasMode": session.modeID != nil,
             "replyChars": replyChars,
             "resumable": session.resumable,
             "resumedCleanly": resumed
@@ -899,15 +922,16 @@ if suite == "real" {
     }
 }
 
-try save([
-    "runID": runID,
-    "suite": suite,
-    "command": suite == "fake" ? fakeFixtureURL.path : targetCommand,
-    "arguments": suite == "fake" ? [] : targetArgs,
-    "results": results
-], "run.json")
-
-print("Evidence: \(output.path)")
-let hasFailure = results.contains { $0["status"] as? String == "fail" }
-try? fm.removeItem(at: tempWork)
-exit(hasFailure ? 1 : 0)
+do {
+    try save([
+        "runID": runID,
+        "suite": suite,
+        "argumentCount": suite == "fake" ? 0 : targetArgs.count,
+        "results": results
+    ], "run.json")
+} catch {
+    FileHandle.standardError.write(Data("Could not write ACP probe evidence.\n".utf8))
+    finishProbe(1)
+}
+if !resultWriteFailed { print("ACP probe evidence written.") }
+finishProbe(resultWriteFailed || results.contains { $0["status"] as? String == "fail" } ? 1 : 0)
