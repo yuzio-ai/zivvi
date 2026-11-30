@@ -1,3 +1,4 @@
+import ACP
 import Foundation
 import AgentRuntimeCore
 import ProcessSupervision
@@ -27,10 +28,10 @@ final class ACPClientServices: @unchecked Sendable {
 
     func handle(_ request: JSONRPCRequest, sessionID: String?, broker: ACPInteractionBroker) {
         let permission: RuntimeACPClientPermissions
-        switch request.method {
-        case "fs/read_text_file": permission = .readFiles
-        case "fs/write_text_file": permission = .writeFiles
-        case "terminal/create", "terminal/output", "terminal/wait_for_exit", "terminal/kill", "terminal/release":
+        switch request.clientMethod {
+        case .readTextFile: permission = .readFiles
+        case .writeTextFile: permission = .writeFiles
+        case .createTerminal, .terminalOutput, .waitForTerminal, .killTerminal, .releaseTerminal:
             permission = .terminals
         default:
             error(request.id, code: -32601, message: "Unknown client method")
@@ -40,19 +41,19 @@ final class ACPClientServices: @unchecked Sendable {
             error(request.id, code: -32601, message: "Client capability not enabled")
             return
         }
-        guard let sessionID, request.params["sessionId"] as? String == sessionID else {
+        guard let sessionID, request.sessionID == sessionID else {
             error(request.id, code: -32002, message: "Unknown session")
             return
         }
         guard lock.withLock({ !closed && waiting[request.id] == nil && writes[request.id] == nil }) else { return }
         do {
-            switch request.method {
-            case "fs/read_text_file":
+            switch request.clientMethod {
+            case .readTextFile:
                 let line = try Self.integer(request.params, "line", minimum: 1)
                 let limit = try Self.integer(request.params, "limit", minimum: 0)
                 let content = try files.read(try Self.string(request.params, "path"), line: line, limit: limit)
-                try client.sendResponse(id: request.id, result: ["content": content])
-            case "fs/write_text_file":
+                try client.rpc.sendResponse(id: request.id, result: ["content": content])
+            case .writeTextFile:
                 try write(request, broker: broker)
             default:
                 try terminalRequest(request)
@@ -65,7 +66,7 @@ final class ACPClientServices: @unchecked Sendable {
     func respondToApproval(_ id: JSONRPCID, payload: Record) throws {
         let write = lock.withLock { writes.removeValue(forKey: id) }
         guard let write else {
-            try client.sendResponse(id: id, result: payload)
+            try client.rpc.sendResponse(id: id, result: payload)
             return
         }
         let outcome = payload["outcome"] as? Record
@@ -75,7 +76,7 @@ final class ACPClientServices: @unchecked Sendable {
                   lock.withLock({ !closed }) {
             do {
                 try files.write(write.path, content: write.content, confirmed: true)
-                try client.sendResponse(id: id, result: [:] as Record)
+                try client.rpc.sendResponse(id: id, result: [:] as Record)
             } catch { respondToError(id, error: error) }
         } else {
             error(id, code: -32001, message: "File write denied")
@@ -113,8 +114,7 @@ final class ACPClientServices: @unchecked Sendable {
             }
             var diff: Record = ["type": "diff", "path": path, "newText": content]
             diff["oldText"] = previousText
-            lock.withLock { writes[request.id] = (path, content) }
-            let approval = JSONRPCRequest(id: request.id, method: ACPProtocol.Method.sessionRequestPermission, params: [
+            let approval: Record = [
                 "toolCall": [
                     "title": String(localized: "批准写入项目配置文件", bundle: #bundle),
                     "kind": "edit", "locations": [["path": path]],
@@ -124,33 +124,34 @@ final class ACPClientServices: @unchecked Sendable {
                     ["optionId": "write", "kind": "allow_once", "name": String(localized: "允许写入", bundle: #bundle)],
                     ["optionId": "deny", "kind": "reject_once", "name": String(localized: "拒绝", bundle: #bundle)]
                 ]
-            ], paramsJSON: nil, raw: [:])
-            do { try broker.accept(approval, workingDirectory: configuration.workspace.path) }
+            ]
+            lock.withLock { writes[request.id] = (path, content) }
+            do { try broker.accept(id: request.id, params: approval, workingDirectory: configuration.workspace.path) }
             catch {
                 _ = lock.withLock { writes.removeValue(forKey: request.id) }
                 throw error
             }
             return
         }
-        try client.sendResponse(id: request.id, result: [:] as Record)
+        try client.rpc.sendResponse(id: request.id, result: [:] as Record)
     }
 
     private func terminalRequest(_ request: JSONRPCRequest) throws {
-        if request.method == "terminal/create" {
+        if request.clientMethod == .createTerminal {
             try createTerminal(request)
             return
         }
         let id = try Self.string(request.params, "terminalId")
         guard let terminal = lock.withLock({ terminals[id] }) else { throw Failure.unknownTerminal }
-        switch request.method {
-        case "terminal/output":
-            try client.sendResponse(id: request.id, result: terminal.snapshot())
-        case "terminal/wait_for_exit":
+        switch request.clientMethod {
+        case .terminalOutput:
+            try client.rpc.sendResponse(id: request.id, result: terminal.snapshot())
+        case .waitForTerminal:
             respondAfterExit(request.id, terminal: terminal, includeExit: true)
-        case "terminal/kill":
+        case .killTerminal:
             terminal.terminate()
             respondAfterExit(request.id, terminal: terminal, includeExit: false)
-        case "terminal/release":
+        case .releaseTerminal:
             terminal.terminate()
             // Keep ownership until the child and its descendants have exited.
             respondAfterExit(request.id, terminal: terminal, includeExit: false, releasedID: id)
@@ -179,7 +180,7 @@ final class ACPClientServices: @unchecked Sendable {
             terminals[id] = try ACPClientTerminal(command: command, args: args, cwd: cwd, environment: env,
                                                   limit: limit, supervisionRoot: configuration.handoffCleanup?.directory)
         }
-        try client.sendResponse(id: request.id, result: ["terminalId": id])
+        try client.rpc.sendResponse(id: request.id, result: ["terminalId": id])
     }
 
     private func respondAfterExit(_ id: JSONRPCID, terminal: ACPClientTerminal, includeExit: Bool, releasedID: String? = nil) {
@@ -205,7 +206,7 @@ final class ACPClientServices: @unchecked Sendable {
             }
             if claimed, let result {
                 if terminal.didConfirmCleanup {
-                    try? client.sendResponse(id: id, result: includeExit ? result : [:])
+                    try? client.rpc.sendResponse(id: id, result: includeExit ? result : [:])
                 } else {
                     error(id, code: -32603, message: "Terminal cleanup unconfirmed")
                 }
@@ -244,7 +245,7 @@ final class ACPClientServices: @unchecked Sendable {
     }
 
     private func error(_ id: JSONRPCID, code: Int, message: String) {
-        try? client.sendErrorResponse(id: id, code: code, message: message)
+        try? client.rpc.sendErrorResponse(id: id, code: code, message: message)
     }
 
     private enum Failure: Error {

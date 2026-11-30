@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import ACP
 
 public typealias Record = [String: Any]
 public enum ProbeError: Error, CustomStringConvertible {
@@ -12,31 +13,23 @@ public func require(_ condition: Bool, _ message: String) throws {
 
 /// Strict LF framing; retain bytes until a complete UTF-8 record is available.
 public struct JSONLDecoder {
-    public private(set) var pending = Data()
-    private var scanned = 0
-    private let maximumRecordBytes: Int?
+    private var framer: JSONLFramer
+    public var pending: Data { framer.pending }
     public private(set) var decodedSizes: [Int] = []
-    public init(maximumRecordBytes: Int? = nil) { self.maximumRecordBytes = maximumRecordBytes }
+
+    public init(maximumRecordBytes: Int? = nil) {
+        framer = JSONLFramer(maximumRecordBytes: maximumRecordBytes)
+    }
+
     public mutating func feed(_ bytes: Data) throws -> [Record] {
-        pending.append(bytes)
-        var records: [Record] = []
-        decodedSizes = []
-        while let end = pending.dropFirst(scanned).firstIndex(of: 10) {
-            if let maximumRecordBytes, pending.distance(from: pending.startIndex, to: end) > maximumRecordBytes { throw ProbeError.failure("Protocol record exceeds size limit") }
-            var line = Data(pending[..<end])
-            pending.removeSubrange(...end)
-            scanned = 0
-            if line.last == 13 { line.removeLast() }
-            if line.isEmpty { continue }
-            guard let value = try JSONSerialization.jsonObject(with: line) as? Record else {
+        let frames = try framer.feed(bytes)
+        decodedSizes = frames.map(\.count)
+        return try frames.map { frame in
+            guard let value = try JSONSerialization.jsonObject(with: frame) as? Record else {
                 throw ProbeError.failure("Protocol record is not an object")
             }
-            records.append(value)
-            decodedSizes.append(line.count)
+            return value
         }
-        if let maximumRecordBytes, pending.count > maximumRecordBytes { throw ProbeError.failure("Protocol record exceeds size limit") }
-        scanned = pending.count
-        return records
     }
 }
 

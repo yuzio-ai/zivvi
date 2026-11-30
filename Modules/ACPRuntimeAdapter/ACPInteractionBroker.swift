@@ -1,3 +1,4 @@
+import ACP
 import Foundation
 import AgentRuntimeCore
 import ProcessSupervision
@@ -82,18 +83,22 @@ final class ACPInteractionBroker: @unchecked Sendable {
     }
 
     static func cancelledOutcomePayload() -> Record {
-        ["outcome": ["outcome": "cancelled"]]
+        ACPPermissionOutcome.cancelled.payload
     }
 
     static func selectedOutcomePayload(optionID: String) -> Record {
-        ["outcome": ["outcome": "selected", "optionId": optionID]]
+        ACPPermissionOutcome.selected(optionID).payload
     }
 
     func accept(_ request: JSONRPCRequest, workingDirectory: String? = nil, now: Date = Date()) throws {
-        if case .string(let id) = request.id, id.utf8.count > Self.maximumIDBytes - 2 {
+        try accept(id: request.id, params: request.params, workingDirectory: workingDirectory, now: now)
+    }
+
+    func accept(id: JSONRPCID, params: Record, workingDirectory: String? = nil, now: Date = Date()) throws {
+        if case .string(let stringID) = id, stringID.utf8.count > Self.maximumIDBytes - 2 {
             throw RuntimeFailure(.protocolError, String(localized: "权限请求缺少有效标识。", bundle: #bundle))
         }
-        let key = Self.interactionKey(for: request.id)
+        let key = Self.interactionKey(for: id)
 
         let fresh: Bool = try lock.withLock {
             if seen.contains(key) { return false }
@@ -105,9 +110,9 @@ final class ACPInteractionBroker: @unchecked Sendable {
         }
         guard fresh else { return }
 
-        let rawOptions = ACPPermissionOptionPayload.parseList(request.params["options"])
+        let rawOptions = ACPPermissionOptionPayload.parseList(params["options"])
         guard !rawOptions.isEmpty, rawOptions.count <= Self.maximumOptionCount else {
-            try sendResponse(request.id, Self.cancelledOutcomePayload())
+            try sendResponse(id, Self.cancelledOutcomePayload())
             emit(.notice(String(localized: "权限请求选项无效或超过上限，已自动取消。", bundle: #bundle)))
             return
         }
@@ -118,7 +123,7 @@ final class ACPInteractionBroker: @unchecked Sendable {
             guard option.optionID.utf8.count <= Self.maximumOptionIDBytes,
                   option.name.utf8.count <= Self.maximumOptionNameBytes,
                   uniqueIDs.insert(option.optionID).inserted else {
-                try sendResponse(request.id, Self.cancelledOutcomePayload())
+                try sendResponse(id, Self.cancelledOutcomePayload())
                 emit(.notice(String(localized: "权限请求选项无效或超过上限，已自动取消。", bundle: #bundle)))
                 return
             }
@@ -126,24 +131,24 @@ final class ACPInteractionBroker: @unchecked Sendable {
             permissionOptions.append(RuntimePermissionOption(id: option.optionID, name: option.name, kind: mappedKind))
         }
 
-        let patch = request.params["toolCall"] as? Record ?? [:]
-        let toolKey = Self.toolKey(sessionID: request.params["sessionId"] as? String, toolCall: patch)
-        if request.params["sessionId"] is String, toolKey == nil {
-            try sendResponse(request.id, Self.cancelledOutcomePayload())
+        let patch = params["toolCall"] as? Record ?? [:]
+        let toolKey = Self.toolKey(sessionID: params["sessionId"] as? String, toolCall: patch)
+        if params["sessionId"] is String, toolKey == nil {
+            try sendResponse(id, Self.cancelledOutcomePayload())
             return
         }
         let toolCall = lock.withLock {
             Self.mergeToolCall(patch, into: toolKey.flatMap { toolCalls[$0] } ?? [:])
         }
         if let status = toolCall["status"] as? String, status == "completed" || status == "failed" {
-            try sendResponse(request.id, Self.cancelledOutcomePayload())
+            try sendResponse(id, Self.cancelledOutcomePayload())
             return
         }
         guard let interaction = permissionInteraction(
             requestID: key, toolCall: toolCall, options: permissionOptions,
             sessionDirectory: workingDirectory, createdAt: now
         ) else {
-            try sendResponse(request.id, Self.cancelledOutcomePayload())
+            try sendResponse(id, Self.cancelledOutcomePayload())
             emit(.notice(String(localized: "权限请求内容超过显示上限，已自动取消；未截断确认内容。", bundle: #bundle)))
             return
         }
@@ -151,11 +156,11 @@ final class ACPInteractionBroker: @unchecked Sendable {
         let accepted: Bool = lock.withLock {
             guard !paused, pending.count < Self.maximumPendingRequests else { return false }
             if let toolKey { retainToolCall(toolCall, for: toolKey) }
-            pending[key] = PendingEntry(rpcID: request.id, interaction: interaction, toolKey: toolKey, toolCall: toolCall)
+            pending[key] = PendingEntry(rpcID: id, interaction: interaction, toolKey: toolKey, toolCall: toolCall)
             return true
         }
         guard accepted else {
-            try sendResponse(request.id, Self.cancelledOutcomePayload())
+            try sendResponse(id, Self.cancelledOutcomePayload())
             return
         }
         emit(.interaction(interaction))

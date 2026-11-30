@@ -1,3 +1,4 @@
+import ACP
 import Foundation
 import AgentRuntimeCore
 import ProcessSupervision
@@ -126,25 +127,16 @@ public actor ACPRuntime: AgentRuntime {
             }
 
             let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-            let initParams: Record = [
-                "protocolVersion": ACPProtocol.supportedVersion,
-                "clientInfo": [
-                    "name": "zivvi",
-                    "title": "Zivvi",
-                    "version": appVersion
-                ],
-                "clientCapabilities": [
-                    "fs": [
-                        "readTextFile": false,
-                        "writeTextFile": false
-                    ],
-                    "terminal": false
-                ]
+            let protocolClient = ACPClient(rpc: transport.rpc)
+            let capabilities: Record = [
+                "fs": ["readTextFile": false, "writeTextFile": false],
+                "terminal": false
             ]
 
             let initResponse: JSONRPCResponse
             do {
-                initResponse = try transport.request(method: ACPProtocol.Method.initialize, params: initParams, timeout: 10)
+                initResponse = try protocolClient.initializeResponse(info: .init(name: "zivvi", title: "Zivvi", version: appVersion),
+                                                                     capabilities: capabilities, timeout: 10)
             } catch {
                 let text = String(describing: error).lowercased()
                 if text.contains("deadline") || text.contains("timeout") || text.contains("timed out") {
@@ -195,11 +187,7 @@ public actor ACPRuntime: AgentRuntime {
 
             // Zero-inference session/new probe to observe modes, models, and auth readiness.
             do {
-                let sessionResponse = try transport.request(
-                    method: ACPProtocol.Method.sessionNew,
-                    params: ["cwd": directory.path, "mcpServers": [] as [Any]],
-                    timeout: 15
-                )
+                let sessionResponse = try protocolClient.request(.newSession(cwd: directory.path))
                 if let rpcError = sessionResponse.error {
                     let acpError = ACPConnection.toACPError(rpcError)
                     if acpError.isAuthRequired {

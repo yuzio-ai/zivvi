@@ -1,3 +1,4 @@
+import ACP
 import Foundation
 import AgentRuntimeCore
 import ProcessSupervision
@@ -185,15 +186,13 @@ public actor ACPAgentConnection: RuntimeAgentControl {
 
     public func logout() async throws {
         guard authentication.canLogout else { throw unsupported() }
-        _ = try await request(ACPProtocol.Method.logout)
+        _ = try await request(.logout)
     }
 
     public func list(cursor: String?) async throws -> RuntimeRemoteSessionPage {
         let bridge = try connectedBridge()
         guard bridge.initializeResult.agentCapabilities.sessions.contains("list") else { throw unsupported() }
-        var params: Record = ["cwd": bridge.configuration.workspace.path]
-        params["cursor"] = cursor
-        let response = try await request(ACPProtocol.Method.sessionList, params: params)
+        let response = try await request(.listSessions(cwd: bridge.configuration.workspace.path, cursor: cursor))
         guard let body = response.resultRecord, let records = body["sessions"] as? [Record] else {
             throw RuntimeFailure(.protocolError, String(localized: "ACP Agent 返回了无效的会话列表。", bundle: #bundle))
         }
@@ -213,7 +212,7 @@ public actor ACPAgentConnection: RuntimeAgentControl {
     public func delete(sessionID: String) async throws {
         let bridge = try connectedBridge()
         guard bridge.initializeResult.agentCapabilities.sessions.contains("delete") else { throw unsupported() }
-        let response = try await request(ACPProtocol.Method.sessionDelete, params: ["sessionId": sessionID],
+        let response = try await request(.deleteSession(id: sessionID),
                                          allowedError: ACPProtocol.ErrorCode.resourceNotFound)
         try ACPConnection.requireSessionMutationResult(response)
     }
@@ -222,13 +221,13 @@ public actor ACPAgentConnection: RuntimeAgentControl {
         try connectedBridge().broker.respond(interaction, response)
     }
 
-    private func request(_ method: String, params: Record? = nil, timeout: Double = 15,
+    private func request(_ call: ACPCall, timeout: Double = 15,
                          allowedError: Int? = nil) async throws -> JSONRPCResponse {
         try Task.checkCancellation()
         let bridge = try connectedBridge()
-        let id = try bridge.sendLinkedRequest(method, params: params)
+        let id = try bridge.sendLinkedRequest(call)
         defer { bridge.finishLinkedRequest(id) }
-        let response = try await bridge.client.awaitResponse(id: id, timeout: timeout, notifyPeerOnCancel: true)
+        let response = try await bridge.client.rpc.awaitResponse(id: id, timeout: timeout, notifyPeerOnCancel: true)
         if let error = response.error, error.code != allowedError {
             let failure = ACPEventMapper.failure(from: ACPConnection.toACPError(error))
             if failure.kind == .authentication { await pool?.authenticationRequired(on: bridge.sharedHost) }

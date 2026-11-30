@@ -1,3 +1,4 @@
+import ACP
 import AgentRuntimeCore
 import Darwin
 import Foundation
@@ -55,11 +56,10 @@ extension ACPRuntime {
             let session: Record
             let info: ACPImplementationInfo
             do {
-                initialized = try titleRequest(client, ACPProtocol.Method.initialize, params: [
-                    "protocolVersion": ACPProtocol.supportedVersion,
-                    "clientInfo": ["name": "zivvi", "title": "Zivvi", "version": "1.0"],
-                    "clientCapabilities": ["fs": ["readTextFile": false, "writeTextFile": false], "terminal": false]
-                ], timeout: 8)
+                initialized = try titleRequest(client, .initialize(
+                    info: .init(name: "zivvi", title: "Zivvi", version: "1.0"),
+                    capabilities: ["fs": ["readTextFile": false, "writeTextFile": false], "terminal": false]
+                ), timeout: 8)
                 guard let result = ACPInitializeResult.parse(initialized), result.protocolVersion == ACPProtocol.supportedVersion,
                       let agent = result.agentInfo, supportsTitleSessions(agent),
                       try supportsNativeTitleGeneration(executable, environment: environment, directory: directory) else {
@@ -67,15 +67,14 @@ extension ACPRuntime {
                     return nil
                 }
                 info = agent
-                session = try titleRequest(client, ACPProtocol.Method.sessionNew, params: [
-                    "cwd": directory.path, "mcpServers": [] as [String],
-                    "_meta": ["claudeCode": ["options": [
+                session = try titleRequest(client, .newSession(cwd: directory.path, metadata: [
+                    "claudeCode": ["options": [
                         "tools": [] as [String], "settingSources": [] as [String], "strictMcpConfig": true,
                         "disallowedTools": ["*"], "extraArgs": ["bare": NSNull(), "disable-slash-commands": NSNull()],
                         "persistSession": false, "allowDangerouslySkipPermissions": false,
                         "settings": titleSettings(environment: environment)
-                    ]]]
-                ], timeout: 12)
+                    ]]
+                ]), timeout: 12)
                 try client.close(timeout: 2)
             } catch {
                 client.crash()
@@ -261,12 +260,12 @@ extension ACPRuntime {
         return moduleDirectories(above: sdk).lazy.compactMap { executable($0.appendingPathComponent(path)) }.first
     }
 
-    private static func titleRequest(_ client: JSONRPCProcess, _ method: String, params: Record, timeout: Double) throws -> Record {
+    private static func titleRequest(_ client: JSONRPCProcess, _ call: ACPCall, timeout: Double) throws -> Record {
         try Task.checkCancellation()
-        let id = try client.sendRequest(method: method, params: params)
+        let id = try client.rpc.sendRequest(method: call.method, params: call.params)
         func drain() throws {
             try Task.checkCancellation()
-            let batch = client.drainInbound()
+            let batch = client.rpc.drainInbound()
             guard batch.failure == nil else { throw ProbeError.failure("Invalid title response") }
             for message in batch.messages {
                 switch message {
@@ -276,11 +275,11 @@ extension ACPRuntime {
             }
         }
         var inboundFailure: Error?
-        let response = try client.waitResponse(id: id, timeout: timeout, extendingDeadline: {
+        let response = try client.rpc.waitResponse(id: id, timeout: timeout, extendingDeadline: {
             do { try drain() }
             catch {
                 inboundFailure = error
-                client.cancelPendingRequest(id, error: error)
+                client.rpc.cancelPendingRequest(id, error: error)
             }
             return nil
         })

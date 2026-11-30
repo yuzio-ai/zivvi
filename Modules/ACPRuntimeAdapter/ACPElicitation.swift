@@ -1,3 +1,4 @@
+import ACP
 import CoreFoundation
 import Foundation
 import AgentRuntimeCore
@@ -9,21 +10,15 @@ struct ACPElicitation {
     let properties: [String: Record]
 
     init?(_ params: Record) {
-        switch params["mode"] as? String {
-        case "url":
-            guard let rawID = params["elicitationId"] as? String, !rawID.isEmpty,
-                  let address = params["url"] as? String,
-                  let url = URL(string: address), url.scheme?.lowercased() == "https",
+        guard let payload = ACPElicitationPayload(params, maximumFormFields: 32) else { return nil }
+        switch payload {
+        case .url(let rawID, let address):
+            guard let url = URL(string: address), url.scheme?.lowercased() == "https",
                   url.host != nil, url.user == nil, url.password == nil else { return nil }
             externalID = rawID
             display = .url(url)
             properties = [:]
-        case "form":
-            guard let schema = params["requestedSchema"] as? Record,
-                  schema["type"] as? String == "object",
-                  let fields = schema["properties"] as? [String: Record], fields.count <= 32 else { return nil }
-            let required = Set(schema["required"] as? [String] ?? [])
-            guard required.isSubset(of: Set(fields.keys)) else { return nil }
+        case .form(let fields, let required):
             var descriptions: [RuntimeElicitationField] = []
             for (id, property) in fields.sorted(by: { $0.key < $1.key }) {
                 guard let rawKind = property["type"] as? String,
@@ -39,8 +34,6 @@ struct ACPElicitation {
             externalID = nil
             display = .form(descriptions)
             properties = fields
-        default:
-            return nil
         }
     }
 

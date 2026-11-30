@@ -1,3 +1,4 @@
+import ACP
 import XCTest
 import Foundation
 import Darwin
@@ -489,13 +490,13 @@ final class ACPRuntimeTests: XCTestCase {
         let prompt = Task { try await runtime.send(.init(text: String(repeating: "x", count: 1_048_576))) }
         defer { prompt.cancel() }
         let pending = ContinuousClock.now + .seconds(2)
-        while host.root.client.bufferStatus.pendingRequests == 0 && .now < pending { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertEqual(host.root.client.bufferStatus.pendingRequests, 1)
+        while host.root.client.rpc.bufferStatus.pendingRequests == 0 && .now < pending { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(host.root.client.rpc.bufferStatus.pendingRequests, 1)
         let waiting = ACPRuntime(configuration: config, pool: pool)
         let setup = Task { try await waiting.connect() }
         defer { setup.cancel() }
-        while host.root.client.bufferStatus.pendingRequests < 2 && .now < pending { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertEqual(host.root.client.bufferStatus.pendingRequests, 2)
+        while host.root.client.rpc.bufferStatus.pendingRequests < 2 && .now < pending { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(host.root.client.rpc.bufferStatus.pendingRequests, 2)
         let impact = await runtime.sharedConnectionImpact()
         let current = try XCTUnwrap(impact)
         let start = ContinuousClock.now
@@ -544,7 +545,7 @@ final class ACPRuntimeTests: XCTestCase {
                                          host: host, deferDisconnectEvents: true)
         let old = try original.openSession()
         try original.close(force: false)
-        XCTAssertEqual(host.root.client.bufferStatus.inbound, 0)
+        XCTAssertEqual(host.root.client.rpc.bufferStatus.inbound, 0)
         var restoredConfig = config
         restoredConfig.expectedSessionID = old.id
         let restored = try ACPConnection(configuration: restoredConfig, instanceID: UUID(), sink: RuntimeEventChannel(),
@@ -1720,8 +1721,8 @@ final class ACPRuntimeTests: XCTestCase {
 
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         // Integer ID 7 and String ID "7" must not collide.
-        try broker.accept(JSONRPCRequest(id: .int(7), method: "session/request_permission", params: ["toolCall": toolCall, "options": options], paramsJSON: nil, raw: [:]), workingDirectory: "/repo", now: now)
-        try broker.accept(JSONRPCRequest(id: .string("7"), method: "session/request_permission", params: ["toolCall": toolCall, "options": options], paramsJSON: nil, raw: [:]), workingDirectory: "/repo", now: now)
+        try broker.accept(JSONRPCRequest(id: .int(7), method: "session/request_permission", params: ["toolCall": toolCall, "options": options]), workingDirectory: "/repo", now: now)
+        try broker.accept(JSONRPCRequest(id: .string("7"), method: "session/request_permission", params: ["toolCall": toolCall, "options": options]), workingDirectory: "/repo", now: now)
 
         XCTAssertEqual(broker.pendingCount, 2)
         let emittedInteractions = events.value.compactMap { event -> RuntimeInteraction? in
@@ -1768,12 +1769,12 @@ final class ACPRuntimeTests: XCTestCase {
         let start = Date(timeIntervalSince1970: 1_700_000_000)
         let interactionIDs: [JSONRPCID] = [.int(7), .int(2), .int(1)]
         for (index, id) in interactionIDs.enumerated() {
-            let request = JSONRPCRequest(
+            let request = try JSONRPCRequest(
                 id: id, method: "session/request_permission", params: [
                     "toolCall": ["toolCallId": "pending", "title": "Check", "kind": "execute",
                                  "rawInput": ["command": "pwd"]],
                     "options": [["optionId": "allow", "name": "Allow", "kind": "allow_once"]]
-                ], paramsJSON: nil, raw: [:]
+                ]
             )
             try broker.accept(request, now: start.addingTimeInterval(index == 2 ? 5 : 0))
         }
@@ -1817,7 +1818,7 @@ final class ACPRuntimeTests: XCTestCase {
         ]
         let now = Date(timeIntervalSince1970: 100)
         try broker.accept(JSONRPCRequest(id: .int(1), method: "session/request_permission",
-                                         params: ["toolCall": toolCall, "options": options], paramsJSON: nil, raw: [:]),
+                                         params: ["toolCall": toolCall, "options": options]),
                           workingDirectory: "/session", now: now)
 
         guard case .interaction(let request)? = events.value.first else { return XCTFail("Missing permission request") }
@@ -1854,7 +1855,7 @@ final class ACPRuntimeTests: XCTestCase {
             "toolCall": ["toolCallId": "call-1"],
             "options": [["optionId": "a", "name": "Allow", "kind": "allow_once"],
                         ["optionId": "d", "name": "Deny", "kind": "reject_once"]]
-        ], paramsJSON: nil, raw: [:]), workingDirectory: "/fixture", now: now)
+        ]), workingDirectory: "/fixture", now: now)
         guard case .interaction(let pending)? = events.value.first else { return XCTFail("Missing request") }
         XCTAssertEqual(pending.permissionContext?.awaitingToolDetails, true)
         XCTAssertThrowsError(try broker.respond(pending, .permissionOption("a"), now: now))
@@ -1896,7 +1897,7 @@ final class ACPRuntimeTests: XCTestCase {
         try broker.accept(.init(id: .string("approval"), method: "session/request_permission", params: [
             "sessionId": "session", "toolCall": tool,
             "options": [["optionId": "allow", "name": "Allow", "kind": "allow_once"]]
-        ], paramsJSON: nil, raw: [:]), workingDirectory: "/fixture")
+        ]), workingDirectory: "/fixture")
         guard case .interaction(let shown)? = events.value.first else { return XCTFail("Missing approval") }
         XCTAssertEqual(shown.permissionContext?.fileDiffs.count, 1)
         broker.receiveToolUpdate(["sessionUpdate": "tool_call_update", "toolCallId": "edit",
@@ -1927,7 +1928,7 @@ final class ACPRuntimeTests: XCTestCase {
             let call: Record = ["toolCallId": kind]
             try broker.accept(.init(id: id, method: "session/request_permission", params: [
                 "sessionId": "fixture", "toolCall": call, "options": options
-            ], paramsJSON: nil, raw: [:]), now: now)
+            ]), now: now)
             guard case .interaction(let initial)? = events.value.last else { return XCTFail("Missing initial request") }
             let beforeReady: [Record] = [
                 ["locations": [["path": "/fixture/file.txt"]]],
@@ -1968,7 +1969,7 @@ final class ACPRuntimeTests: XCTestCase {
             let id = JSONRPCID.int(index + 2)
             try broker.accept(.init(id: id, method: "session/request_permission", params: [
                 "sessionId": "fixture", "options": options, "toolCall": ["toolCallId": "pending-\(index)", "kind": "edit"]
-            ], paramsJSON: nil, raw: [:]), now: now)
+            ]), now: now)
             guard case .interaction(let waiting)? = events.value.last else { return XCTFail("Missing pending request") }
             XCTAssertEqual(waiting.permissionContext?.awaitingToolDetails, true)
             try broker.respond(waiting, response, now: now)
@@ -1997,7 +1998,7 @@ final class ACPRuntimeTests: XCTestCase {
                 "toolCallId": "call", "kind": "execute", "locations": [["path": original]]
             ],
             "options": [["optionId": "a", "name": "Allow", "kind": "allow_once"]]
-        ], paramsJSON: nil, raw: [:]), now: now)
+        ]), now: now)
         guard case .interaction(let initial)? = events.value.last else { return XCTFail("Missing request") }
         let update: Record = ["sessionUpdate": "tool_call_update", "toolCallId": "call",
                               "locations": [["path": changed]]]
@@ -2042,7 +2043,7 @@ final class ACPRuntimeTests: XCTestCase {
             try broker.accept(.init(id: rpcID, method: "session/request_permission", params: [
                 "sessionId": "fixture", "toolCall": ["toolCallId": callID],
                 "options": [["optionId": "a", "name": "Allow", "kind": "allow_once"]]
-            ], paramsJSON: nil, raw: [:]), now: now)
+            ]), now: now)
             guard case .interaction(let initial)? = events.value.last else { return XCTFail("Missing initial request") }
             for (stage, fields) in [sequence.0, sequence.1].enumerated() {
                 var update = fields
@@ -2087,7 +2088,7 @@ final class ACPRuntimeTests: XCTestCase {
         let first = JSONRPCID.string("caf\u{00E9}")
         let second = JSONRPCID.string("cafe\u{0301}")
         for id in [first, second, second] {
-            try broker.accept(.init(id: id, method: "session/request_permission", params: params, paramsJSON: nil, raw: [:]))
+            try broker.accept(.init(id: id, method: "session/request_permission", params: params))
         }
         let requests = events.value.compactMap { event -> RuntimeInteraction? in
             if case .interaction(let request) = event { return request }
@@ -2139,7 +2140,7 @@ final class ACPRuntimeTests: XCTestCase {
             try broker.accept(.init(id: id, method: "session/request_permission", params: [
                 "sessionId": original, "toolCall": toolCall,
                 "options": [["optionId": "a", "name": "Allow", "kind": "allow_once"]]
-            ], paramsJSON: nil, raw: [:]), now: now)
+            ]), now: now)
             guard case .interaction(let shown)? = events.value.last else { return XCTFail("Missing request") }
             let update: Record = ["sessionUpdate": "tool_call_update", "toolCallId": toolID,
                                    operation.field: operation.updated]
@@ -2170,13 +2171,13 @@ final class ACPRuntimeTests: XCTestCase {
         )
 
         // Empty options -> auto-cancelled
-        try broker.accept(JSONRPCRequest(id: .int(1), method: "session/request_permission", params: ["toolCall": ["title": "Run"], "options": [] as [Record]], paramsJSON: nil, raw: [:]))
+        try broker.accept(JSONRPCRequest(id: .int(1), method: "session/request_permission", params: ["toolCall": ["title": "Run"], "options": [] as [Record]]))
         // Oversized title -> auto-cancelled
         let hugeTitle = String(repeating: "x", count: 5_000)
         try broker.accept(JSONRPCRequest(id: .string("huge"), method: "session/request_permission", params: [
             "toolCall": ["title": hugeTitle],
             "options": [["optionId": "allow", "name": "Allow", "kind": "allow_once"]]
-        ], paramsJSON: nil, raw: [:]))
+        ]))
 
         XCTAssertEqual(broker.pendingCount, 0)
         XCTAssertEqual(replies.value.count, 2)
@@ -2219,7 +2220,7 @@ final class ACPRuntimeTests: XCTestCase {
                 ["optionId": "allow", "name": "Allow", "kind": "allow_once"],
                 ["optionId": "deny", "name": "Deny", "kind": "reject_once"]
             ]
-        ], paramsJSON: nil, raw: [:]))
+        ]))
 
         XCTAssertEqual(broker.pendingCount, 1)
         XCTAssertTrue(replies.value.isEmpty)
@@ -2244,7 +2245,7 @@ final class ACPRuntimeTests: XCTestCase {
                 "rawInput": ["command": largeCommand]
             ],
             "options": [["optionId": "allow", "name": "Allow", "kind": "allow_once"]]
-        ], paramsJSON: nil, raw: [:]))
+        ]))
 
         XCTAssertEqual(broker.pendingCount, 1)
         guard case .interaction(let cmdInteraction)? = events.value.last else {
@@ -2266,7 +2267,7 @@ final class ACPRuntimeTests: XCTestCase {
             "sessionId": "session-large",
             "toolCall": ["toolCallId": "huge-retained-edit"],
             "options": [["optionId": "allow", "name": "Allow", "kind": "allow_once"]]
-        ], paramsJSON: nil, raw: [:]))
+        ]))
         guard case .interaction(let retainedInteraction)? = events.value.last else {
             return XCTFail("Expected > 4 MiB retained tool_call permission request to be accepted")
         }
@@ -2279,7 +2280,7 @@ final class ACPRuntimeTests: XCTestCase {
             "sessionId": "session-large",
             "toolCall": ["kind": "execute", "title": "Execute without ID"],
             "options": [["optionId": "allow", "name": "Allow", "kind": "allow_once"]]
-        ], paramsJSON: nil, raw: [:]))
+        ]))
         XCTAssertEqual(broker.pendingCount, 0)
         XCTAssertEqual(events.value.count, eventCountBeforeMalformedRequest)
         XCTAssertEqual(replies.value.last?.0, .string("req-no-tool-id"))
@@ -2293,7 +2294,7 @@ final class ACPRuntimeTests: XCTestCase {
             "toolCall": ["toolCallId": "huge-command", "kind": "execute", "title": "Huge command",
                          "rawInput": ["command": overLimitCommand]],
             "options": [["optionId": "allow", "name": "Allow", "kind": "allow_once"]]
-        ], paramsJSON: nil, raw: [:]))
+        ]))
         XCTAssertEqual(broker.pendingCount, 0)
         XCTAssertEqual((replies.value.last?.1["outcome"] as? Record)?["outcome"] as? String, "cancelled")
         let noticeCountAfter = events.value.filter { if case .notice = $0 { return true }; return false }.count

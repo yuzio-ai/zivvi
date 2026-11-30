@@ -1,3 +1,4 @@
+import ACP
 import Foundation
 import Darwin
 import AgentRuntimeCore
@@ -124,6 +125,8 @@ func probeFailureSummary(_ error: any Error) -> (kind: String, rpcCode: Int?) {
     switch error {
     case let failure as RuntimeFailure: return (failure.kind.rawValue, nil)
     case let rpcError as JSONRPCError: return ("jsonRPC", rpcError.code)
+    case is ACPClientError: return ("acpClient", nil)
+    case is ACPTransportFailure, is JSONRPCConnectionError: return ("transport", nil)
     case is ProbeError: return ("probeCheck", nil)
     case is CancellationError: return ("cancelled", nil)
     default: return ("unexpected", nil)
@@ -737,18 +740,10 @@ if suite == "local" {
         }
         var observed: Record = ["supervised": supervised]
 
-        let initParams: Record = [
-            "protocolVersion": ACPProtocol.supportedVersion,
-            "clientInfo": ["name": "zivvi-probe", "version": "1.0"] as Record,
-            "clientCapabilities": [
-                "fs": ["readTextFile": false, "writeTextFile": false] as Record,
-                "terminal": false
-            ] as Record
-        ]
-        let initResp = try transport.request(
-            method: ACPProtocol.Method.initialize,
-            params: initParams,
-            timeout: 15
+        let protocolClient = ACPClient(rpc: transport.rpc)
+        let initResp = try protocolClient.initializeResponse(
+            info: .init(name: "zivvi-probe", version: "1.0"),
+            capabilities: ["fs": ["readTextFile": false, "writeTextFile": false], "terminal": false]
         )
         if let error = initResp.error { throw error }
         guard let initRecord = initResp.resultRecord else {
@@ -775,11 +770,7 @@ if suite == "local" {
         ]
         observed["initialize"] = initializeSummary
 
-        let sessionResp = try transport.request(
-            method: ACPProtocol.Method.sessionNew,
-            params: ["cwd": cwd.path, "mcpServers": [] as [Any]],
-            timeout: 20
-        )
+        let sessionResp = try protocolClient.request(.newSession(cwd: cwd.path), timeout: 20)
 
         if let rpcError = sessionResp.error {
             let errorSummary: Record = [
@@ -794,7 +785,7 @@ if suite == "local" {
                 "hasCurrentMode": meta.currentModeID() != nil,
                 "modeCount": meta.availableModesList().count,
                 "hasCurrentModel": meta.currentModelID() != nil,
-                "modelCount": meta.availableRuntimeModels(defaultProvider: "acp").count,
+                "modelCount": meta.availableModelsList().count,
                 "configOptionCount": meta.configOptions.count
             ]
             observed["sessionNew"] = sessionSummary
