@@ -76,17 +76,17 @@ struct UsagePresentationSnapshot {
         }
     }
 
-    static func formatCompact(_ value: Int) -> String {
+    static func formatCompact(_ value: UInt64) -> String {
         if value >= 1_000_000 {
             return "\((Double(value) / 1_000_000).formatted(.number.precision(.fractionLength(1))))M"
         }
         if value >= 1_000 {
-            return "\(Int((Double(value) / 1_000).rounded()))k"
+            return "\((value + 500) / 1_000)k"
         }
         return "\(value)"
     }
 
-    static func formatDetail(_ value: Int) -> String {
+    static func formatDetail(_ value: UInt64) -> String {
         if value >= 1_000_000 {
             return "\((Double(value) / 1_000_000).formatted(.number.precision(.fractionLength(2))))M"
         }

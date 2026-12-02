@@ -113,7 +113,7 @@ import XCTest
 
     func testIconButtonTargetStaysFixedAcrossInterfaceSizes() {
         XCTAssertEqual(FlatDisclosureChevron.pointSize, 8)
-        XCTAssertEqual(FlatDisclosureChevron(expanded: false).direction, .forward)
+        XCTAssertEqual(FlatDisclosureChevron(expanded: false).direction, .right)
         XCTAssertEqual(FlatDisclosureChevron(expanded: true).direction, .down)
         for size in InterfaceFontSize.allCases {
             let host = NSHostingView(rootView: IconButtonLabel(systemName: "ellipsis").zivviTypography(size))

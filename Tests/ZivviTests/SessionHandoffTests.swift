@@ -591,7 +591,8 @@ private actor HandoffRuntime: AgentRuntime {
         let prompt = UserPrompt(text: "Run the next check", files: [URL(fileURLWithPath: "/tmp/example.txt")],
                                 handoffContext: "Previously ran the first check")
         let blocks = ACPConnection.buildPromptBlocks(prompt: prompt, supportsImage: false)
-        XCTAssertEqual(blocks.count, 1)
+        XCTAssertEqual(blocks.count, 2)
+        XCTAssertEqual(blocks.last?["type"] as? String, "resource_link")
         let text = try XCTUnwrap(blocks.first?["text"] as? String)
         XCTAssertTrue(text.contains("Previously ran the first check"))
         XCTAssertTrue(text.contains("Run the next check"))

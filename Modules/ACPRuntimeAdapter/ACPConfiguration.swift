@@ -1,4 +1,5 @@
 import Foundation
+import ACP
 import SystemConfiguration
 import AgentRuntimeCore
 
@@ -10,7 +11,7 @@ public final class ACPClientPermissionStore: @unchecked Sendable, Equatable {
 
     public func update(_ agents: [RuntimeAgentProfile]) {
         lock.withLock {
-            values = Dictionary(agents.filter(\.enabled).map { ($0.id, $0.clientPermissions) }, uniquingKeysWith: { _, latest in latest })
+            values = Dictionary(agents.map { ($0.id, $0.clientPermissions) }, uniquingKeysWith: { _, latest in latest })
         }
     }
 
@@ -25,6 +26,28 @@ public struct ACPConfiguration: Sendable, Equatable {
     public var workspace: URL
     public var runtimeID: String
     public var expectedSessionID: String?
+    public var sessionSetup: ACPSessionSetupOptions
+    /// Canonical paths authorized explicitly for this imported session.
+    var approvedAdditionalDirectories: [String]?
+
+    public mutating func setApprovedAdditionalDirectories(_ directories: [String]) {
+        approvedAdditionalDirectories = directories.isEmpty ? nil : directories
+    }
+
+    var effectiveSessionSetup: ACPSessionSetupOptions {
+        guard let approvedAdditionalDirectories else { return sessionSetup }
+        return .init(additionalDirectories: approvedAdditionalDirectories, systemPrompt: sessionSetup.systemPrompt)
+    }
+
+    func validateApprovedAdditionalDirectories() throws {
+        guard let approvedAdditionalDirectories else { return }
+        for path in approvedAdditionalDirectories {
+            guard ACPSessionSetupOptions.isAbsolutePath(path),
+                  (try? ACPProjectFiles(approvedRoot: path).withWorkingDirectory(nil) { _, _ in true }) == true else {
+                throw RuntimeFailure(.setup, String(localized: "已确认的 ACP 附加目录不可用或位置已更改。请检查目录后重试。", bundle: #bundle))
+            }
+        }
+    }
     /// A missing value means the saved environment configuration could not be loaded.
     public var environmentOverrides: [String: String]?
     public var proxy: String
@@ -35,6 +58,7 @@ public struct ACPConfiguration: Sendable, Equatable {
     public var clientPermissions: RuntimeACPClientPermissions = []
     public var permissionStore: ACPClientPermissionStore?
     public var handoffCleanup: ACPHandoffCleanup?
+    public var executableApproval: RuntimeACPExecutableApproval?
 
     var effectiveClientPermissions: RuntimeACPClientPermissions {
         clientPermissions.intersection(permissionStore?.permissions(for: runtimeID) ?? clientPermissions)
@@ -50,12 +74,14 @@ public struct ACPConfiguration: Sendable, Equatable {
                 launchProxyOverride: String? = nil,
                 toolSearchPaths: [String] = [],
                 initialModeID: String? = nil,
-                cancelTimeoutSeconds: TimeInterval = 5) {
+                cancelTimeoutSeconds: TimeInterval = 5,
+                sessionSetup: ACPSessionSetupOptions = .init()) {
         self.executable = executable
         self.arguments = arguments
         self.workspace = workspace
         self.runtimeID = runtimeID
         self.expectedSessionID = expectedSessionID
+        self.sessionSetup = sessionSetup
         self.environmentOverrides = environmentOverrides
         self.proxy = proxy
         self.launchProxyOverride = launchProxyOverride
@@ -80,6 +106,12 @@ public struct ACPConfiguration: Sendable, Equatable {
 
     public static func proxyEnvironment(_ address: String) -> [String: String] {
         ["HTTP_PROXY": address, "HTTPS_PROXY": address, "NODE_USE_ENV_PROXY": "1"]
+    }
+
+    func validateExecutableApproval() throws {
+        if let executableApproval, RuntimeACPExecutableApproval.capture(executable) != executableApproval {
+            throw RuntimeFailure(.setup, String(localized: "可执行文件已变更。请在设置中确认后重新启用。", bundle: #bundle))
+        }
     }
 
     public func launchEnvironment(inheriting inherited: [String: String]) throws -> [String: String] {
@@ -213,8 +245,7 @@ public struct ACPHandoffCleanup: Sendable, Equatable {
         // Terminal supervisors are siblings of the ACP supervisor. Its clean report
         // does not cover them, including terminals whose launch never acknowledged.
         return entries.filter { !ignored.contains($0.lastPathComponent) }.allSatisfy { entry in
-            let name = entry.lastPathComponent
-            return (name.hasPrefix("zivvi-terminal-") || name.hasPrefix("pikachu-terminal-")) && hasCleanReport(in: entry)
+            entry.lastPathComponent.hasPrefix("zivvi-terminal-") && hasCleanReport(in: entry)
         }
     }
 

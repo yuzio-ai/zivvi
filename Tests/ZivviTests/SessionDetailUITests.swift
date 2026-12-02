@@ -207,23 +207,75 @@ final class SessionDetailUITests: XCTestCase {
         XCTAssertEqual(toggledOff.flatMap(\.models).filter { $0.id == flash.id }.count, 1)
     }
 
-    @MainActor func testModelDirectorySearchRestoresManualDisclosure() {
+    @MainActor func testModelDirectoryKeepsHiddenEntriesInTheirOwnScopeDuringSearch() {
+        let first = RuntimeModel(provider: "acp:test", modelID: "first", name: "Shared name")
+        let second = RuntimeModel(provider: "acp:test", modelID: "second", name: "Shared name")
+        var preferences = WorkspaceModelPreferences()
+        preferences.favorites = [second, first]
+        preferences.hiddenModelIDs = [second.id]
+        let catalogue = ModelSettingsCatalogue(models: [first, second], preferences: preferences)
+        XCTAssertEqual(catalogue.rows(in: .all, query: "shared"), [first])
+        XCTAssertEqual(catalogue.rows(in: .favorites, query: "shared"), [first])
+        XCTAssertEqual(catalogue.rows(in: .hidden, query: "second"), [second])
+        XCTAssertTrue(catalogue.rows(in: .all, query: "second").isEmpty)
+    }
+
+    @MainActor func testModelCancellationCannotPromoteAnOlderCatalogueOrAuthentication() {
         let directory = ModelDirectoryState()
-        XCTAssertFalse(directory.hiddenExpanded)
-        directory.search = " GPT "
-        XCTAssertTrue(directory.hiddenExpanded)
-        directory.toggleHidden()
-        XCTAssertFalse(directory.hiddenExpanded)
-        directory.search = "latest"
-        XCTAssertTrue(directory.hiddenExpanded)
-        directory.search = ""
-        XCTAssertFalse(directory.hiddenExpanded)
-        directory.toggleHidden()
-        directory.search = "Astra"
-        directory.toggleHidden()
-        XCTAssertFalse(directory.hiddenExpanded)
-        directory.search = ""
-        XCTAssertTrue(directory.hiddenExpanded)
+        let old = RuntimeModel(provider: "fixture", modelID: "old", name: "Old")
+        directory.beginLoad(revision: 1)
+        directory.finishLoad(.models([old]), requested: 1, current: 1)
+        directory.beginLoad(revision: 1, requestID: UUID())
+
+        let next = UUID()
+        directory.beginLoad(revision: 2, requestID: next)
+        directory.cancelLoad(revision: 2, requestID: next)
+        XCTAssertEqual(directory.loadStatus(for: 2), .outdated)
+        XCTAssertEqual(directory.models, [old])
+
+        directory.beginLoad(revision: 2)
+        directory.finishLoad(.failed("Sign in", authenticationRequired: true), requested: 2, current: 2)
+        XCTAssertTrue(directory.needsAuthentication(for: 2))
+        XCTAssertFalse(directory.needsAuthentication(for: 3))
+    }
+
+    @MainActor func testExecutableResolutionChangeInvalidatesVerificationWithoutProfileEdit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let first = root.appendingPathComponent("first", isDirectory: true)
+        let second = root.appendingPathComponent("second", isDirectory: true)
+        try FileManager.default.createDirectory(at: first, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let command = "zivvi-executable-fixture"
+        let paths = [first, second].map { $0.appendingPathComponent(command) }
+        for path in paths {
+            XCTAssertTrue(FileManager.default.createFile(atPath: path.path, contents: Data(), attributes: [.posixPermissions: 0o700]))
+        }
+        let profile = RuntimeAgentProfile(id: "acp:resolved", name: "Resolved", executablePath: command,
+                                          toolSearchPaths: [first.path, second.path])
+        let settings = AppSettings()
+        settings.acpAgents = [profile]
+        let check = try XCTUnwrap(settings.checkACPConnection(for: profile) { configuration in
+            .init(runtimeID: profile.id, executablePath: configuration.executable.path, protocolVersion: .compatible(1))
+        })
+        await check.value
+        XCTAssertTrue(settings.acpCheckResult(for: profile.id)?.isReady == true)
+        XCTAssertFalse(settings.acpCheckIsOutdated(profile.id))
+        try FileManager.default.removeItem(at: paths[0])
+        await settings.refreshACPExecutableResolution(for: profile.id)
+        XCTAssertTrue(settings.acpCheckIsOutdated(profile.id))
+        let secondCheck = try XCTUnwrap(settings.checkACPConnection(for: profile) { configuration in
+            .init(runtimeID: profile.id, executablePath: configuration.executable.path, protocolVersion: .compatible(1))
+        })
+        await secondCheck.value
+        XCTAssertFalse(settings.acpCheckIsOutdated(profile.id))
+        let handle = try FileHandle(forWritingTo: paths[1])
+        try handle.write(contentsOf: Data("changed in place".utf8))
+        try handle.close()
+        await settings.refreshACPExecutableResolution(for: profile.id)
+        XCTAssertTrue(settings.acpCheckIsOutdated(profile.id))
+
     }
 
     @MainActor func testModelDirectoryRejectsResultsFromSupersededACPConfiguration() {
@@ -363,11 +415,11 @@ final class SessionDetailUITests: XCTestCase {
         let first = ACPAgentSettingsPresentation()
         let other = ACPAgentSettingsPresentation()
         first.modelDirectory.search = "hidden"
-        first.modelDirectory.toggleHidden()
+        first.modelDirectory.scope = .hidden
         first.modelDirectory.saveFailure = .init(source: .model("hidden"), message: "Synthetic failure")
         let reopened = first.modelDirectory
         XCTAssertEqual(reopened.search, "hidden")
-        XCTAssertFalse(reopened.hiddenExpanded)
+        XCTAssertEqual(reopened.scope, .hidden)
         XCTAssertEqual(reopened.saveFailure?.message, "Synthetic failure")
         XCTAssertNil(other.modelDirectory.saveFailure)
         reopened.saveFailure = nil
@@ -610,6 +662,154 @@ final class SessionDetailUITests: XCTestCase {
         XCTAssertFalse(settings.isCheckingACP(agent.id))
         XCTAssertNil(settings.acpCheckResult(for: agent.id))
         XCTAssertNil(settings.acpCheckFinishedAt(for: agent.id))
+    }
+
+    func testAgentAvailabilityRequiresMoreThanAHandshake() {
+        var check = RuntimeConnectionCheckResult(runtimeID: "acp:fixture", executablePath: "/fixture",
+                                                 protocolVersion: .compatible(1))
+        check.hasLoginMethods = true
+        XCTAssertEqual(ACPAgentAvailability(enabled: true, checking: false, authenticating: false, check: check,
+                                            live: .ready(UUID()), requiresLogin: false, hasUsableEvidence: false),
+                       .unconfirmed)
+        XCTAssertEqual(ACPAgentAvailability(enabled: true, checking: false, authenticating: false, check: check,
+                                            live: .ready(UUID()), requiresLogin: false, hasUsableEvidence: true),
+                       .usable)
+        XCTAssertEqual(ACPAgentAvailability(enabled: true, checking: false, authenticating: false, check: check,
+                                            live: .ready(UUID()), requiresLogin: true, hasUsableEvidence: false),
+                       .loginRequired)
+        XCTAssertEqual(ACPAgentAvailability(enabled: true, checking: false, authenticating: false, check: check,
+                                            live: .failed("Disconnected"), requiresLogin: false, hasUsableEvidence: true),
+                       .connectionFailed)
+        XCTAssertEqual(ACPAgentAvailability(enabled: false, checking: true, authenticating: true, check: check,
+                                            live: nil, requiresLogin: true, hasUsableEvidence: true),
+                       .disabled)
+        check.dependencyFailure = .executable
+        XCTAssertEqual(ACPAgentAvailability(enabled: true, checking: false, authenticating: false, check: check,
+                                            live: nil, requiresLogin: false, hasUsableEvidence: false),
+                       .invalidConfiguration)
+    }
+
+    @MainActor func testAgentOnboardingNativeSettingsAndAddSheet() async throws {
+        guard let outputPath = ProcessInfo.processInfo.environment["ZIVVI_ONBOARDING_CAPTURE_DIR"] else {
+            throw XCTSkip("Set ZIVVI_ONBOARDING_CAPTURE_DIR to capture the native onboarding flow.")
+        }
+        let output = URL(fileURLWithPath: outputPath, isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+
+        let first = RuntimeAgentProfile(id: "acp:first", name: "Fixture Alpha", executablePath: "/fixture/alpha")
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Verification/Fixtures/fake-acp.py")
+        let second = RuntimeAgentProfile(id: "acp:second", name: "Beta", executablePath: "/usr/bin/python3",
+                                         arguments: ["-u", fixture.path, "--require-auth", "--v1-extended"],
+                                         onboardingStatus: .loginRequired)
+        var snapshot = WorkspaceSnapshot()
+        snapshot.preferences = .init(acpAgents: [first, second], defaultRuntimeID: first.id)
+        let workspace = WorkspaceController(store: MemoryStore(snapshot)) { _, _ in FakeRuntime() }
+        await workspace.start()
+        let settings = AppSettings(arguments: ["--fake", "--state-dir", output.path])
+        settings.acpAgents = [first, second]
+        settings.defaultRuntimeID = first.id
+        let directory = settings.acpModelDirectory(for: first.id)
+        let revision = settings.acpConfigurationRevision(for: first.id)
+        directory.beginLoad(revision: revision)
+        directory.finishLoad(.models([.init(provider: "fixture", modelID: "model-1", name: "Fixture Model")]),
+                             requested: revision, current: revision)
+
+        func capture(_ view: NSView, name: String) throws {
+            view.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: rep)
+            let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try png.write(to: output.appendingPathComponent(name))
+        }
+        func click(_ view: NSView, matching labels: [String]) throws {
+            for label in labels {
+                if let target = try recognizedTexts(in: view, matching: label).first {
+                    try clickApproval(in: view, x: view.bounds.width * target.box.midX,
+                                      fromTop: view.bounds.height * (1 - target.box.midY))
+                    return
+                }
+            }
+            XCTFail("Missing visible control \(labels)")
+        }
+        func contains(_ view: NSView, any labels: [String]) throws -> Bool {
+            let words = try recognizedTexts(in: view).map(\.text)
+            return labels.contains { term in words.contains { $0.localizedCaseInsensitiveContains(term) } }
+        }
+
+        let size = CGSize(width: 932, height: 672)
+        let request = ProviderConnectionRequest(runtimeID: first.id, sequence: 1)
+        let host = NSHostingView(rootView: SettingsPanel(workspace: workspace, settings: settings,
+            initialSection: .providers, preferredProjectID: nil, availableSize: size,
+            providerConnectionRequest: .constant(request), close: {}, restart: {}))
+        let window = NSWindow(contentRect: .init(origin: .zero, size: SettingsPanel.panelSize(for: size)),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        await settleWindow(window)
+        XCTAssertTrue(try contains(host, any: ["Fixture Alpha"]))
+        XCTAssertTrue(try contains(host, any: ["版本未知", "Version unknown"]))
+        try capture(host, name: "01-connection.png")
+
+        try click(host, matching: ["模型", "Models"])
+        await settleWindow(window)
+        XCTAssertTrue(try contains(host, any: ["Fixture Model"]))
+        XCTAssertFalse(try contains(host, any: ["版本未知", "Version unknown"]))
+        try capture(host, name: "02-models.png")
+
+        try click(host, matching: ["配置", "Configuration"])
+        await settleWindow(window)
+        XCTAssertTrue(try contains(host, any: ["工具搜索目录", "Tool search"]))
+        try capture(host, name: "03-configuration.png")
+
+        try click(host, matching: ["工具搜索目录", "Tool search"])
+        await settleWindow(window)
+        XCTAssertTrue(try contains(host, any: ["添加工具目录", "Add Tool"]))
+        try click(host, matching: ["Beta"])
+        await settleWindow(window)
+        XCTAssertTrue(try contains(host, any: ["需要登录", "Sign-in required", "Login required"]))
+        try capture(host, name: "04-sign-in-required.png")
+
+        let statusRow = try recognizedTexts(in: host, matching: "需要登录").first
+            ?? recognizedTexts(in: host, matching: "Sign-in required").first
+        let row = try XCTUnwrap(statusRow)
+        try clickApproval(in: host, x: host.bounds.width - 50, fromTop: host.bounds.height * (1 - row.box.midY))
+        await settleWindow(window)
+        let authentication = try XCTUnwrap(window.attachedSheet)
+        let authenticationContent = try XCTUnwrap(authentication.contentView)
+        let offeredMethods = ["Browser Login", "Verify form", "Verify URL"]
+        var hasMethod = false
+        for _ in 0..<20 {
+            await settleWindow(authentication)
+            hasMethod = try contains(authenticationContent, any: offeredMethods)
+            if hasMethod { break }
+            try await Task.sleep(for: .milliseconds(125))
+        }
+        XCTAssertTrue(hasMethod)
+        XCTAssertTrue(try contains(authenticationContent, any: ["Beta"]))
+        try capture(authenticationContent, name: "05-authentication.png")
+        try click(authenticationContent, matching: ["取消", "Cancel"])
+        await settleWindow(window)
+        XCTAssertNil(window.attachedSheet)
+
+        window.appearance = NSAppearance(named: .darkAqua)
+        await settleWindow(window)
+        try capture(host, name: "06-dark.png")
+        window.appearance = NSAppearance(named: .aqua)
+        try click(host, matching: ["添加智能体", "Add Agent"])
+        await settleWindow(window)
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        let sheetContent = try XCTUnwrap(sheet.contentView)
+        try click(sheetContent, matching: ["手动添加", "Add Manually"])
+        await settleWindow(sheet)
+        XCTAssertTrue(try contains(sheetContent, any: ["启动参数", "Launch arguments"]))
+        try capture(sheetContent, name: "07-add-manually.png")
+        try click(sheetContent, matching: ["取消", "Cancel"])
+        await settleWindow(window)
+        XCTAssertNil(window.attachedSheet)
+        XCTAssertTrue(try contains(host, any: ["Beta"]))
     }
 
     func testProviderConnectionRequestsSelectAndReturnToTheTargetOnce() {
@@ -3697,15 +3897,19 @@ final class SessionDetailUITests: XCTestCase {
         }
 
         let scrollViews = allScrollViews(in: host)
-        let outerScrollView = try XCTUnwrap(scrollViews.max(by: { $0.bounds.height < $1.bounds.height }))
-        let scrollRect = outerScrollView.convert(outerScrollView.bounds, to: host)
         let panelMinX = host.bounds.minX + (host.bounds.width - designPanelWidth) / 2
         let panelMaxX = panelMinX + designPanelWidth
+        let detailScrollViews = scrollViews.filter {
+            $0.convert($0.bounds, to: host).minX >= panelMinX + designNavWidth - 2
+        }
+        let outerScrollView = try XCTUnwrap(detailScrollViews.max(by: { $0.bounds.height < $1.bounds.height }))
+        let scrollRect = outerScrollView.convert(outerScrollView.bounds, to: host)
         XCTAssertEqual(scrollRect.minX, panelMinX + designNavWidth + 1, accuracy: 2)
         XCTAssertEqual(scrollRect.maxX, panelMaxX, accuracy: 2)
         XCTAssertEqual(scrollRect.width, designRightPaneWidth, accuracy: 2)
 
-        XCTAssertEqual(scrollViews.count, 1, "Projects are listed only when the pinned project menu opens.")
+        XCTAssertEqual(detailScrollViews.count, 1, "The project detail keeps one content viewport.")
+        XCTAssertEqual(scrollViews.count - detailScrollViews.count, 1, "Settings navigation scrolls independently.")
 
         let rects = textInteractionRects(in: host)
         let contentLeftEdge = try XCTUnwrap(rects.map(\.minX).min())

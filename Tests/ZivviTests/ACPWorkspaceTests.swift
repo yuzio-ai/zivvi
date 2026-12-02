@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import os
 import AgentRuntimeCore
+import WorkspacePersistence
 @testable import OrchestrationCore
 
 private actor ACPMemoryWorkspaceStore: WorkspaceStore {
@@ -47,31 +48,39 @@ private final class MockACPRuntime: AgentRuntime, @unchecked Sendable {
     let runtimeID: String
     let capabilities: Set<RuntimeCapability>
     let resumable: Bool
+    let replaysHistory: Bool
     let availableModes: [RuntimeModeOption]
     let replayItems: [HistoryItem]
     let models: [RuntimeModel]
     let thinkingLevelsList: [String]
+    let reportsStopSettlement: Bool
+    private let stopFailure: RuntimeFailure?
     private let thinkingLevelsByModel: [String: [String]]
 
     private var currentModeID: String?
     private var currentModel: RuntimeModel
-    private var currentThinking: String
+    private var currentThinking: String?
     private var sentPrompts: [UserPrompt] = []
     private var modeChanges: [String] = []
     private var responses: [(String, InteractionResponse)] = []
     private var closedCount = 0
+    private var interactiveConnections = 0
+    private var noninteractiveConnections = 0
 
     var sendCount: Int { lock.withLock { sentPrompts.count } }
     var submittedTexts: [String] { lock.withLock { sentPrompts.map(\.text) } }
     var appliedModes: [String] { lock.withLock { modeChanges } }
     var receivedResponses: [(String, InteractionResponse)] { lock.withLock { responses } }
     var closeCount: Int { lock.withLock { closedCount } }
+    var interactiveConnectionCount: Int { lock.withLock { interactiveConnections } }
+    var noninteractiveConnectionCount: Int { lock.withLock { noninteractiveConnections } }
 
     init(
         sessionID: String = "acp-session-1",
         runtimeID: String = RuntimeAgentProfile.antigravityRuntimeID,
         capabilities: Set<RuntimeCapability> = [.streaming, .tools, .interruption, .sessionResume, .modeSelection, .modelConfiguration],
         resumable: Bool = true,
+        replaysHistory: Bool = true,
         modeID: String? = "default",
         availableModes: [RuntimeModeOption] = [
             .init(id: "default", name: "Default"),
@@ -84,20 +93,24 @@ private final class MockACPRuntime: AgentRuntime, @unchecked Sendable {
             .init(provider: "antigravity", modelID: "claude-sonnet", name: "Claude Sonnet")
         ],
         thinkingLevels: [String] = ["off", "low", "high"],
-        thinkingLevelsByModel: [String: [String]] = [:]
+        thinkingLevelsByModel: [String: [String]] = [:],
+        stopFailure: RuntimeFailure? = nil
     ) {
         self.sessionID = sessionID
         self.runtimeID = runtimeID
         self.capabilities = capabilities
         self.resumable = resumable
+        self.replaysHistory = replaysHistory
         self.currentModeID = modeID
         self.availableModes = availableModes
         self.replayItems = replayItems
         self.models = models
         self.thinkingLevelsList = thinkingLevels
         self.thinkingLevelsByModel = thinkingLevelsByModel
+        self.stopFailure = stopFailure
+        self.reportsStopSettlement = stopFailure != nil
         self.currentModel = models.first ?? RuntimeModel(provider: "acp", modelID: "default", name: "Default")
-        self.currentThinking = thinkingLevels.first ?? "off"
+        self.currentThinking = thinkingLevels.first
         let pair = AsyncStream<RuntimeEnvelope>.makeStream()
         self.events = pair.stream
         self.sink = pair.continuation
@@ -116,12 +129,23 @@ private final class MockACPRuntime: AgentRuntime, @unchecked Sendable {
                 runtimeID: runtimeID,
                 modeID: currentModeID,
                 availableModes: availableModes,
-                resumable: resumable
+                resumable: resumable,
+                replaysHistory: replaysHistory
             )
         }
     }
 
     func connect() async throws -> RuntimeSession {
+        lock.withLock { interactiveConnections += 1 }
+        return openSession()
+    }
+
+    func connectForHistory() async throws -> RuntimeSession {
+        lock.withLock { noninteractiveConnections += 1 }
+        return openSession()
+    }
+
+    private func openSession() -> RuntimeSession {
         if !replayItems.isEmpty {
             emit(.historyReplayed(replayItems))
         }
@@ -139,6 +163,7 @@ private final class MockACPRuntime: AgentRuntime, @unchecked Sendable {
     }
 
     func stop() async throws {
+        if let stopFailure { throw stopFailure }
         emit(.settled(aborted: true))
     }
 
@@ -155,12 +180,12 @@ private final class MockACPRuntime: AgentRuntime, @unchecked Sendable {
     }
 
     func applyConfiguration(_ selection: RuntimeSelection) async throws -> RuntimeSession {
-        guard let matched = models.first(where: { $0.provider == selection.provider && $0.modelID == selection.modelID }) else {
+        guard let matched = models.first(where: { $0.identity == selection.modelIdentity }) else {
             throw RuntimeFailure(.model, "Unknown ACP model")
         }
         lock.withLock {
             if currentModel != matched, let levels = thinkingLevelsByModel[matched.modelID] {
-                currentThinking = levels.first ?? "—"
+                currentThinking = levels.first
             }
             currentModel = matched
             if let thinking = selection.thinking { currentThinking = thinking }
@@ -460,6 +485,193 @@ final class ACPWorkspaceTests: XCTestCase {
         await workspace.continueAfterApprovalTimeout(secondRecovery, in: session.id)
         XCTAssertNil(workspace.approvalTimeoutRecovery(for: session.id))
         XCTAssertEqual(runtime.sendCount, 2)
+    }
+
+    func testFirstTurnControlsPreserveDraftAndAllowAgentSwitch() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let attachment = directory.appendingPathComponent("draft.txt")
+        let worktree = directory.resolvingSymlinksInPath().appendingPathComponent("worktree")
+        try FileManager.default.createDirectory(at: worktree, withIntermediateDirectories: false)
+        let source = MockACPRuntime()
+        let next = MockACPRuntime(runtimeID: "acp:next")
+        let relocated = MockACPRuntime(sessionID: "relocated-session", runtimeID: next.runtimeID)
+        let project = ProjectRecord(path: directory.path)
+        var session = SessionReference(projectID: project.id, runtimeID: source.runtimeID)
+        let unavailable = RuntimeSelection(provider: "antigravity", modelID: "missing-model")
+        session.pendingSelection = unavailable
+        var snapshot = WorkspaceSnapshot()
+        snapshot.projects = [project]
+        snapshot.sessions = [session]
+        snapshot.selectedSessionID = session.id
+        let store = ACPMemoryWorkspaceStore(snapshot)
+        let workspace = WorkspaceController(store: store, validateWorktree: { _, path in path == worktree.path }) { _, reference, launch in
+            if reference.runtimeID == source.runtimeID { return source }
+            return launch.canonicalDirectory == worktree.path ? relocated : next
+        }
+        await workspace.start()
+        workspace.setACPAgents([.antigravityPreset(),
+            .init(id: next.runtimeID, name: "Next", executablePath: "/usr/bin/true", enabled: true)])
+        let controller = try XCTUnwrap(workspace.viewed?.controller)
+        controller.draft = "/status"
+        controller.draftFiles = [attachment]
+
+        XCTAssertTrue(workspace.canActivateACPComposerControls(for: session.id))
+        let opened = await workspace.activateACPComposerControls(for: session.id)
+        XCTAssertTrue(opened)
+        XCTAssertEqual(source.noninteractiveConnectionCount, 1)
+        XCTAssertEqual(source.interactiveConnectionCount, 0)
+        XCTAssertEqual(source.sendCount, 0)
+        XCTAssertNil(controller.failure)
+        XCTAssertEqual(workspace.selected?.pendingSelection, unavailable)
+        XCTAssertFalse(workspace.canActivateACPComposerControls(for: session.id))
+        XCTAssertNil(workspace.selected?.runtimeSessionID)
+        XCTAssertNil(workspace.selected?.boundWorkingDirectory)
+
+        func advertiseControls(on runtime: MockACPRuntime) {
+            let id = UUID()
+            runtime.emit(.batch([
+                .backgroundOutput([.assistantStarted(id), .assistantCompleted(id, "Unsolicited background text")]),
+                .contextCompaction(.init(id: "welcome-compaction", status: "completed", summary: "Unsolicited compaction", error: nil)),
+                .liveNotice(.init(severity: "info", title: "Discovery notice", detail: nil)),
+                .sessionInfoUpdated(.init(sessionID: runtime.sessionID, title: .changed("Title for \(runtime.sessionID)"))),
+                .availableCommandsUpdated([.init(name: "status", description: "Status")])
+            ]))
+        }
+
+        advertiseControls(on: source)
+        try await waitUntil { controller.availableCommands.map(\.name) == ["status"] }
+        XCTAssertTrue(controller.transcript.isEmpty)
+        XCTAssertNil(workspace.selected?.agentTitle)
+        XCTAssertEqual(controller.liveNotices.map(\.title), ["Discovery notice"])
+        let changedMode = await workspace.setACPMode("plan", for: session.id)
+        XCTAssertTrue(changedMode)
+        XCTAssertEqual(source.appliedModes, ["plan"])
+        XCTAssertEqual(controller.session?.modeID, "plan")
+        XCTAssertEqual(controller.draft, "/status")
+        XCTAssertEqual(controller.draftFiles, [attachment])
+        XCTAssertNil(workspace.selected?.runtimeSessionID)
+        XCTAssertNil(workspace.selected?.cachedHistoryItems)
+        let savedDiscovery = await store.load().sessions.first
+        XCTAssertNil(savedDiscovery?.cachedHistoryItems)
+
+        await workspace.send(session.id)
+        XCTAssertEqual(source.sendCount, 0)
+        XCTAssertEqual(controller.failure?.detail, "Unknown ACP model")
+        XCTAssertEqual(workspace.selected?.pendingSelection, unavailable)
+        XCTAssertEqual(controller.draft, "/status")
+        XCTAssertEqual(controller.draftFiles, [attachment])
+        XCTAssertTrue(workspace.canSwitchDraftAgent(for: try XCTUnwrap(workspace.selected)))
+        let switched = await workspace.setSessionRuntime(next.runtimeID, for: session.id)
+        XCTAssertTrue(switched)
+        XCTAssertEqual(source.closeCount, 1)
+        XCTAssertEqual(workspace.selected?.runtimeID, next.runtimeID)
+        XCTAssertNil(workspace.selected?.runtimeModeID)
+        XCTAssertTrue(controller.availableCommands.isEmpty)
+        XCTAssertNil(controller.session)
+        XCTAssertTrue(controller.liveNotices.isEmpty)
+        XCTAssertTrue(controller.transcript.isEmpty)
+        XCTAssertEqual(controller.draft, "/status")
+        XCTAssertEqual(controller.draftFiles, [attachment])
+        XCTAssertEqual(next.sendCount, 0)
+
+        let reconnected = await workspace.activateACPComposerControls(for: session.id)
+        XCTAssertTrue(reconnected)
+        advertiseControls(on: next)
+        try await waitUntil { controller.availableCommands.map(\.name) == ["status"] }
+        let relocatedDraft = await workspace.chooseWorkingDirectory(worktree: worktree.path, for: session.id)
+        XCTAssertTrue(relocatedDraft)
+        XCTAssertEqual(next.closeCount, 1)
+        XCTAssertEqual(workspace.selected?.id, session.id)
+        XCTAssertNil(workspace.selected?.runtimeSessionID)
+        XCTAssertTrue(controller.availableCommands.isEmpty)
+        XCTAssertNil(controller.session)
+        XCTAssertTrue(controller.liveNotices.isEmpty)
+        XCTAssertTrue(controller.transcript.isEmpty)
+
+        let openedWorktree = await workspace.activateACPComposerControls(for: session.id)
+        XCTAssertTrue(openedWorktree)
+        advertiseControls(on: relocated)
+        try await waitUntil { controller.availableCommands.map(\.name) == ["status"] }
+        await workspace.send(session.id)
+        try await waitUntil { controller.phase == .running }
+        let actualReply = UUID()
+        relocated.emit(.batch([.assistantCompleted(actualReply, "First submitted turn reply"), .settled(aborted: false)]))
+        try await waitUntil { controller.phase == .idle }
+        XCTAssertEqual(relocated.sendCount, 1)
+        XCTAssertEqual(workspace.selected?.displayTitle, "Title for \(relocated.sessionID)")
+        XCTAssertEqual(workspace.selected?.runtimeSessionID, relocated.sessionID)
+        XCTAssertEqual(workspace.selected?.boundWorkingDirectory, worktree.path)
+        XCTAssertEqual(controller.transcript.last?.text, "First submitted turn reply")
+        XCTAssertFalse(controller.transcript.contains { $0.text.contains("Unsolicited") })
+        _ = await workspace.disconnect(session.id)
+    }
+
+    func testLateStopSettlementPublishesCompletionAndDirectoryRefreshOnce() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let runtime = MockACPRuntime(stopFailure: .init(.outcomeUnknown, "Stop pending"))
+        let project = ProjectRecord(path: directory.path)
+        let session = SessionReference(projectID: project.id, runtimeID: runtime.runtimeID)
+        var snapshot = WorkspaceSnapshot()
+        snapshot.projects = [project]
+        snapshot.sessions = [session]
+        snapshot.selectedSessionID = session.id
+        let workspace = WorkspaceController(store: ACPMemoryWorkspaceStore(snapshot)) { _, _ in runtime }
+        await workspace.start()
+        workspace.setACPAgents([.antigravityPreset()])
+        var outcomes: [TurnStatus] = []
+        workspace.onLiveTurnFinished = { _, turn in outcomes.append(turn.status) }
+        await workspace.send(session.id, submitted: .init(text: "Original question"))
+        let controller = try XCTUnwrap(workspace.execution(for: session.id))
+        let turn = try XCTUnwrap(controller.activeTurn)
+        let path = try XCTUnwrap(workspace.workingDirectory(for: session.id))
+
+        await workspace.stop(session.id)
+        XCTAssertEqual(workspace.selected?.recordedTurns?.last?.status, .uncertain)
+        XCTAssertNil(workspace.completedTurnsByDirectory[path])
+        XCTAssertTrue(outcomes.isEmpty)
+
+        controller.receive(.init(instanceID: runtime.instanceID, event: .settled(aborted: false)))
+        controller.receive(.init(instanceID: runtime.instanceID, event: .settled(aborted: false)))
+        XCTAssertEqual(workspace.selected?.recordedTurns?.map(\.id), [turn.id])
+        XCTAssertEqual(workspace.selected?.recordedTurns?.last?.status, .completed)
+        XCTAssertEqual(workspace.selected?.unreadCompletionTurnID, turn.id)
+        XCTAssertEqual(workspace.completedTurnsByDirectory[path], 1)
+        XCTAssertEqual(outcomes, [.completed])
+        _ = await workspace.disconnect(session.id)
+    }
+
+    func testAuthenticationRecoveryKeepsDraftWhenContextChangesDuringSubmissionSave() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = MockACPRuntime()
+        let project = ProjectRecord(path: root.path)
+        let session = SessionReference(projectID: project.id, runtimeID: runtime.runtimeID)
+        var snapshot = WorkspaceSnapshot()
+        snapshot.projects = [project]
+        snapshot.sessions = [session]
+        snapshot.selectedSessionID = session.id
+        let store = ACPMemoryWorkspaceStore(snapshot)
+        let workspace = WorkspaceController(store: store) { _, _ in runtime }
+        await workspace.start()
+        workspace.setACPAgents([.antigravityPreset()])
+
+        let currentContext = WorktreeRegistration()
+        let controller = try XCTUnwrap(workspace.viewed?.controller)
+        controller.draft = "Write only in the original session"
+        let submitted = controller.draftPrompt
+        await store.interruptNextSubmission { await MainActor.run { currentContext.isValid = false } }
+        await workspace.send(session.id, submitted: submitted, canResumeAfterAuthentication: { currentContext.isValid })
+
+        XCTAssertEqual(runtime.sendCount, 0)
+        XCTAssertEqual(controller.draft, submitted.text)
+        XCTAssertFalse(controller.transcript.contains { $0.id == "user:\(submitted.id)" })
+        let written = await store.load().sessions.first(where: { $0.id == session.id })
+        XCTAssertFalse(currentContext.isValid, "The save must reach the pre-dispatch invalidation.")
+        XCTAssertFalse(written?.submissions.contains(where: { $0.id == submitted.id && $0.delivery != .rejected }) ?? true)
+        XCTAssertEqual(written?.draft, submitted.text)
+        _ = await workspace.disconnect(session.id)
     }
 
     func testContinueAfterApprovalTimeoutRevalidatesContextBeforeSending() async throws {
@@ -956,6 +1168,333 @@ final class ACPWorkspaceTests: XCTestCase {
         XCTAssertFalse(activated)
     }
 
+    func testRemoteHistoryRequiresCurrentApprovalBeforePersistingAdditionalDirectories() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = root.appendingPathComponent("first", isDirectory: true)
+        let second = root.appendingPathComponent("second", isDirectory: true)
+        let link = root.appendingPathComponent("alias", isDirectory: true)
+        for directory in [first, second] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        }
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: first)
+        let project = ProjectRecord(path: root.path)
+        var snapshot = WorkspaceSnapshot()
+        snapshot.projects = [project]
+        let store = ACPMemoryWorkspaceStore(snapshot)
+        let workspace = WorkspaceController(store: store) { _, _ in
+            XCTFail("Import should persist authorization before a conversational runtime starts")
+            return MockACPRuntime()
+        }
+        await workspace.start()
+        let agentID = RuntimeAgentProfile.antigravityRuntimeID
+        let remote = RuntimeRemoteSession(id: "approved", directory: root.path, title: nil,
+                                          additionalDirectories: [link.path, second.path])
+        let verified = await WorkspaceController.reviewableACPDirectories(remote.additionalDirectories)
+        let preview = try XCTUnwrap(verified)
+        let unconfirmed = await workspace.importRemoteSession(remote, projectID: project.id, agentID: agentID,
+                                                               canRestore: true, canDelete: false)
+        XCTAssertNil(unconfirmed)
+        try FileManager.default.removeItem(at: link)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: second)
+        let staleApproval = await workspace.importRemoteSession(remote, projectID: project.id, agentID: agentID,
+                                                                 canRestore: true, canDelete: false,
+                                                                 confirmedAdditionalDirectories: preview)
+        XCTAssertNil(staleApproval)
+
+        try FileManager.default.removeItem(at: link)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: first)
+        let imported = await workspace.importRemoteSession(remote, projectID: project.id, agentID: agentID,
+                                                            canRestore: true, canDelete: false,
+                                                            confirmedAdditionalDirectories: preview)
+        let approvedID = try XCTUnwrap(imported)
+        let declined = RuntimeRemoteSession(id: "declined", directory: root.path, title: nil,
+                                            additionalDirectories: remote.additionalDirectories)
+        let primaryOnly = await workspace.importRemoteSession(declined, projectID: project.id, agentID: agentID,
+                                                               canRestore: true, canDelete: false,
+                                                               confirmedAdditionalDirectories: [])
+        let primaryID = try XCTUnwrap(primaryOnly)
+        let saved = await store.load().sessions
+        XCTAssertEqual(saved.first { $0.id == approvedID }?.approvedAdditionalDirectories, preview)
+        XCTAssertNil(saved.first { $0.id == primaryID }?.approvedAdditionalDirectories)
+    }
+
+    func testRemoteHistoryRejectsOversizedDirectoryProposalsButAllowsPrimaryOnly() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let longDirectory = root
+            .appendingPathComponent(String(repeating: "a", count: 230), isDirectory: true)
+            .appendingPathComponent(String(repeating: "b", count: 230), isDirectory: true)
+        try FileManager.default.createDirectory(at: longDirectory, withIntermediateDirectories: true)
+        let underLimit = await WorkspaceController.reviewableACPDirectories([root.path, longDirectory.path])
+        XCTAssertEqual(underLimit?.count, 2)
+        let tooMany = Array(repeating: root.path, count: 65)
+        let tooManyResult = await WorkspaceController.reviewableACPDirectories(tooMany)
+        XCTAssertNil(tooManyResult)
+        let tooLarge = Array(repeating: longDirectory.path, count: 64)
+        let tooLargeResult = await WorkspaceController.reviewableACPDirectories(tooLarge)
+        XCTAssertNil(tooLargeResult)
+
+        let project = ProjectRecord(path: root.path)
+        var snapshot = WorkspaceSnapshot()
+        snapshot.projects = [project]
+        let store = ACPMemoryWorkspaceStore(snapshot)
+        let workspace = WorkspaceController(store: store) { _, _ in
+            XCTFail("Import should not start a conversational runtime")
+            return MockACPRuntime()
+        }
+        await workspace.start()
+        let remote = RuntimeRemoteSession(id: "many-directories", directory: root.path, title: nil,
+                                          additionalDirectories: tooMany)
+        let agentID = RuntimeAgentProfile.antigravityRuntimeID
+        let refused = await workspace.importRemoteSession(remote, projectID: project.id, agentID: agentID,
+                                                           canRestore: true, canDelete: false,
+                                                           confirmedAdditionalDirectories: tooMany)
+        XCTAssertNil(refused)
+        let primaryOnly = await workspace.importRemoteSession(remote, projectID: project.id, agentID: agentID,
+                                                               canRestore: true, canDelete: false,
+                                                               confirmedAdditionalDirectories: [])
+        let id = try XCTUnwrap(primaryOnly)
+        let saved = await store.load().sessions
+        XCTAssertNil(saved.first { $0.id == id }?.approvedAdditionalDirectories)
+    }
+
+    func testRemoteHistoryRetainsExactSessionIDsAcrossRestartRestoreAndDeletion() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = ProjectRecord(path: root.path)
+        let agent = RuntimeAgentProfile.antigravityPreset(executablePath: "/opt/homebrew/bin/agy")
+        let composed = RuntimeRemoteSession(id: "caf\u{e9}", directory: root.path, title: nil)
+        let decomposed = RuntimeRemoteSession(id: "cafe\u{301}", directory: root.path, title: nil)
+        let empty = RuntimeRemoteSession(id: "", directory: root.path, title: nil)
+        let remotes = [composed, decomposed, empty]
+        let storeURL = root.appendingPathComponent("workspace.store")
+        var snapshot = WorkspaceSnapshot()
+        snapshot.projects = [project]
+        let initialStore = try SwiftDataWorkspaceStore(url: storeURL)
+        try await initialStore.save(snapshot)
+        let initial = WorkspaceController(store: initialStore) { _, _ in
+            XCTFail("Import should not connect a session")
+            return MockACPRuntime()
+        }
+        await initial.start()
+        var ids: [UUID] = []
+        for remote in remotes {
+            let imported = await initial.importRemoteSession(remote, projectID: project.id, agentID: agent.id,
+                                                             canRestore: true, canDelete: true)
+            ids.append(try XCTUnwrap(imported))
+        }
+        let duplicate = await initial.importRemoteSession(composed, projectID: project.id, agentID: agent.id,
+                                                           canRestore: true, canDelete: true)
+        XCTAssertEqual(duplicate, ids[0])
+        XCTAssertEqual(Set(ids).count, 3)
+
+        let store = try SwiftDataWorkspaceStore(url: storeURL)
+        let reopened = WorkspaceController(store: store) { _, reference in
+            MockACPRuntime(sessionID: reference.runtimeSessionID ?? "missing",
+                           capabilities: [.sessionResume, .sessionDelete])
+        }
+        await reopened.start()
+        reopened.setACPAgents([agent])
+        XCTAssertNil(reopened.storageError)
+        for (id, remote) in zip(ids, remotes) {
+            let activated = await reopened.activate(id)
+            XCTAssertTrue(activated, reopened.presentations[id]?.executionError ?? "")
+            let actualID = try XCTUnwrap(reopened.execution(for: id)?.session?.id)
+            XCTAssertEqual(Data(actualID.utf8), remote.idBytes)
+            let disconnected = await reopened.disconnect(id)
+            XCTAssertTrue(disconnected)
+        }
+
+        let wrongReceipt = WorkspaceController(store: store) { _, _ in
+            MockACPRuntime(sessionID: composed.id, capabilities: [.sessionResume, .sessionDelete])
+        }
+        await wrongReceipt.start()
+        wrongReceipt.setACPAgents([agent])
+        let mismatched = await wrongReceipt.activate(ids[1])
+        XCTAssertFalse(mismatched)
+        XCTAssertNotNil(wrongReceipt.presentations[ids[1]]?.executionError)
+        let retained = try XCTUnwrap(wrongReceipt.remoteHistoryDeletionTarget(for: ids[1]))
+        XCTAssertEqual(Data(retained.remoteID.utf8), decomposed.idBytes)
+
+        let target = try XCTUnwrap(wrongReceipt.remoteHistoryDeletionTarget(for: ids[0]))
+        try await wrongReceipt.deleteRemoteHistory(target) { actualID in
+            XCTAssertEqual(Data(actualID.utf8), composed.idBytes)
+        }
+        let final = try await store.load()
+        XCTAssertEqual(final.sessions.filter { $0.remoteHistoryDeleted == true }.map(\.id), [ids[0]])
+        XCTAssertEqual(wrongReceipt.remoteHistoryDeletionTarget(for: ids[1]), retained)
+        XCTAssertNotNil(wrongReceipt.remoteHistoryDeletionTarget(for: ids[2]))
+    }
+
+    func testStartupDeduplicatesArchivedBindingsByProjectAgentAndExactSessionID() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = ProjectRecord(path: root.path)
+        let second = ProjectRecord(path: root.appendingPathComponent("other-project").path)
+        let agentID = RuntimeAgentProfile.antigravityRuntimeID
+        let composed = "caf\u{e9}"
+        let decomposed = "cafe\u{301}"
+        var active = SessionReference(projectID: first.id, runtimeID: agentID)
+        active.runtimeSessionID = decomposed
+        active.frozenSegments = [
+            .init(id: UUID(), runtimeID: agentID, runtimeSessionID: composed, file: nil, modelName: nil,
+                  selection: nil, modeID: nil, coverage: .unavailable, incomingHandoff: nil)
+        ]
+        var otherProject = SessionReference(projectID: second.id, runtimeID: agentID)
+        otherProject.runtimeSessionID = composed
+        var otherAgent = SessionReference(projectID: first.id, runtimeID: "acp:other")
+        otherAgent.runtimeSessionID = composed
+        var snapshot = WorkspaceSnapshot()
+        snapshot.projects = [first, second]
+        snapshot.sessions = [active, otherProject, otherAgent]
+        XCTAssertTrue(active.containsRuntimeSession(agent: agentID, id: composed))
+        XCTAssertFalse(active.containsRuntimeSession(agent: agentID, id: ""))
+
+        let workspace = WorkspaceController(store: ACPMemoryWorkspaceStore(snapshot)) { _, _ in MockACPRuntime() }
+        await workspace.start()
+        XCTAssertNil(workspace.storageError)
+        snapshot.sessions[0].runtimeSessionID = composed
+        XCTAssertFalse(snapshot.sessions[0].containsRuntimeSession(agent: agentID, id: decomposed))
+        let duplicate = WorkspaceController(store: ACPMemoryWorkspaceStore(snapshot)) { _, _ in MockACPRuntime() }
+        await duplicate.start()
+        XCTAssertNotNil(duplicate.storageError)
+    }
+
+    func testAssistantMediaPersistsThroughOfflineReopenAndResume() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storeURL = root.appendingPathComponent("workspace.store")
+        let initialStore = try SwiftDataWorkspaceStore(url: storeURL)
+        let initialRuntime = MockACPRuntime(sessionID: "audio-session", replaysHistory: false)
+        let initial = WorkspaceController(store: initialStore) { _, _ in initialRuntime }
+        await initial.start()
+        initial.setACPAgents([.antigravityPreset(executablePath: "/opt/homebrew/bin/agy")])
+        initial.setDefaultRuntimeID(RuntimeAgentProfile.antigravityRuntimeID)
+        let added = await initial.addProject(root)
+        _ = try XCTUnwrap(added)
+        let id = try XCTUnwrap(initial.selected?.id)
+        await initial.send(id, submitted: UserPrompt(text: "Send an audio reply"))
+
+        let whitespaceID = UUID()
+        initialRuntime.emit(.assistantStarted(whitespaceID))
+        initialRuntime.emit(.assistantCompleted(whitespaceID, "   "))
+        let imageID = UUID()
+        let imagePayload = Data("fixture-private-image-content".utf8)
+        initialRuntime.emit(.assistantStarted(imageID))
+        initialRuntime.emit(.assistantImage(imageID, imagePayload))
+        initialRuntime.emit(.assistantCompleted(imageID, ""))
+        let resourceID = UUID()
+        let resource = try XCTUnwrap(RuntimeResourceLink(uri: "https://example.com/document", name: "Document"))
+        initialRuntime.emit(.assistantStarted(resourceID))
+        initialRuntime.emit(.assistantResource(resourceID, resource))
+        initialRuntime.emit(.assistantCompleted(resourceID, ""))
+        let audioID = UUID()
+        let payload = Data("fixture-private-audio-content".utf8)
+        var audio = RuntimeAudioContent()
+        audio.append(.init(mimeType: "audio/wav", data: payload))
+        initialRuntime.emit(.assistantStarted(audioID))
+        initialRuntime.emit(.assistantAudio(audioID, audio))
+        initialRuntime.emit(.assistantCompleted(audioID, ""))
+        initialRuntime.emit(.settled(aborted: false))
+        try await waitUntil { initial.execution(for: id)?.phase == .idle }
+        XCTAssertEqual(initial.viewed?.controller.transcript.last?.audio?.clips.first?.data, payload)
+        let disconnected = await initial.disconnect(id)
+        XCTAssertTrue(disconnected)
+
+        let reopenedStore = try SwiftDataWorkspaceStore(url: storeURL)
+        let persisted = try await reopenedStore.load()
+        let reference = try XCTUnwrap(persisted.sessions.first { $0.id == id })
+        let cached = try XCTUnwrap(reference.cachedHistoryItems?.filter { $0.kind == .assistant })
+        XCTAssertEqual(cached.map(\.id), ["assistant:\(imageID)", "assistant:\(resourceID)", "assistant:\(audioID)"])
+        XCTAssertEqual(cached.first?.omittedImageCount, 1)
+        XCTAssertEqual(cached.dropFirst().first?.resources, [resource])
+        let omission = try XCTUnwrap(cached.last?.audio)
+        XCTAssertEqual(omission.omittedCount, 1)
+        XCTAssertTrue(omission.clips.isEmpty)
+        let encoded = try JSONEncoder().encode(reference)
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains(payload.base64EncodedString()))
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains(imagePayload.base64EncodedString()))
+
+        let resumedRuntime = MockACPRuntime(sessionID: "audio-session", replaysHistory: false)
+        let reopened = WorkspaceController(store: reopenedStore) { _, reference in
+            XCTAssertEqual(reference.runtimeSessionID, "audio-session")
+            return resumedRuntime
+        }
+        await reopened.start()
+        let viewed = try XCTUnwrap(reopened.viewed?.controller)
+        XCTAssertTrue(viewed.showingCachedHistory)
+        let offlineImage = try XCTUnwrap(viewed.transcript.first { $0.id == "assistant:\(imageID)" })
+        XCTAssertTrue(offlineImage.hasVisibleContent)
+        XCTAssertEqual(offlineImage.omittedImageCount, 1)
+        XCTAssertTrue(offlineImage.images.isEmpty)
+        XCTAssertEqual(viewed.transcript.first { $0.id == "assistant:\(resourceID)" }?.resources, [resource])
+        let offlineReply = try XCTUnwrap(viewed.transcript.last)
+        XCTAssertEqual(offlineReply.id, "assistant:\(audioID)")
+        XCTAssertTrue(offlineReply.hasVisibleContent)
+        XCTAssertEqual(offlineReply.audio, omission)
+
+        let activated = await reopened.activate(id)
+        XCTAssertTrue(activated)
+        XCTAssertEqual(viewed.transcript.last?.audio, omission)
+        let disconnectedAgain = await reopened.disconnect(id)
+        XCTAssertTrue(disconnectedAgain)
+        let persistedAgain = try await reopenedStore.load()
+        let cachedAgain = persistedAgain.sessions.first { $0.id == id }?.cachedHistoryItems
+        XCTAssertEqual(cachedAgain?.last?.audio, omission)
+        XCTAssertEqual(cachedAgain?.first { $0.id == "assistant:\(imageID)" }?.omittedImageCount, 1)
+        XCTAssertEqual(cachedAgain?.first { $0.id == "assistant:\(resourceID)" }?.resources, [resource])
+    }
+
+    func testRootSessionInfoUsesAgentTitleUntilRenamedAndPersistsExplicitClears() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = ProjectRecord(path: root.path)
+        let runtime = MockACPRuntime(sessionID: "root", replaysHistory: false)
+        var snapshot = WorkspaceSnapshot()
+        snapshot.projects = [project]
+        let store = ACPMemoryWorkspaceStore(snapshot)
+        let workspace = WorkspaceController(store: store) { _, _ in runtime }
+        await workspace.start()
+        workspace.setACPAgents([.antigravityPreset(executablePath: "/opt/homebrew/bin/agy")])
+        workspace.setDefaultRuntimeID(RuntimeAgentProfile.antigravityRuntimeID)
+        let initialDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let imported = await workspace.importRemoteSession(
+            .init(id: "root", directory: root.path, title: "Listed", updatedAt: initialDate),
+            projectID: project.id, agentID: RuntimeAgentProfile.antigravityRuntimeID,
+            canRestore: true, canDelete: true
+        )
+        let id = try XCTUnwrap(imported)
+        XCTAssertEqual(workspace.selected?.displayTitle, "Listed")
+        XCTAssertEqual(workspace.selected?.activity.date, initialDate)
+        let activated = await workspace.activate(id)
+        XCTAssertTrue(activated)
+
+        runtime.emit(.sessionInfoUpdated(.init(sessionID: "child", title: .changed("Wrong root"))))
+        runtime.emit(.sessionInfoUpdated(.init(sessionID: "root", title: .changed("Agent title"))))
+        try await waitUntil { workspace.selected?.displayTitle == "Agent title" }
+        XCTAssertEqual(workspace.selected?.activity.date, initialDate)
+
+        let renamed = await workspace.renameSession(id, to: "My title")
+        XCTAssertTrue(renamed)
+        let laterDate = initialDate.addingTimeInterval(60)
+        runtime.emit(.sessionInfoUpdated(.init(sessionID: "root", title: .changed(nil), updatedAt: .changed(laterDate))))
+        try await waitUntil { workspace.selected?.activity.date == laterDate }
+        XCTAssertEqual(workspace.selected?.displayTitle, "My title")
+        let current = try XCTUnwrap(workspace.selected)
+        XCTAssertNil(current.agentTitle)
+        runtime.emit(.sessionInfoUpdated(.init(sessionID: "root", updatedAt: .changed(nil))))
+        try await waitUntil { workspace.selected?.agentUpdatedAt == nil }
+        let disconnected = await workspace.disconnect(id)
+        XCTAssertTrue(disconnected)
+
+        let persisted = await store.load()
+        let restored = try XCTUnwrap(persisted.sessions.first { $0.id == id })
+        XCTAssertEqual(restored.displayTitle, "My title")
+        XCTAssertNil(restored.agentTitle)
+        XCTAssertNil(restored.agentUpdatedAt)
+    }
+
     func testResumableFilelessACPSessionPersistsAcrossRestartAndReplaysWithoutLiveTurnNotification() async throws {
         let root = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1097,6 +1636,110 @@ final class ACPWorkspaceTests: XCTestCase {
         }
     }
 
+    func testACPWorkspaceMigratesLegacyThinkingAndKeepsNewExplicitDashOnRestart() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = ProjectRecord(path: root.path)
+        let agent = RuntimeAgentProfile.antigravityPreset(executablePath: "/opt/homebrew/bin/agy")
+        let model = RuntimeModel(provider: "fixture", modelID: "test", name: "Test")
+        let dash = RuntimeSelection(provider: model.provider, modelID: model.modelID, thinking: "—")
+        var missing = SessionReference(projectID: project.id, runtimeID: agent.id)
+        missing.runtimeSessionID = "saved-missing"
+        missing.resumableSession = true
+        missing.selection = dash
+        var pending = SessionReference(projectID: project.id, runtimeID: agent.id)
+        pending.pendingSelection = dash
+        pending.pendingModelName = model.name
+        var retry = SessionReference(projectID: project.id, runtimeID: agent.id)
+        retry.selection = dash
+        retry.pendingSelection = dash
+        var legacy = WorkspaceSnapshot()
+        legacy.projects = [project]
+        legacy.sessions = [missing, pending, retry]
+        legacy.preferences.acpAgents = [agent]
+
+        let initialStore = ACPMemoryWorkspaceStore(try roundTrip(legacy))
+        let withoutThinking = MockACPRuntime(sessionID: "saved-missing", models: [model], thinkingLevels: [])
+        let initial = WorkspaceController(store: initialStore, runtimeFactory: { _, _, _ in withoutThinking })
+        await initial.start()
+        let migrated = await initialStore.load()
+        XCTAssertNil(migrated.sessions.first { $0.id == missing.id }?.selection?.thinking)
+        XCTAssertEqual(migrated.sessions.first { $0.id == pending.id }?.pendingSelection?.thinking, "—")
+        let migratedRetry = try XCTUnwrap(migrated.sessions.first { $0.id == retry.id })
+        XCTAssertNil(migratedRetry.selection?.thinking)
+        XCTAssertEqual(migratedRetry.pendingSelection, .init(provider: model.provider, modelID: model.modelID))
+        let initialActivated = await initial.activate(missing.id)
+        XCTAssertTrue(initialActivated)
+        _ = await initial.disconnectAll()
+        let missingSaved = await initialStore.load()
+        XCTAssertNil(missingSaved.sessions.first { $0.id == missing.id }?.selection?.thinking)
+
+        let levels = ["normal", "—", ""]
+        let newStore = ACPMemoryWorkspaceStore(try roundTrip(missingSaved))
+        let nowSupported = MockACPRuntime(sessionID: "saved-missing", models: [model], thinkingLevels: levels)
+        let next = WorkspaceController(store: newStore, runtimeFactory: { _, _, _ in nowSupported })
+        await next.start()
+        let nextActivated = await next.activate(missing.id)
+        XCTAssertTrue(nextActivated)
+        let current = try await nowSupported.currentSession()
+        XCTAssertEqual(current.thinking, "normal")
+        let saved = await next.saveSelection(dash, for: missing.id)
+        XCTAssertTrue(saved)
+        _ = await next.disconnectAll()
+        let explicitSaved = await newStore.load()
+        XCTAssertEqual(explicitSaved.sessions.first { $0.id == missing.id }?.selection?.thinking, "—")
+
+        let restoredRuntime = MockACPRuntime(sessionID: "saved-missing", models: [model], thinkingLevels: levels)
+        let restored = WorkspaceController(store: ACPMemoryWorkspaceStore(try roundTrip(explicitSaved)),
+                                           runtimeFactory: { _, _, _ in restoredRuntime })
+        await restored.start()
+        let restoredActivated = await restored.activate(missing.id)
+        XCTAssertTrue(restoredActivated)
+        let restoredSession = try await restoredRuntime.currentSession()
+        XCTAssertEqual(restoredSession.thinking, "—")
+        _ = await restored.disconnectAll()
+    }
+
+    private func roundTrip(_ snapshot: WorkspaceSnapshot) throws -> WorkspaceSnapshot {
+        try JSONDecoder().decode(WorkspaceSnapshot.self, from: JSONEncoder().encode(snapshot))
+    }
+
+    func testReconnectRestoresByteDistinctACPConfigurationAndExplicitEmptyThinking() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = ProjectRecord(path: root.path)
+        let agent = RuntimeAgentProfile.antigravityPreset(executablePath: "/opt/homebrew/bin/agy")
+        let modelA = RuntimeModel(provider: "fixture", modelID: "mod\u{00E9}", name: "Model A")
+        let modelB = RuntimeModel(provider: "fixture", modelID: "mode\u{0301}", name: "Model B")
+        let modeA = RuntimeModeOption(id: "mod\u{00E9}", name: "Mode A")
+        let modeB = RuntimeModeOption(id: "mode\u{0301}", name: "Mode B")
+        let thinkingA = "lev\u{00E9}l"
+        let thinkingB = "leve\u{0301}l"
+        for (model, thinking) in [(modelB, thinkingB), (modelA, thinkingB), (modelA, "")] {
+            let runtime = MockACPRuntime(sessionID: "saved", modeID: modeA.id, availableModes: [modeA, modeB],
+                                         models: [modelA, modelB], thinkingLevels: [thinkingA, thinkingB, ""])
+            var reference = SessionReference(projectID: project.id, runtimeID: agent.id)
+            reference.runtimeSessionID = "saved"
+            reference.resumableSession = true
+            reference.runtimeModeID = modeB.id
+            reference.selection = .init(provider: model.provider, modelID: model.modelID, thinking: thinking)
+            var snapshot = WorkspaceSnapshot()
+            snapshot.projects = [project]
+            snapshot.sessions = [reference]
+            snapshot.preferences.acpAgents = [agent]
+            let store = ACPMemoryWorkspaceStore(snapshot)
+            let restored = WorkspaceController(store: store, runtimeFactory: { _, _, _ in runtime })
+            await restored.start()
+            await restored.send(reference.id, submitted: .init(text: "Continue with the saved configuration"))
+            XCTAssertEqual(runtime.submittedTexts, ["Continue with the saved configuration"])
+            let session = try await runtime.currentSession()
+            XCTAssertEqual(session.modelID.map { Data($0.utf8) }, Data(model.modelID.utf8))
+            XCTAssertEqual(session.thinking.map { Data($0.utf8) }, Data(thinking.utf8))
+            XCTAssertEqual(runtime.appliedModes.map { Data($0.utf8) }, [Data(modeB.id.utf8)])
+            _ = await restored.disconnectAll()
+        }
+    }
+
     func testImageOnlyPartialReplayDoesNotClaimAnUnrelatedLocalAttachment() async throws {
         let controller = SessionController()
         let root = try makeDirectory()
@@ -1231,7 +1874,7 @@ final class ACPWorkspaceTests: XCTestCase {
         let runtime = MockACPRuntime()
         await controller.connect(runtime)
         func notify(revision: Int, modes: [RuntimeModeOption]) {
-            let session = RuntimeSession(id: runtime.sessionID, model: "Default", thinking: "—",
+            let session = RuntimeSession(id: runtime.sessionID, model: "Default", thinking: nil,
                                          capabilities: modes.isEmpty ? [] : [.modeSelection],
                                          availableModes: modes, configurationRevision: revision)
             controller.receive(.init(instanceID: runtime.instanceID, event: .sessionUpdated(session)))

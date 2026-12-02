@@ -39,6 +39,53 @@ import AgentRuntimeCore
         XCTAssertEqual(registry.matching("").count, 7)
     }
 
+    func testStaticDiscoveryReportsDistinctExecutablesAndMissingInterpreter() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try makeFile("first/local-agent", under: root, mode: 0o755)
+        let second = try makeFile("second/local-agent", under: root, mode: 0o755)
+        let aliasDirectory = root.appendingPathComponent("alias")
+        try FileManager.default.createDirectory(at: aliasDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: aliasDirectory.appendingPathComponent("local-agent"),
+                                                   withDestinationURL: first)
+        let paths = [first.deletingLastPathComponent().path, aliasDirectory.path, second.deletingLastPathComponent().path]
+        let lookup = ACPExecutableLookup(environment: ["PATH": "/usr/bin:/bin"], homeDirectory: root)
+        XCTAssertEqual(lookup.installedPaths("local-agent", toolDirectories: paths).map(\.path), [first.path, second.path])
+        try Data("#!/usr/bin/env missing-fixture-runtime\nexit 42\n".utf8).write(to: first)
+        XCTAssertEqual(lookup.missingInterpreter(for: first, toolDirectories: paths), "missing-fixture-runtime")
+    }
+
+    func testRegistryDoesNotAdoptAGeneralPurposeLauncher() throws {
+        let data = Data(#"{"agents":[{"id":"launcher","name":"Launcher","description":"","distribution":{"binary":{"darwin-aarch64":{"cmd":"bash","args":["--version"]}}}}]}"#.utf8)
+        let entry = try XCTUnwrap(ACPAgentRegistry(data: data).agents.first)
+        XCTAssertTrue(entry.installedConfigurations(target: "darwin-aarch64").isEmpty)
+        XCTAssertTrue(ACPExecutableLookup.isRegistryLauncher("/usr/bin/python3"))
+        var manual = ACPAgentDraft()
+        manual.name = "Manually configured"
+        manual.executable = "/bin/bash"
+        XCTAssertTrue(manual.canSubmit)
+    }
+
+    func testArgumentsPreserveExplicitEmptyValuesAndRejectIncompleteQuoting() {
+        XCTAssertEqual(ACPArgumentsParser.parse(#"--flag "two words" '' a\ b"#), ["--flag", "two words", "", "a b"])
+        XCTAssertEqual(ACPArgumentsParser.parse(""), [])
+        XCTAssertNil(ACPArgumentsParser.parse(#"unclosed'"#))
+        XCTAssertNil(ACPArgumentsParser.parse("unfinished\\"))
+    }
+
+    func testCopiedDiagnosticsExcludeAllAgentAndLaunchText() {
+        let secret = "token-fixture-value"
+        let result = RuntimeConnectionCheckResult(
+            runtimeID: "acp:\(secret)", executablePath: "/private/\(secret)",
+            protocolVersion: .unsupported(4), agentName: secret, agentVersion: secret,
+            authRequired: true, authHint: "Authorization: \(secret)", cleanupUnconfirmed: true,
+            detail: "stderr: API_KEY=\(secret)"
+        )
+        XCTAssertFalse(result.managementDiagnosticSummary.contains(secret))
+        XCTAssertTrue(result.managementDiagnosticSummary.contains("unsupported (4)"))
+        XCTAssertTrue(result.managementDiagnosticSummary.contains("unconfirmed"))
+    }
+
     func testBundledRegistryLogosDecodeAndRender() throws {
         struct Entry: Decodable { let id: String }
         let index = try XCTUnwrap(Bundle.main.url(forResource: "Index", withExtension: "json", subdirectory: "ACPAgentLogos"))

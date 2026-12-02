@@ -1,4 +1,5 @@
 import Foundation
+import AgentRuntimeCore
 import ACPRuntimeAdapter
 
 struct ACPAgentRegistry: Sendable {
@@ -39,6 +40,24 @@ struct ACPRegistryAgent: Decodable, Identifiable, Sendable {
     let id: String
     let name: String
     let description: String
+    private let website: String?
+    private let repository: String?
+
+    var documentationURL: URL? {
+        for value in [website, repository].compactMap({ $0 }) {
+            guard let components = URLComponents(string: value),
+                  ["https", "http"].contains(components.scheme?.lowercased() ?? ""),
+                  let host = components.host, !host.isEmpty,
+                  components.user == nil, components.password == nil else { continue }
+            return components.url
+        }
+        return nil
+    }
+
+    func isUnsupported(target: String = Self.macOSTarget) -> Bool {
+        !isAntigravity && distribution.binary?.isEmpty == false && distribution.binary?[target] == nil
+            && distribution.npx == nil && distribution.uvx == nil
+    }
     private let distribution: Distribution
 
     var isAntigravity: Bool { id == "antigravity-acp" }
@@ -83,39 +102,52 @@ struct ACPRegistryAgent: Decodable, Identifiable, Sendable {
         lookup: ACPExecutableLookup = ACPExecutableLookup(),
         toolDirectories: [String] = []
     ) -> LaunchDefaults {
-        if isAntigravity {
-            let installed = lookup.installed("agy", toolDirectories: toolDirectories)
-            return LaunchDefaults(executable: installed?.path ?? "agy", arguments: ["acp"])
+        let candidates = directCommands(target: target)
+        if let installed = installedConfigurations(target: target, lookup: lookup, toolDirectories: toolDirectories).first {
+            return installed
         }
+        if id != "kimi", id != "kimi-code", let fallback = candidates.first { return fallback }
+        let arguments = candidates.first?.arguments ?? distribution.npx?.args ?? distribution.uvx?.args
+            ?? distribution.binary?[target]?.args ?? []
+        return LaunchDefaults(executable: "", arguments: arguments)
+    }
+
+    func installedConfigurations(
+        target: String = Self.macOSTarget,
+        lookup: ACPExecutableLookup = ACPExecutableLookup(),
+        toolDirectories: [String] = []
+    ) -> [LaunchDefaults] {
+        var seen = Set<String>()
+        return directCommands(target: target).flatMap { candidate in
+            lookup.installedPaths(candidate.executable, toolDirectories: toolDirectories, matching: {
+                acceptsExecutable($0, for: candidate.executable)
+            }).compactMap { url in
+                let identity = url.resolvingSymlinksInPath().path
+                guard seen.insert(identity).inserted else { return nil }
+                return LaunchDefaults(executable: url.path, arguments: candidate.arguments)
+            }
+        }
+    }
+
+    private func directCommands(target: String) -> [LaunchDefaults] {
+        if isAntigravity { return [LaunchDefaults(executable: "agy", arguments: ["acp"])] }
 
         let binary = distribution.binary?[target]
         let binaryCommand = binary.map { ($0.cmd as NSString).lastPathComponent }
         let packages = [distribution.npx, distribution.uvx].compactMap { $0 }
         var binaryCommands = [binaryCommand].compactMap { $0 }
         if id == "poolside", binary != nil { binaryCommands.insert("pool", at: 0) }
-        let candidates = binaryCommands.filter(Self.isDirectCommand).map {
+        return binaryCommands.filter(Self.isDirectCommand).map {
             LaunchDefaults(executable: $0, arguments: binary?.args ?? [])
         } + packages.flatMap { package in
             (Self.packageExecutables[package.name] ?? []).map {
                 LaunchDefaults(executable: $0, arguments: package.args ?? [])
             }
         }
-
-        for candidate in candidates {
-            if let installed = lookup.installed(candidate.executable, toolDirectories: toolDirectories, matching: {
-                acceptsExecutable($0, for: candidate.executable)
-            }) {
-                return LaunchDefaults(executable: installed.path, arguments: candidate.arguments)
-            }
-        }
-
-        // Both Kimi packages publish a `kimi` command. Leave the field blank
-        // when its owner cannot be established from the installed executable.
-        if id != "kimi", id != "kimi-code", let fallback = candidates.first { return fallback }
-        return LaunchDefaults(executable: "", arguments: candidates.first?.arguments ?? packages.first?.args ?? binary?.args ?? [])
     }
 
     private func acceptsExecutable(_ file: URL, for command: String) -> Bool {
+        guard !ACPExecutableLookup.isRegistryLauncher(file.resolvingSymlinksInPath().path) else { return false }
         guard command == "kimi" else { return true }
         switch id {
         case "kimi", "kimi-code":
@@ -127,7 +159,7 @@ struct ACPRegistryAgent: Decodable, Identifiable, Sendable {
     }
 
     private static func isDirectCommand(_ command: String) -> Bool {
-        !command.isEmpty && ![".", "..", "/"].contains(command) && !ACPExecutableLookup.isPackageLauncher(command)
+        !command.isEmpty && ![".", "..", "/"].contains(command) && !ACPExecutableLookup.isRegistryLauncher(command)
     }
 
     // Registry package specs name distributions, not their console scripts.
@@ -165,8 +197,26 @@ struct ACPExecutableLookup: Sendable {
     var environment = ProcessInfo.processInfo.environment
     var homeDirectory = FileManager.default.homeDirectoryForCurrentUser
 
-    static func isPackageLauncher(_ input: String) -> Bool {
-        ["npx", "npm", "uvx", "uv"].contains((input as NSString).lastPathComponent)
+    static func isRegistryLauncher(_ input: String) -> Bool {
+        let name = (input as NSString).lastPathComponent.lowercased()
+        let launchers: Set<String> = [
+            "npx", "npm", "pnpm", "yarn", "uvx", "uv", "bunx", "deno", "bun", "env",
+            "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "ssh", "mosh",
+            "node", "nodejs", "python", "ruby", "perl", "php", "java", "swift",
+            "osascript", "open", "xcrun", "make", "busybox", "xargs", "exec", "nohup", "timeout"
+        ]
+        if launchers.contains(name) { return true }
+        return ["python", "ruby", "perl", "php", "node"].contains { interpreter in
+            name.hasPrefix(interpreter) && name.dropFirst(interpreter.count).first?.isNumber == true
+        }
+    }
+
+    func matchesLaunch(_ proposed: RuntimeAgentProfile, _ current: RuntimeAgentProfile) -> Bool {
+        guard proposed.arguments == current.arguments, proposed.toolSearchPaths == current.toolSearchPaths else { return false }
+        func target(_ profile: RuntimeAgentProfile) -> String {
+            launchURL(for: profile.executablePath, toolDirectories: profile.toolSearchPaths).resolvingSymlinksInPath().path
+        }
+        return target(proposed) == target(current)
     }
 
     func installed(
@@ -174,17 +224,27 @@ struct ACPExecutableLookup: Sendable {
         toolDirectories: [String] = [],
         matching accepts: (URL) -> Bool = { _ in true }
     ) -> URL? {
+        installedPaths(input, toolDirectories: toolDirectories, matching: accepts, allowRelative: true).first
+    }
+
+    func installedPaths(
+        _ input: String,
+        toolDirectories: [String] = [],
+        matching accepts: (URL) -> Bool = { _ in true },
+        allowRelative: Bool = false
+    ) -> [URL] {
         let executable = expanded(input)
-        guard !executable.isEmpty else { return nil }
+        guard !executable.isEmpty, !executable.utf8.contains(0) else { return [] }
         if executable.contains("/") {
+            guard allowRelative || executable.hasPrefix("/") else { return [] }
             let url = URL(fileURLWithPath: executable)
-            return Self.isExecutable(url) && accepts(url) ? url : nil
+            return Self.isExecutable(url) && accepts(url) ? [url] : []
         }
 
+        var candidates: [URL] = []
         if executable == "agy",
            let detected = ACPConfiguration.detectedAntigravityPath(environment: environment, homeDirectory: homeDirectory) {
-            let url = URL(fileURLWithPath: detected)
-            if accepts(url) { return url }
+            candidates.append(URL(fileURLWithPath: detected))
         }
         let inherited = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
         let directories = toolDirectories + [
@@ -192,15 +252,42 @@ struct ACPExecutableLookup: Sendable {
             "/opt/homebrew/bin",
             "/usr/local/bin",
         ] + inherited + [homeDirectory.appendingPathComponent("bin").path]
-        for directory in directories {
-            let candidate = URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent(executable)
-            if Self.isExecutable(candidate), accepts(candidate) { return candidate }
+        candidates += directories.filter { allowRelative || $0.hasPrefix("/") }.map {
+            URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent(executable)
         }
-        return nil
+        var seen = Set<String>()
+        return candidates.filter {
+            Self.isExecutable($0) && accepts($0) && seen.insert($0.resolvingSymlinksInPath().path).inserted
+        }
     }
 
     func launchURL(for input: String, toolDirectories: [String]) -> URL {
         installed(input, toolDirectories: toolDirectories) ?? URL(fileURLWithPath: expanded(input))
+    }
+
+    /// Checks only simple shebangs. Other runtime dependencies are confirmed by a handshake.
+    func missingInterpreter(for executable: URL, toolDirectories: [String]) -> String? {
+        let file = executable.resolvingSymlinksInPath()
+        guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        guard let bytes = try? handle.read(upToCount: 256), bytes.starts(with: [35, 33]),
+              let line = String(bytes: bytes.prefix { $0 != 10 }, encoding: .utf8) else { return nil }
+        let fields = line.dropFirst(2).split(whereSeparator: \.isWhitespace)
+        guard let path = fields.first, path.hasPrefix("/") else { return nil }
+        if !Self.isExecutable(URL(fileURLWithPath: String(path))) { return String(path) }
+        guard path == "/usr/bin/env", fields.count == 2, let command = fields.last,
+              !command.hasPrefix("-"), !command.contains("="), !command.contains("/") else { return nil }
+
+        let config = ACPConfiguration(executable: executable, workspace: homeDirectory,
+                                      environmentOverrides: [:], toolSearchPaths: toolDirectories)
+        guard let pathValue = try? config.launchEnvironment(inheriting: environment)["PATH"] else { return nil }
+        let searchPaths = pathValue.split(separator: ":").filter { $0.hasPrefix("/") }
+        let hasInterpreter = searchPaths.contains { directory in
+            let url = URL(fileURLWithPath: String(directory), isDirectory: true).appendingPathComponent(String(command))
+            return Self.isExecutable(url)
+        }
+        return hasInterpreter ? nil : String(command)
     }
 
     private func expanded(_ input: String) -> String {

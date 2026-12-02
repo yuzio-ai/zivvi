@@ -8,16 +8,87 @@ import ProcessSupervision
 /// or read-only `HistoryItem`s during `session/load` replay.
 struct ACPEventMapper {
     struct MetadataUpdate: Sendable, Equatable {
-        var currentModeID: String?
-        var configOptions: [ACPConfigOption]?
+        var configOptions: [ACPSessionConfigOption]?
         var usage: ACPUsageSnapshot?
+    }
+
+    private struct EmbeddedTerminal {
+        let id: String
+        var source: ACPClientTerminal?
+        var revision: UInt64?
+        var preview = (text: "", truncated: false)
+        var previewLimit: Int?
+
+        mutating func refresh(limit: Int) -> Bool {
+            if let source {
+                let output = source.embeddedOutput()
+                if output.finished { self.source = nil }
+                guard revision != output.revision || previewLimit != limit else { return false }
+                revision = output.revision
+                previewLimit = limit
+                let text = output.text.isEmpty ? "[terminal: \(id)]" : output.text
+                preview = ACPEventMapper.boundedToolOutput(text, limit: limit, keepsTail: true)
+                preview.truncated = preview.truncated || output.truncated
+                return true
+            }
+            guard preview.text.utf8.count > limit else { return false }
+            preview = ACPEventMapper.boundedToolOutput(preview.text, limit: limit, keepsTail: true)
+            return true
+        }
     }
 
     private struct ToolProjection {
         var tool: RuntimeTool
         var hasRawInput = false
-        var contentEdits: RuntimeTool.EditArguments?
+        var reportedKind: String?
+        var reportedTitle: String?
+        var locations: [ACPToolLocation]?
+        var contentEdits: RuntimeTool.EditPreview?
         var titleSummary: String?
+        var terminals: [EmbeddedTerminal] = []
+        var terminalOutput: (text: String, truncated: Bool)?
+
+        var hasLiveTerminal: Bool { terminals.contains { $0.source != nil } }
+
+        mutating func replaceTerminals(_ content: [ACPToolContent], resolving source: (String) -> ACPClientTerminal?) {
+            let previous = Dictionary(uniqueKeysWithValues: terminals.map { (Data($0.id.utf8), $0) })
+            var seen = Set<Data>()
+            terminals.removeAll()
+            for item in content {
+                guard case .terminal(let id) = item.value else { continue }
+                let key = Data(id.utf8)
+                guard seen.insert(key).inserted else { continue }
+                if var existing = previous[key] {
+                    if existing.source == nil { existing.source = source(id) }
+                    terminals.append(existing)
+                } else if let terminal = source(id) {
+                    terminals.append(.init(id: id, source: terminal))
+                }
+                if terminals.count == 16 { break }
+            }
+            terminalOutput = nil
+            _ = refreshTerminalOutput(rebuild: true)
+        }
+
+        mutating func refreshTerminalOutput(rebuild: Bool = false) -> Bool {
+            guard !terminals.isEmpty else { return false }
+            let limit = (ACPEventMapper.maximumOutputLength - terminals.count + 1) / terminals.count
+            var changed = rebuild
+            for index in terminals.indices {
+                if terminals[index].refresh(limit: limit) { changed = true }
+            }
+            guard changed else { return false }
+            let text = terminals.map { $0.preview.text }.joined(separator: "\n")
+            let truncated = terminals.contains { $0.preview.truncated }
+            let visibleChange = terminalOutput?.text.utf8.elementsEqual(text.utf8) != true
+                || terminalOutput?.truncated != truncated
+            terminalOutput = (text, truncated)
+            return visibleChange
+        }
+
+        mutating func stopFollowingTerminals() {
+            for index in terminals.indices { terminals[index].source = nil }
+        }
     }
 
     static let maximumArgumentsLength = 16_384
@@ -26,98 +97,154 @@ struct ACPEventMapper {
     static let maximumPlanLength = 4_000
 
     var replayingHistory = false
-    private var currentAssistant: UUID?
-    private var currentAssistantMessageID: Data?
-    private var currentAssistantText = ""
-    var currentThoughtText = ""
+    private struct AssistantMessage {
+        let id = UUID()
+        var text = ""
+        var audio: RuntimeAudioContent?
+        var resourceCount = 0
+    }
+
+    private struct ReplayMessageKey: Hashable {
+        let kind: HistoryItemKind
+        let id: Data
+    }
+
+    private var anonymousAssistant: AssistantMessage?
+    private var identifiedAssistants: [Data: AssistantMessage] = [:]
+    private var assistantOrder: [Data] = []
+    private var thought = ACPThoughtPreview()
     private var tools: [String: ToolProjection] = [:]
+    private var embeddedToolIDs: [String] = []
+    private var finishedTurnTerminalIDs = Set<String>()
     var latestUsage: ACPUsageSnapshot?
-    private(set) var replayedItems: [HistoryItem] = []
+    private var replayedItems: [HistoryItem] = []
+    var visibleReplayedItems: [HistoryItem] {
+        replayedItems.filter {
+            switch $0.kind {
+            case .user, .assistant:
+                return !$0.text.isEmpty || $0.images?.isEmpty == false || $0.audio != nil || $0.resources?.isEmpty == false
+            default: return true
+            }
+        }
+    }
+    private var replayedMessagesByID: [ReplayMessageKey: Int] = [:]
     private var replayedMessage: (id: Data?, index: Int)?
     private var replayedToolIndices: [String: Int] = [:]
     private var replayCounter = 0
+    private(set) var legacyPlan: [RuntimePlanEntry]?
+    private var identifiedPlans = ACPIdentifiedPlans()
+    var plans: [RuntimePlan] { identifiedPlans.plans.compactMap(Self.runtimePlan) }
+    private var compactions: [Data: ACPCompaction] = [:]
+    private var replayedCompactionIndices: [Data: Int] = [:]
+    private var sessionMessages: [Data: ACPSessionMessage] = [:]
+    private var replayedSessionMessageIndices: [Data: Int] = [:]
 
     mutating func beginHistoryReplay() {
         replayingHistory = true
         replayedItems = []
+        legacyPlan = nil
+        identifiedPlans = .init()
+        replayedMessagesByID = [:]
+        compactions = [:]
+        sessionMessages = [:]
+        replayedSessionMessageIndices = [:]
+        replayedCompactionIndices = [:]
         replayedToolIndices = [:]
         replayCounter = 0
         replayedMessage = nil
-        currentAssistant = nil
-        currentAssistantMessageID = nil
-        currentAssistantText = ""
-        currentThoughtText = ""
+        anonymousAssistant = nil
+        identifiedAssistants.removeAll()
+        assistantOrder.removeAll()
+        thought = .init()
         tools = [:]
+        embeddedToolIDs = []
+        finishedTurnTerminalIDs = []
     }
 
     mutating func finishHistoryReplay() -> [HistoryItem] {
         replayingHistory = false
-        let items = replayedItems
+        let items = visibleReplayedItems
         replayedItems = []
         replayedMessage = nil
         replayedToolIndices = [:]
         tools = [:]
+        embeddedToolIDs = []
+        finishedTurnTerminalIDs = []
         return items
     }
 
-    mutating func mapSessionUpdate(_ update: Record) -> (events: [AgentEvent], metadata: MetadataUpdate) {
+    mutating func mapSessionUpdate(
+        _ update: Record, ownsTerminal: (String) -> Bool = { _ in false }, knowsSession: (String) -> Bool = { _ in false },
+        embeddedTerminal: (String) -> ACPClientTerminal? = { _ in nil }
+    ) -> (events: [AgentEvent], metadata: MetadataUpdate) {
         var metadata = MetadataUpdate()
         guard let kind = update["sessionUpdate"] as? String else { return ([], metadata) }
 
         switch kind {
-        case "user_message_chunk", "agent_message_chunk":
-            let isUser = kind == "user_message_chunk"
+        case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk":
+            guard let chunk = ACPMessageChunk(update) else { return ([], metadata) }
+            let link: RuntimeResourceLink?
+            if chunk.kind == .agent, case .resourceLink(let uri, let name) = chunk.content.value {
+                link = .init(uri: uri, name: name)
+            } else {
+                link = nil
+            }
+            let text = link == nil ? ACPJSON.textFromContentBlock(chunk.content) : ""
+            if chunk.kind == .thought {
+                guard !replayingHistory, let preview = thought.append(chunk, text: text) else { return ([], metadata) }
+                return ([.thought(preview)], metadata)
+            }
+            let isUser = chunk.kind == .user
             // Live prompts already have a local user row with the original attachments.
             guard replayingHistory || !isUser else { return ([], metadata) }
-            let messageID = (update["messageId"] as? String).map { Data($0.utf8) }
-            let text = ACPJSON.textFromContentBlock(update["content"])
-            let image = ACPJSON.imageDataFromContentBlock(update["content"])
+            let messageID = chunk.messageID.map { Data($0.utf8) }
+            let image = ACPJSON.imageDataFromContentBlock(chunk.content)
+            let isAudio = if case .audio = chunk.content.value { true } else { false }
             if replayingHistory {
-                appendReplayedMessage(kind: isUser ? .user : .assistant, messageID: messageID, text: text, image: image)
+                appendReplayedMessage(kind: isUser ? .user : .assistant, messageID: messageID, text: text,
+                                      image: image, content: chunk.content, isAudio: isAudio, link: link)
                 return ([], metadata)
             }
+
             var events: [AgentEvent] = []
-            if currentAssistantMessageID != messageID, let completed = completeAssistant() {
+            if messageID != nil, let completed = completeAnonymousAssistant() {
                 events.append(completed)
             }
-            guard !text.isEmpty || image != nil else { return (events, metadata) }
-            let id: UUID
-            if let existing = currentAssistant {
-                id = existing
-            } else {
-                id = UUID()
-                currentAssistant = id
-                currentAssistantMessageID = messageID
-                events.append(.assistantStarted(id))
+            guard messageID != nil || !text.isEmpty || image != nil || isAudio || link != nil else { return (events, metadata) }
+            let previous: AssistantMessage?
+            if let messageID { previous = identifiedAssistants[messageID] } else { previous = anonymousAssistant }
+            var message = previous ?? AssistantMessage()
+            if previous == nil {
+                events.append(.assistantStarted(message.id))
+                if let messageID { assistantOrder.append(messageID) }
             }
             if !text.isEmpty {
-                currentAssistantText += text
-                events.append(.textDelta(id, 0, text))
+                message.text += text
+                events.append(.textDelta(message.id, 0, text))
             }
-            if let image { events.append(.assistantImage(id, image)) }
+            if let image { events.append(.assistantImage(message.id, image)) }
+            if let link, message.resourceCount < RuntimeResourceLink.maximumPerMessage {
+                message.resourceCount += 1
+                events.append(.assistantResource(message.id, link))
+            }
+            if let audio = Self.appendingAudio(chunk.content, to: message.audio), isAudio {
+                message.audio = audio
+                events.append(.assistantAudio(message.id, audio))
+            }
+            if let messageID { identifiedAssistants[messageID] = message } else { anonymousAssistant = message }
             return (events, metadata)
 
-        case "agent_thought_chunk":
-            guard !replayingHistory else { return ([], metadata) }
-            let text = ACPJSON.textFromContentBlock(update["content"])
-            guard !text.isEmpty else { return ([], metadata) }
-            if currentThoughtText.count < Self.maximumThoughtLength {
-                let remaining = Self.maximumThoughtLength - currentThoughtText.count
-                currentThoughtText += String(text.prefix(remaining))
-            }
-            return ([.thought(currentThoughtText)], metadata)
-
         case "tool_call", "tool_call_update":
-            guard let toolCallID = update["toolCallId"] as? String, !toolCallID.isEmpty else {
-                return ([], metadata)
-            }
+            let announcement = kind == "tool_call" ? ACPToolCall(update) : nil
+            // Older transcripts can contain an announcement without a title.
+            let patch = announcement?.fields ?? ACPToolCallUpdate(update)
+            guard let patch else { return ([], metadata) }
             var events: [AgentEvent] = []
-            if !replayingHistory, currentAssistantMessageID == nil, let completed = completeAssistant() {
-                // Without an ID, use the tool call to separate adjacent assistant messages.
-                events.append(completed)
-            }
-            let tool = mergeTool(id: toolCallID, update: update, isCreation: kind == "tool_call")
+            if let completed = completeAnonymousAssistant() { events.append(completed) }
+            let tool = mergeTool(update: patch, isCreation: kind == "tool_call",
+                                 ownsTerminal: ownsTerminal, knowsSession: knowsSession, embeddedTerminal: embeddedTerminal)
             if replayingHistory {
+                replayedMessage = nil
                 upsertReplayedTool(tool)
                 return ([], metadata)
             }
@@ -125,24 +252,81 @@ struct ACPEventMapper {
             return (events, metadata)
 
         case "plan":
-            let entries = ACPPlanEntry.parseList(update["entries"])
+            guard let parsed = ACPPlanEntry.parseList(update["entries"]) else { return ([], metadata) }
+            let entries = Self.planEntries(from: parsed)
+            legacyPlan = entries
+            return (replayingHistory ? [] : [.plan(entries)], metadata)
+
+        case "plan_update", "plan_removed":
+            guard let plan = ACPPlanUpdate(update) else { return ([], metadata) }
+            identifiedPlans.apply(plan)
             guard !replayingHistory else { return ([], metadata) }
-            return ([.plan(Self.planEntries(from: entries))], metadata)
+            if let value = Self.runtimePlan(plan) { return ([.identifiedPlan(value)], metadata) }
+            return ([.identifiedPlanRemoved(Data(plan.id.utf8))], metadata)
+
+        case "notice":
+            guard let notice = ACPNotice(update), !replayingHistory else { return ([], metadata) }
+            return ([.liveNotice(.init(severity: notice.severity, title: notice.title, detail: notice.description))], metadata)
+
+        case "session_message", "session_message_chunk":
+            guard let update = ACPSessionMessageUpdate(update) else { return ([], metadata) }
+            let key = Data(update.id.utf8)
+            sessionMessages[key, default: .init()].apply(update)
+            guard let message = sessionMessages[key] else { return ([], metadata) }
+            let blocks = message.content ?? []
+            let value = RuntimeSessionMessage(
+                id: "session-message:" + key.base64EncodedString(), sender: message.sender, recipient: message.recipient,
+                senderMessageID: message.senderMessageID, recipientMessageID: message.recipientMessageID,
+                text: blocks.map { ACPJSON.textFromContentBlock($0.record) }.joined(),
+                images: blocks.compactMap { ACPJSON.imageDataFromContentBlock($0.record) },
+                audio: ACPJSON.audioContent(of: blocks))
+            if replayingHistory {
+                if let index = replayedSessionMessageIndices[key] {
+                    replayedItems[index].sessionMessage = value
+                } else {
+                    replayedSessionMessageIndices[key] = replayedItems.count
+                    replayedItems.append(.init(id: value.id, kind: .notice, sessionMessage: value))
+                }
+                return ([], metadata)
+            }
+            return ([.sessionMessage(value)], metadata)
+
+        case "compaction_update", "compaction_summary_chunk":
+            guard let update = ACPCompactionUpdate(update) else { return ([], metadata) }
+            let key = Data(update.id.utf8)
+            let isFirst = compactions[key] == nil
+            compactions[key, default: .init()].apply(update)
+            guard let compaction = compactions[key] else { return ([], metadata) }
+            let blocks = compaction.summary ?? []
+            let id = "compaction:" + key.base64EncodedString()
+            let value = RuntimeCompaction(
+                id: id, status: compaction.status,
+                summary: blocks.map { ACPJSON.textFromContentBlock($0.record) }.joined(),
+                error: compaction.error,
+                images: blocks.compactMap { ACPJSON.imageDataFromContentBlock($0.record) },
+                audio: ACPJSON.audioContent(of: blocks))
+            if replayingHistory {
+                if let index = replayedCompactionIndices[key] {
+                    replayedItems[index].compaction = value
+                } else {
+                    replayedCompactionIndices[key] = replayedItems.count
+                    replayedItems.append(.init(id: id, kind: .notice, compaction: value))
+                }
+                return ([], metadata)
+            }
+            var events: [AgentEvent] = []
+            if isFirst, let completed = completeAnonymousAssistant() { events.append(completed) }
+            events.append(.contextCompaction(value))
+            return (events, metadata)
 
         case "usage_update":
-            let snapshot = ACPUsageSnapshot.parse(update)
+            guard let snapshot = ACPUsageSnapshot.parse(update) else { return ([], metadata) }
             latestUsage = snapshot
             metadata.usage = snapshot
             return ([], metadata)
 
-        case "current_mode_update":
-            if let modeID = update["currentModeId"] as? String, !modeID.isEmpty {
-                metadata.currentModeID = modeID
-            }
-            return ([], metadata)
-
         case "config_option_update":
-            metadata.configOptions = ACPConfigOption.parseList(update["configOptions"])
+            metadata.configOptions = ACPSessionConfigOption.parseList(update["configOptions"])
             return ([], metadata)
 
         default:
@@ -150,14 +334,32 @@ struct ACPEventMapper {
         }
     }
 
-    mutating func finishTurn(stopReason: ACPStopReason) -> [AgentEvent] {
-        var events: [AgentEvent] = []
-        if let completed = completeAssistant() { events.append(completed) }
-        if !currentThoughtText.isEmpty {
-            currentThoughtText = ""
-            events.append(.thought(nil))
+    mutating func interruptRunningTools() -> [AgentEvent] {
+        tools.keys.sorted().compactMap { id in
+            guard !finishedTurnTerminalIDs.contains(id), var projection = tools[id],
+                  projection.tool.state == .running else { return nil }
+            projection.tool.state = .interrupted
+            tools[id] = projection
+            return .tool(projectTool(projection))
         }
-        tools.removeAll()
+    }
+
+    mutating func cancelUnfinishedChildTools() {
+        _ = interruptRunningTools()
+        for index in replayedItems.indices {
+            guard var tool = replayedItems[index].tool, tool.state == .running else { continue }
+            tool.state = .interrupted
+            replayedItems[index].tool = tool
+        }
+    }
+
+    mutating func finishTurn(stopReason: ACPStopReason) -> [AgentEvent] {
+        var events = completeAssistants()
+        if thought.hasContent { events.append(.thought(nil)) }
+        thought = .init()
+        if stopReason == .cancelled { events += interruptRunningTools() }
+        events += refreshEmbeddedTerminals()
+        retainTerminalTools()
         switch stopReason {
         case .endTurn:
             events.append(.settled(aborted: false))
@@ -177,39 +379,78 @@ struct ACPEventMapper {
     }
 
     mutating func finishTurnWithError(_ failure: RuntimeFailure) -> [AgentEvent] {
-        var events: [AgentEvent] = []
-        if let completed = completeAssistant() { events.append(completed) }
-        if !currentThoughtText.isEmpty {
-            currentThoughtText = ""
-            events.append(.thought(nil))
-        }
-        tools.removeAll()
+        var events = completeAssistants()
+        if thought.hasContent { events.append(.thought(nil)) }
+        thought = .init()
+        events += refreshEmbeddedTerminals()
+        retainTerminalTools()
         events.append(.failure(failure))
         if !failure.kind.leavesTurnOutcomeUnknown { events.append(.settled(aborted: false)) }
         return events
     }
 
-    private mutating func completeAssistant() -> AgentEvent? {
-        guard let id = currentAssistant else { return nil }
-        let event = AgentEvent.assistantCompleted(id, currentAssistantText)
-        currentAssistant = nil
-        currentAssistantMessageID = nil
-        currentAssistantText = ""
-        return event
+    mutating func finishBackgroundOutput() -> [AgentEvent] {
+        thought = .init()
+        return completeAssistants()
     }
 
-    private mutating func appendReplayedMessage(kind: HistoryItemKind, messageID: Data?, text: String, image: Data?) {
+    mutating func finishReplayedTurn() {
+        replayedMessage = nil
+    }
+
+    private mutating func completeAnonymousAssistant() -> AgentEvent? {
+        guard let message = anonymousAssistant else { return nil }
+        anonymousAssistant = nil
+        return .assistantCompleted(message.id, message.text)
+    }
+
+    private mutating func completeAssistants() -> [AgentEvent] {
+        var events = assistantOrder.compactMap { key -> AgentEvent? in
+            guard let message = identifiedAssistants[key] else { return nil }
+            return .assistantCompleted(message.id, message.text)
+        }
+        identifiedAssistants.removeAll()
+        assistantOrder.removeAll()
+        if let completed = completeAnonymousAssistant() { events.append(completed) }
+        return events
+    }
+
+    private static func appendingAudio(_ block: ACPContentBlock, to audio: RuntimeAudioContent?) -> RuntimeAudioContent? {
+        guard case .audio(let mime, let encoded) = block.value else { return audio }
+        var updated = audio ?? .init()
+        updated.append(ACPJSON.audioClip(mime: mime, encoded: encoded))
+        return updated
+    }
+
+    private mutating func appendReplayedMessage(kind: HistoryItemKind, messageID: Data?, text: String, image: Data?,
+                                                content: ACPContentBlock, isAudio: Bool, link: RuntimeResourceLink?) {
+        func appendMedia(to row: inout HistoryItem) {
+            if let image { row.appendImage(image) }
+            if isAudio { row.audio = Self.appendingAudio(content, to: row.audio) }
+            if let link, (row.resources?.count ?? 0) < RuntimeResourceLink.maximumPerMessage {
+                if row.resources == nil { row.resources = [] }
+                row.resources?.append(link)
+            }
+        }
+        if let messageID, let index = replayedMessagesByID[.init(kind: kind, id: messageID)] {
+            replayedItems[index].text += text
+            appendMedia(to: &replayedItems[index])
+            return
+        }
         if let message = replayedMessage, message.id == messageID, replayedItems[message.index].kind == kind,
            messageID != nil || message.index == replayedItems.indices.last {
             replayedItems[message.index].text += text
-            if let image { replayedItems[message.index].appendImage(image) }
+            appendMedia(to: &replayedItems[message.index])
             return
         }
         replayedMessage = nil
-        guard !text.isEmpty || image != nil else { return }
+        guard messageID != nil || !text.isEmpty || image != nil || isAudio || link != nil else { return }
         replayCounter += 1
+        if let messageID { replayedMessagesByID[.init(kind: kind, id: messageID)] = replayedItems.count }
         replayedMessage = (messageID, replayedItems.count)
-        replayedItems.append(HistoryItem(id: "acp-replay-\(replayCounter)", kind: kind, text: text, images: image.map { [$0] }))
+        var item = HistoryItem(id: "acp-replay-\(replayCounter)", kind: kind, text: text)
+        appendMedia(to: &item)
+        replayedItems.append(item)
     }
 
     private mutating func upsertReplayedTool(_ tool: RuntimeTool) {
@@ -223,22 +464,24 @@ struct ACPEventMapper {
         }
     }
 
-    private mutating func mergeTool(id: String, update: Record, isCreation: Bool) -> RuntimeTool {
-        let rawKind = update["kind"] as? String
-        let title = update["title"] as? String
-        let initialName = Self.resolvedToolName(kind: rawKind, title: title)
-        var projection = tools[id] ?? ToolProjection(tool: RuntimeTool(id: id, name: initialName))
+    private mutating func mergeTool(
+        update: ACPToolCallUpdate, isCreation: Bool, ownsTerminal: (String) -> Bool, knowsSession: (String) -> Bool,
+        embeddedTerminal: (String) -> ACPClientTerminal?
+    ) -> RuntimeTool {
+        let id = Self.toolPresentationID(update.id)
+        var projection = tools[id] ?? ToolProjection(tool: RuntimeTool(id: id, name: "tool"))
+        if let kind = update.kind { projection.reportedKind = kind }
+        if let title = update.title { projection.reportedTitle = title }
+        if let locations = update.locations { projection.locations = locations }
+        let rawKind = projection.reportedKind
+        let title = projection.reportedTitle
         var tool = projection.tool
-        if !isCreation, let rawKind {
-            let resolved = Self.resolvedToolName(kind: rawKind, title: title)
-            if tool.name == "tool" || resolved == "edit" {
-                tool.name = resolved
-            }
-        } else if isCreation {
-            tool.name = initialName
+        if let name = update.name { tool.programName = .init(name) }
+        if isCreation || update.kind != nil || (tool.name == "tool" && update.title != nil) {
+            tool.name = Self.resolvedToolName(kind: rawKind, title: title)
         }
 
-        if let rawInput = update["rawInput"], !(rawInput is NSNull) {
+        if let rawInput = update.rawInput {
             projection.hasRawInput = true
             let arguments = rawInput as? Record
             let inputSummary = (arguments?["toolSummary"] as? String)
@@ -247,50 +490,119 @@ struct ACPEventMapper {
             let trimmed = inputSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
             tool.summary = trimmed == "" ? nil : trimmed
             tool.editArguments = Self.applyArguments(rawInput, on: &tool)
-        } else if !projection.hasRawInput, tool.arguments.isEmpty, let title, !title.isEmpty {
-            let fallback: Record
-            if tool.name == "bash" {
-                fallback = ["command": title]
-            } else if let locations = update["locations"] as? [Record],
-                      let firstPath = locations.first?["path"] as? String, !firstPath.isEmpty {
-                fallback = ["path": firstPath, "title": title]
-            } else {
-                fallback = ["title": title]
-            }
-            if let edits = Self.applyArguments(fallback, on: &tool), tool.editArguments == nil {
-                tool.editArguments = edits
-            }
+        } else if !projection.hasRawInput, update.title != nil || update.kind != nil || update.locations != nil {
+            var fallback: Record = [:]
+            if let title, !title.isEmpty { fallback[tool.name == "bash" ? "command" : "title"] = title }
+            if tool.name != "bash", let path = projection.locations?.first?.path { fallback["path"] = path }
+            tool.editArguments = Self.applyArguments(fallback, on: &tool)
         }
-        if let title {
+        if let title, update.title != nil || update.kind != nil {
             let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
             let distinct = !trimmed.isEmpty && trimmed.lowercased() != tool.name.lowercased()
                 && trimmed.lowercased() != rawKind?.lowercased()
             projection.titleSummary = distinct ? trimmed : nil
         }
 
-        if let rawContent = update["content"] as? [Record] {
-            let extracted = ACPJSON.extractToolContent(rawContent)
+        if let content = update.content {
+            tool.sessionReferences = content.compactMap { item in
+                guard case .session(let id) = item.value, knowsSession(id) else { return nil }
+                return id
+            }
+            projection.replaceTerminals(content, resolving: embeddedTerminal)
+            let extracted = ACPJSON.extractToolContent(content, ownsTerminal: ownsTerminal)
             let retained = Self.clippedOutput(extracted.text)
             tool.output = retained.text
             tool.truncated = retained.truncated
-            tool.outputImage = extracted.imageData
-            projection.contentEdits = Self.makeEditArguments(from: extracted.diffs)
-        } else if let rawOutput = update["rawOutput"], !(rawOutput is NSNull) {
+            let media = ACPJSON.extractToolMedia(content)
+            tool.outputImages = media.images
+            tool.omittedOutputImageCount = media.omittedImages
+            tool.outputAudio = media.audio
+            projection.contentEdits = extracted.diffs.isEmpty ? nil : RuntimeTool.EditPreview(grouping: extracted.diffs.map {
+                (path: $0.path, replacement: .init(oldText: $0.oldText ?? "", newText: $0.newText))
+            })
+        } else if let rawOutput = update.rawOutput {
             let retained = Self.clippedOutput(Self.serializeJSON(rawOutput))
             tool.output = retained.text
             tool.truncated = retained.truncated
         }
 
-        if let status = update["status"] as? String {
-            tool.state = Self.mapToolState(status)
+        if let status = update.status {
+            switch status {
+            case .completed: tool.state = .completed
+            case .failed: tool.state = .failed
+            case .pending, .inProgress: tool.state = .running
+            case .unknown: break
+            }
         }
 
         projection.tool = tool
         tools[id] = projection
+        updateTerminalTracking(id, projection: projection)
+        return projectTool(projection)
+    }
+
+    mutating func refreshEmbeddedTerminals() -> [AgentEvent] {
+        var events: [AgentEvent] = []
+        for id in embeddedToolIDs {
+            guard var projection = tools[id], projection.hasLiveTerminal else { continue }
+            let changed = projection.refreshTerminalOutput()
+            tools[id] = projection
+            if !projection.hasLiveTerminal { updateTerminalTracking(id, projection: projection) }
+            guard changed else { continue }
+            let tool = projectTool(projection)
+            if replayingHistory { upsertReplayedTool(tool) }
+            events.append(.tool(tool))
+        }
+        return events
+    }
+
+    private mutating func retainTerminalTools() {
+        finishedTurnTerminalIDs = Set(embeddedToolIDs)
+        tools = tools.filter { finishedTurnTerminalIDs.contains($0.key) }
+        // SessionController interrupts unfinished rows at settlement. A later output-only
+        // poll must keep that presentation until the agent sends a new tool status.
+        for id in finishedTurnTerminalIDs where tools[id]?.tool.state == .running {
+            tools[id]?.tool.state = .interrupted
+        }
+    }
+
+    private mutating func updateTerminalTracking(_ id: String, projection: ToolProjection) {
+        if projection.terminalOutput == nil {
+            embeddedToolIDs.removeAll { $0 == id }
+            finishedTurnTerminalIDs.remove(id)
+            return
+        }
+        embeddedToolIDs.removeAll { $0 == id }
+        embeddedToolIDs.append(id)
+        let live = projection.hasLiveTerminal
+        let matching = embeddedToolIDs.filter { tools[$0]?.hasLiveTerminal == live }
+        guard matching.count > 32, let oldest = matching.first else { return }
+        // Keep the polling budget independent of retained completed previews.
+        embeddedToolIDs.removeAll { $0 == oldest }
+        if finishedTurnTerminalIDs.remove(oldest) != nil {
+            tools.removeValue(forKey: oldest)
+        } else {
+            tools[oldest]?.stopFollowingTerminals()
+        }
+    }
+
+    private func projectTool(_ projection: ToolProjection) -> RuntimeTool {
+        var tool = projection.tool
+        if let embedded = projection.terminalOutput {
+            let separator = tool.output.isEmpty ? "" : "\n"
+            let remaining = Self.maximumOutputLength - separator.utf8.count
+            let terminalBudget = min(embedded.text.utf8.count, max(remaining / 2, remaining - tool.output.utf8.count))
+            let text = Self.boundedToolOutput(tool.output, limit: remaining - terminalBudget, keepsTail: false)
+            let terminal = Self.boundedToolOutput(embedded.text, limit: terminalBudget, keepsTail: true)
+            tool.output = text.text + separator + terminal.text
+            tool.truncated = tool.truncated || embedded.truncated || text.truncated || terminal.truncated
+        }
         tool.summary = tool.summary ?? projection.titleSummary
         if let edits = projection.contentEdits {
             tool.name = "edit"
-            tool.editArguments = edits
+            tool.editArguments = edits.fileCount == 1 ? edits.files.first : nil
+            tool.editArgumentsFromContent = tool.editArguments == nil ? nil : true
+            tool.editPreview = tool.editArguments == nil ? edits : nil
         }
         return tool
     }
@@ -308,19 +620,11 @@ struct ACPEventMapper {
         }
     }
 
-    static func mapToolState(_ status: String) -> ToolState {
-        switch status {
-        case "completed": return .completed
-        case "failed": return .failed
-        case "pending", "in_progress": return .running
-        default: return .running
-        }
-    }
-
-    static func makeEditArguments(from diffs: [ACPDiffBlock]) -> RuntimeTool.EditArguments? {
-        guard let first = diffs.first else { return nil }
-        let edits = diffs.map { RuntimeToolApproval.Replacement(oldText: $0.oldText ?? "", newText: $0.newText) }
-        return RuntimeTool.EditArguments(path: first.path, edits: edits, replacementCount: edits.count)
+    // Runtime rows use Swift String equality. Encode opaque IDs that could otherwise compare canonically equal.
+    private static func toolPresentationID(_ id: String) -> String {
+        let prefix = "acp-id:"
+        if !id.hasPrefix(prefix), id.utf8.allSatisfy({ $0 < 128 }) { return id }
+        return prefix + Data(id.utf8).base64EncodedString()
     }
 
     static func applyArguments(_ raw: Any, on tool: inout RuntimeTool) -> RuntimeTool.EditArguments? {
@@ -340,6 +644,21 @@ struct ACPEventMapper {
         return (String(retained), retained.endIndex < text.endIndex)
     }
 
+    private static func boundedToolOutput(
+        _ text: String, limit: Int, keepsTail: Bool
+    ) -> (text: String, truncated: Bool) {
+        let bytes = text.utf8
+        guard bytes.count > limit else { return (text, false) }
+        if keepsTail {
+            var start = bytes.index(bytes.endIndex, offsetBy: -limit)
+            while start != bytes.endIndex, bytes[start] & 0xC0 == 0x80 { bytes.formIndex(after: &start) }
+            return (String(decoding: bytes[start...], as: UTF8.self), true)
+        }
+        var end = bytes.index(bytes.startIndex, offsetBy: limit)
+        while bytes[end] & 0xC0 == 0x80 { bytes.formIndex(before: &end) }
+        return (String(decoding: bytes[..<end], as: UTF8.self), true)
+    }
+
     static func serializeJSON(_ value: Any) -> String {
         if let string = value as? String { return string }
         guard let data = try? JSONSerialization.data(withJSONObject: value,
@@ -349,13 +668,23 @@ struct ACPEventMapper {
         return String(decoding: data, as: UTF8.self)
     }
 
+    private static func runtimePlan(_ plan: ACPPlanUpdate) -> RuntimePlan? {
+        switch plan {
+        case .items(let id, let entries): .init(protocolID: id, content: .items(planEntries(from: entries)))
+        case .markdown(let id, let text, let path):
+            .init(protocolID: id, content: .markdown(text, path: path.flatMap {
+                ACPSessionSetupOptions.isAbsolutePath($0) ? $0 : nil
+            }))
+        case .removed: nil
+        }
+    }
+
     static func planEntries(from entries: [ACPPlanEntry]) -> [RuntimePlanEntry] {
         var remainingBudget = maximumPlanLength
         var mapped: [RuntimePlanEntry] = []
         for (index, entry) in entries.enumerated() where remainingBudget > 0 {
             let clipped = String(entry.content.prefix(remainingBudget))
-            guard !clipped.isEmpty else { continue }
-            remainingBudget -= clipped.count
+            remainingBudget -= max(1, clipped.count)
             let status: RuntimePlanEntry.Status = switch entry.status {
             case "completed": .completed
             case "in_progress": .inProgress
@@ -379,20 +708,13 @@ struct ACPEventMapper {
             cacheWrite: promptUsage?.cachedWriteTokens,
             total: promptUsage?.totalTokens
         )
-        var context: ContextUsage?
-        if let snapshot, snapshot.used != nil || snapshot.size != nil {
-            let percent: Double?
-            if let used = snapshot.used, let size = snapshot.size, size > 0 {
-                percent = (Double(used) / Double(size)) * 100.0
-            } else {
-                percent = nil
-            }
-            context = ContextUsage(tokens: snapshot.used, window: snapshot.size, percent: percent)
+        let context = snapshot.map { snapshot in
+            let percent = snapshot.size > 0 ? (Double(snapshot.used) / Double(snapshot.size)) * 100.0 : nil
+            return ContextUsage(tokens: snapshot.used, window: snapshot.size, percent: percent)
         }
         let estimatedCostUSD: Double?
-        if let amount = snapshot?.costAmount,
-           (snapshot?.costCurrency == nil || snapshot?.costCurrency?.uppercased() == "USD") {
-            estimatedCostUSD = amount
+        if let cost = snapshot?.cost, cost.currency.uppercased() == "USD" {
+            estimatedCostUSD = cost.amount
         } else {
             estimatedCostUSD = nil
         }
@@ -408,8 +730,8 @@ struct ACPEventMapper {
         )
     }
 
-    static func failure(from rpcError: ACPJSONRPCError) -> RuntimeFailure {
-        if rpcError.isAuthRequired {
+    static func failure(from rpcError: JSONRPCError) -> RuntimeFailure {
+        if rpcError.code == ACPProtocol.ErrorCode.authRequired {
             return RuntimeFailure(.authentication, String(localized: "ACP Agent 认证失败，请先完成登录后重试。", bundle: #bundle), rawDetail: rpcError.message)
         }
         if rpcError.code == ACPProtocol.ErrorCode.parseError || rpcError.code == ACPProtocol.ErrorCode.invalidRequest {
@@ -420,10 +742,6 @@ struct ACPEventMapper {
 
     static func failure(_ error: String) -> RuntimeFailure {
         let lower = error.lowercased()
-        if lower.contains("401") || lower.contains("api key") || lower.contains("unauthorized")
-            || lower.contains("auth_required") || lower.contains("authentication required") {
-            return .init(.authentication, String(localized: "ACP Agent 认证失败，请先完成登录后重试。", bundle: #bundle), rawDetail: error)
-        }
         if lower.contains("quota reached") || lower.contains("individual quota")
             || lower.contains("insufficient_quota") || lower.contains("usage limit") {
             return .init(.model, String(localized: "当前模型额度已耗尽，请查看额度或切换其他模型。", bundle: #bundle), rawDetail: error)
@@ -441,5 +759,162 @@ struct ACPEventMapper {
             return .init(.supervision, String(localized: "进程清理尚未确认，已阻止继续执行。", bundle: #bundle), rawDetail: error)
         }
         return .init(.connection, String(localized: "ACP 运行时请求失败。请结束受管进程并检查 Agent 配置后手动重连。", bundle: #bundle), rawDetail: error)
+    }
+}
+
+enum ACPChildDirectory<Value> {
+    case unconfirmed, inherit, confirmed(Value)
+
+    mutating func apply<Wire: Sendable>(_ patch: ACPPatch<Wire>, transform: (Wire) -> Value) {
+        switch patch {
+        case .unchanged: break
+        case .clear: self = .inherit
+        case .replace(let value): self = .confirmed(transform(value))
+        }
+    }
+}
+
+/// Child transcripts use their own projection and never enter the parent's turn state machine.
+final class ACPSubagentEndpoint: @unchecked Sendable {
+    let services: ACPClientServices
+    let broker: ACPInteractionBroker
+    private(set) var cwd: ACPChildDirectory<ACPProjectFiles>
+    private(set) var additionalDirectories: ACPChildDirectory<[ACPProjectFiles]>
+    private(set) var directoryScope: ACPDirectoryScope?
+    private let id: String
+    private var mapper = ACPEventMapper()
+    private var metadata = ACPSessionMetadata()
+    private var recordedDirectory: String?
+    private var conversationTitle: String?
+    private var thought = ACPThoughtPreview()
+    private var usage: RuntimeUsage?
+    private var reportedCost: RuntimeReportedCost?
+
+    init(id: String, instanceID: UUID, client: ACPClient, configuration: ACPConfiguration,
+         permissions: RuntimeACPClientPermissions, sink: RuntimeEventChannel, restoring: Bool,
+         elicitationCompletions: ACPElicitationCompletions) {
+        let services = ACPClientServices(client: client, configuration: configuration,
+                                         advertisedPermissions: permissions, isSubagent: true)
+        cwd = restoring ? .unconfirmed : .inherit
+        additionalDirectories = restoring ? .unconfirmed : .inherit
+        self.id = id
+        self.services = services
+        broker = ACPInteractionBroker(instanceID: instanceID, subagentID: id, completions: elicitationCompletions,
+                                      emit: { event in sink.send(.init(instanceID: instanceID, event: event)) })
+        mapper.beginHistoryReplay()
+    }
+
+    func updateDirectories(_ update: ACPSubagentUpdate, historical: Bool) {
+        recordedDirectory = update.cwd.applying(to: recordedDirectory)
+        guard !historical else { return }
+        func root(_ path: String) -> ACPProjectFiles {
+            ACPProjectFiles(workspace: URL(fileURLWithPath: path, isDirectory: true))
+        }
+        if case .replace(let path) = update.cwd, !ACPSessionSetupOptions.isAbsolutePath(path) {
+            cwd = .unconfirmed
+        } else {
+            cwd.apply(update.cwd, transform: root)
+        }
+        if case .replace(let paths) = update.additionalDirectories,
+           !paths.allSatisfy(ACPSessionSetupOptions.isAbsolutePath) {
+            additionalDirectories = .unconfirmed
+        } else {
+            additionalDirectories.apply(update.additionalDirectories) { $0.map(root) }
+        }
+    }
+
+    func applyDirectoryScope(_ scope: ACPDirectoryScope?) {
+        guard scope != directoryScope else { return }
+        directoryScope = scope
+        services.setSubagentScope(scope)
+        broker.cancelPendingPermissions()
+    }
+
+    func update(_ update: Record, historical: Bool, sessionInfo: ACPSessionInfoUpdate?,
+                knowsSession: (String) -> Bool) {
+        let result = mapper.mapSessionUpdate(update, knowsSession: knowsSession, embeddedTerminal: services.embeddedTerminal)
+        if !historical, let options = result.metadata.configOptions { metadata.configOptions = options }
+        if let snapshot = result.metadata.usage {
+            usage = ACPEventMapper.runtimeUsage(sessionID: id, snapshot: snapshot, promptUsage: nil)
+            reportedCost = snapshot.cost.map { .init(amount: $0.amount, currency: $0.currency) }
+        }
+        if let sessionInfo { conversationTitle = sessionInfo.title.applying(to: conversationTitle) }
+        if !historical, let chunk = ACPMessageChunk(update) {
+            if chunk.kind == .thought {
+                _ = thought.append(chunk, text: ACPJSON.textFromContentBlock(chunk.content))
+            } else if chunk.kind == .agent {
+                thought.hide()
+            }
+        }
+    }
+
+    func refreshEmbeddedTerminals() -> Bool {
+        !mapper.refreshEmbeddedTerminals().isEmpty
+    }
+
+    func finishThought() {
+        thought = .init()
+        mapper.finishReplayedTurn()
+    }
+
+    func confirmCancellationFromAgent() {
+        broker.cancelAll()
+        mapper.cancelUnfinishedChildTools()
+    }
+
+    func snapshot(_ child: ACPSubagent, workingDirectory: String?) -> RuntimeSubagent {
+        let state = child.state?.record
+        let selectOptions: [RuntimeSubagentSelection] = (metadata.configOptions ?? []).compactMap {
+            guard case .select(let option) = $0 else { return nil }
+            let label = option.options.first { ACPJSON.sameID($0.value, option.currentValue) }?.name ?? option.currentValue
+            return .init(id: option.id, name: option.name, value: label)
+        }
+        return RuntimeSubagent(
+            sessionID: child.id, parentID: child.parentID, title: child.title ?? conversationTitle,
+            detail: child.description, state: state?["state"] as? String, stopReason: state?["stopReason"] as? String,
+            error: (state?["error"] as? Record)?["message"] as? String, canCancel: child.canCancel,
+            history: mapper.visibleReplayedItems, legacyPlan: mapper.legacyPlan ?? [], plans: mapper.plans,
+            booleanOptions: metadata.booleanOptions, selectOptions: selectOptions, usage: usage,
+            workingDirectory: recordedDirectory ?? workingDirectory, reportedCost: reportedCost,
+            thought: thought.current)
+    }
+}
+
+
+/// Keeps the existing single thought preview while respecting interleaved explicit IDs.
+private struct ACPThoughtPreview {
+    private var identified: [Data: String] = [:]
+    private var order: [Data] = []
+    private(set) var current: String?
+    private var previousWasAnonymous = false
+
+    var hasContent: Bool { current != nil }
+
+    mutating func hide() {
+        current = nil
+        previousWasAnonymous = false
+    }
+
+    mutating func append(_ chunk: ACPMessageChunk, text: String) -> String? {
+        guard !text.isEmpty else { return nil }
+        let id = chunk.messageID.map { Data($0.utf8) }
+        var preview: String
+        if let id {
+            if let existing = identified[id] {
+                preview = existing
+            } else {
+                if order.count == 64 { identified.removeValue(forKey: order.removeFirst()) }
+                order.append(id)
+                preview = ""
+            }
+        } else {
+            preview = previousWasAnonymous ? current ?? "" : ""
+        }
+        let remaining = max(0, ACPEventMapper.maximumThoughtLength - preview.count)
+        preview += String(text.prefix(remaining))
+        if let id { identified[id] = preview }
+        current = preview
+        previousWasAnonymous = id == nil
+        return preview
     }
 }

@@ -12,6 +12,8 @@ public actor ACPConnectionPool {
         var discarding: Task<Void, Error>?
         var pendingCleanup: ACPStartupCleanupPending?
         var dedicated = false
+        var reportedAgentVersion: String?
+        var reportedAuthentication: RuntimeAgentAuthentication?
         var attempts = 0
 
         init(config: ACPConfiguration, receipts: URL) {
@@ -35,13 +37,15 @@ public actor ACPConnectionPool {
         (retirements, retirementsContinuation) = AsyncStream.makeStream()
     }
 
-    public func configure(_ configurations: [ACPConfiguration], receipts: URL, sequence: Int) {
+    public func configure(
+        _ configurations: [ACPConfiguration], receipts: URL, sequence: Int, disabledAgents: Set<String> = []
+    ) {
         guard !shuttingDown, sequence > self.sequence else { return }
         self.sequence = sequence
         let desired = Dictionary(uniqueKeysWithValues: configurations.map { ($0.runtimeID, $0) })
         for (id, slot) in slots where desired[id] != slot.config {
             slots.removeValue(forKey: id)
-            retire(slot)
+            retire(slot, keepExistingSessions: disabledAgents.contains(id))
             publish(id, nil)
         }
         for (id, config) in desired where slots[id] == nil {
@@ -51,11 +55,37 @@ public actor ACPConnectionPool {
         }
     }
 
+    public func reportedAgentVersion(for configuration: ACPConfiguration, status: ACPPoolStatus) -> String? {
+        reportedSlot(for: configuration, status: status)?.reportedAgentVersion
+    }
+
+    public func reportedAuthentication(for configuration: ACPConfiguration, status: ACPPoolStatus) -> RuntimeAgentAuthentication? {
+        reportedSlot(for: configuration, status: status)?.reportedAuthentication
+    }
+
+    private func reportedSlot(for configuration: ACPConfiguration, status: ACPPoolStatus) -> Slot? {
+        guard !shuttingDown, let slot = slots[configuration.runtimeID] else { return nil }
+        var requested = configuration
+        requested.workspace = slot.config.workspace
+        guard requested == slot.config else { return nil }
+        switch status {
+        case .ready(let connectionID):
+            guard let host = slot.host, host.id == connectionID, host.isRunning else { return nil }
+        case .dedicated:
+            guard slot.dedicated, slot.discarding == nil else { return nil }
+        default:
+            return nil
+        }
+        return slot
+    }
+
     func connection(for configuration: ACPConfiguration) async throws -> ACPSharedHost? {
         guard !shuttingDown, let slot = slots[configuration.runtimeID] else { throw CancellationError() }
         var requested = configuration
         requested.workspace = slot.config.workspace
         requested.expectedSessionID = nil
+        requested.sessionSetup = slot.config.sessionSetup
+        requested.approvedAdditionalDirectories = slot.config.approvedAdditionalDirectories
         requested.initialModeID = nil
         requested.handoffCleanup = nil
         guard requested == slot.config else {
@@ -243,6 +273,8 @@ public actor ACPConnectionPool {
         slot.startup = nil
         slot.startupID = nil
         slot.host = host
+        slot.reportedAgentVersion = host.root.initializeResult.agentInfo?.version
+        slot.reportedAuthentication = host.root.authentication
         if !host.supportsSharedSessions {
             slot.dedicated = true
             let discard = Task.detached { try host.shutdown(force: false) }
@@ -309,11 +341,11 @@ public actor ACPConnectionPool {
         }
     }
 
-    private func retire(_ slot: Slot) {
+    private func retire(_ slot: Slot, keepExistingSessions: Bool = false) {
         slot.retry?.cancel()
         if let host = slot.host {
-            host.retire()
-            retirementsContinuation.yield(host.endpointIDs)
+            host.retire(keepExistingSessions: keepExistingSessions)
+            if !keepExistingSessions { retirementsContinuation.yield(host.endpointIDs) }
             retired[host.id] = host
             if host.isEmpty { Task { try? await disposeRetired(host) } }
         }

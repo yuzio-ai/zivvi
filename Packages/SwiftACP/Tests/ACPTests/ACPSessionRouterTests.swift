@@ -18,7 +18,8 @@ final class ACPSessionRouterTests: XCTestCase {
         XCTAssertEqual(router.detach(1), [.int(1)])
         try assertOwner(router.route(update(b)), 2)
         try assertOwner(router.route(request(["requestId": "1"])), 2)
-        guard case .unknownRequest(.string("agent")) = router.route(try request(["sessionId": a, "requestId": "1"])) else {
+        guard case .unknownRequest(.string("agent")) = router.route(try request(["sessionId": a, "requestId": "1"]))
+        else {
             return XCTFail("A detached session cannot fall through to a linked request")
         }
         XCTAssertThrowsError(try router.bind(3, sessionID: a, newlyCreated: true))
@@ -37,6 +38,17 @@ final class ACPSessionRouterTests: XCTestCase {
         XCTAssertTrue(delivered.allSatisfy { $0.params["sessionId"] as? String == "A" })
         XCTAssertFalse(router.isOpeningNewSession(for: 1))
         XCTAssertTrue(try router.bind(2, sessionID: "B", newlyCreated: true).isEmpty)
+    }
+
+    func testRoutesExplicitNullRequestIDWithoutTreatingMissingIDAsNull() throws {
+        var router = ACPSessionRouter<Int>()
+        router.link(.null, owner: 1)
+        _ = try router.bind(2, sessionID: "", newlyCreated: true)
+        try assertOwner(router.route(request(["requestId": NSNull()])), 1)
+        try assertOwner(router.route(request(["sessionId": "", "requestId": NSNull()])), 2)
+        guard case .unknownRequest(.string("agent")) = router.route(try request([:])) else {
+            return XCTFail("Missing parent ID cannot be routed as null")
+        }
     }
 
     func testDetachingAnOpeningOwnerClearsItsBufferedUpdates() throws {
@@ -64,7 +76,7 @@ final class ACPSessionRouterTests: XCTestCase {
 
     private func update(_ id: String, text: String = "") throws -> JSONRPCInboundMessage {
         let frame = try JSONRPCWireFrame.classify([
-            "jsonrpc": "2.0", "method": "session/update", "params": ["sessionId": id, "update": ["text": text]]
+            "jsonrpc": "2.0", "method": "session/update", "params": ["sessionId": id, "update": ["text": text]],
         ])
         guard case .notification(let notification) = frame else { throw TestFailure.badFrame }
         return .notification(notification)
@@ -72,14 +84,16 @@ final class ACPSessionRouterTests: XCTestCase {
 
     private func request(_ params: JSONRecord) throws -> JSONRPCInboundMessage {
         let frame = try JSONRPCWireFrame.classify([
-            "jsonrpc": "2.0", "id": "agent", "method": "elicitation/create", "params": params
+            "jsonrpc": "2.0", "id": "agent", "method": "elicitation/create", "params": params,
         ])
         guard case .request(let request) = frame else { throw TestFailure.badFrame }
         return .request(request)
     }
 
-    private func assertOwner(_ route: ACPSessionRouter<Int>.Destination, _ owner: Int,
-                             file: StaticString = #filePath, line: UInt = #line) {
+    private func assertOwner(
+        _ route: ACPSessionRouter<Int>.Destination, _ owner: Int,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
         guard case .owner(let actual) = route else {
             return XCTFail("Expected a routed owner", file: file, line: line)
         }

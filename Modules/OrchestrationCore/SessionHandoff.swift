@@ -245,10 +245,14 @@ public struct SessionHistorySnapshot: Codable, Sendable, Equatable {
             }
             if let turn = row.turn { recordTurn(turn) }
             var tool = row.tool
-            tool?.outputImage = nil
+            tool?.discardOutputMediaPayloads()
             let item = HistoryItem(id: row.timelineID, kind: kind, text: row.kind == .user ? row.editableText : row.text,
                                    tool: tool, sentAt: row.sentAt, messageTimestampMs: row.messageTimestampMs,
-                                   images: row.images.isEmpty ? nil : row.images.map(\.data))
+                                   images: row.images.isEmpty ? nil : row.images.map(\.data),
+                                   compaction: row.compaction?.withoutAudioPayloads,
+                                   sessionMessage: row.sessionMessage?.withoutAudioPayloads, audio: row.audio?.withoutPayloads,
+                                   omittedImageCount: row.omittedImageCount > 0 ? row.omittedImageCount : nil,
+                                   resources: row.resources.isEmpty ? nil : row.resources)
             return Item(history: item, files: row.editableFiles, turnID: row.turn?.timelineID,
                         modelChange: row.modelChange, submissionID: row.submissionID,
                         delivery: row.kind == .user && row.delivery != .accepted ? row.delivery : nil)
@@ -293,6 +297,11 @@ public struct SessionHistorySnapshot: Codable, Sendable, Equatable {
                                      images: history.images ?? [])
             // The stored ID is already the row's timeline ID, including for legacy unqualified IDs.
             row.frozenTimelineSegmentID = frozenSegmentID
+            row.audio = history.audio
+            row.omittedImageCount = max(0, history.omittedImageCount ?? 0)
+            row.resources = history.resources ?? []
+            row.compaction = history.compaction
+            row.sessionMessage = history.sessionMessage
             row.modelChange = item.modelChange
             row.recordedSubmissionID = item.submissionID
             return row

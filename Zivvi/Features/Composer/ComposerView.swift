@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import AgentRuntimeCore
 import OrchestrationCore
@@ -19,13 +20,20 @@ struct ComposerView: View {
     var focusSignal = 0
     var onInputFocused: (() -> Void)? = nil
     var onFocusChanged: ((Bool) -> Void)? = nil
+    var canDiscoverACPControls = false
+    var isDiscoveringACPControls = false
+    var acpControlsError: String? = nil
+    var onDiscoverACPControls: (() -> Void)? = nil
     var isStarter = false
     var maxEditorHeight: CGFloat = 180
     var sendShortcut: ComposerSendShortcut = .commandReturn
     var pastedImagesDirectory: URL = AppSettings.defaultPastedImagesDirectory(stateDirectory: nil)
     var onPreviewImage: ((ImagePreviewSelection) -> Void)? = nil
     var isSubmittingHandoff = false
+    var settings: AppSettings? = nil
     @FocusState private var focused: Bool
+    @State private var hasLiveEditorText = false
+    @FocusState private var modeFocused: Bool
     @FocusState private var modelFocused: Bool
     @FocusState private var sendModeFocused: Bool
     @State private var panel: Panel?
@@ -34,6 +42,9 @@ struct ComposerView: View {
     @State private var opensHandoffEditor = false
     @State private var restoreInputFocus = false
     @State private var attachmentPasteError: String?
+    @State private var slashContext: ComposerSlashContext?
+    @State private var dismissedSlashToken: String?
+    @State private var highlightedSlashCommand: Data?
 
     private enum Panel {
         case mode, context, model, sendMode, workingDirectory
@@ -59,7 +70,7 @@ struct ComposerView: View {
     }
 
     private func setPanel(_ value: Panel?) {
-        if value != panel, value == .model || value == .sendMode {
+        if value != panel, value == .model || value == .sendMode || value == .mode {
             restoreInputFocus = focused
         }
         panel = value
@@ -105,6 +116,12 @@ struct ComposerView: View {
                     }
                     .accessibilityIdentifier("draft-attachments")
                 }
+                let commands = slashCandidates(slashContext)
+                if let context = slashContext, !commands.isEmpty {
+                    ComposerSlashCommands(commands: commands, selectedID: selectedSlashCommand(in: commands)?.id) {
+                        insertSlashCommand($0, context: context)
+                    }
+                }
                 editorRow
                 if let attachmentPasteError {
                     Text(attachmentPasteError)
@@ -133,7 +150,8 @@ struct ComposerView: View {
                 ComposerControlsLayout {
                     HStack(spacing: 4) {
                         attachmentButton
-                        if controller.session?.availableModes.isEmpty == false {
+                        if controller.session?.availableModes.isEmpty == false || canDiscoverACPControls ||
+                            isDiscoveringACPControls || panel == .mode {
                             acpModeMenu
                         }
                         if let reference, let project {
@@ -185,14 +203,33 @@ struct ComposerView: View {
         }
         .disabled(controller.isDraftEditingLocked)
         .onGeometryChange(for: CGFloat.self, of: \.size.width) { composerWidth = $0 }
-        .onChange(of: controller.connection) { _, state in if state == .connected { focused = true } }
+        .onChange(of: controller.connection) { _, state in
+            if state == .connected {
+                focused = true
+            } else {
+                dismissedSlashToken = nil
+                updateSlashContext(nil)
+            }
+        }
+        .onChange(of: controller.draft) { previous, draft in
+            if draft.isEmpty { dismissedSlashToken = nil }
+            if focused, panel == nil, !panelsBlocked, canDiscoverACPControls,
+               !previous.hasPrefix("/"), draft.hasPrefix("/") {
+                onDiscoverACPControls?()
+            }
+        }
         .onChange(of: focusSignal) { _, _ in focused = true }
         .onChange(of: focused) { _, isFocused in
+            if !isFocused {
+                hasLiveEditorText = false
+                updateSlashContext(nil)
+            }
             onFocusChanged?(isFocused)
             if isFocused { onInputFocused?() }
         }
         .onChange(of: sessionConfigurationDisabled) { _, disabled in
-            if disabled, panel?.configuresSession == true, !savingModel {
+            if disabled, panel?.configuresSession == true, !savingModel,
+               panel != .mode || !isDiscoveringACPControls {
                 guard panel != .model || workspace.storageError == nil else { return }
                 setPanel(nil)
             }
@@ -222,6 +259,9 @@ struct ComposerView: View {
             if previous == .model && current != .model { opensHandoffEditor = false }
             guard current == nil, !panelsBlocked else { return }
             switch previous {
+            case .mode:
+                if restoreInputFocus || controller.session?.availableModes.isEmpty != false { focused = true }
+                else { modeFocused = true }
             case .model:
                 if restoreInputFocus || !canConfigureModel { focused = true }
                 else { modelFocused = true }
@@ -250,18 +290,67 @@ struct ComposerView: View {
                                         canPasteAttachment: !panelsBlocked && !controller.isDraftEditingLocked,
                                         canSend: sendEnabled,
                                         shortcut: sendShortcut,
-                                        onPaste: addPastedAttachment, onSend: onSend)
+                                        onPaste: addPastedAttachment, onSend: onSend,
+                                        onEditorTextPresenceChange: { hasLiveEditorText = $0 },
+                                        onSlashContextChange: updateSlashContext,
+                                        onSlashKey: handleSlashKey)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
                 .overlay(alignment: .topLeading) {
-                    if controller.draft.isEmpty {
+                    if controller.draft.isEmpty && !(focused && hasLiveEditorText) {
                         messagePrompt
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                     }
                 }
         }
+    }
+
+    private func updateSlashContext(_ context: ComposerSlashContext?) {
+        if slashContext?.token != context?.token { highlightedSlashCommand = nil }
+        if let context, context.token != dismissedSlashToken { dismissedSlashToken = nil }
+        slashContext = context
+    }
+
+    private func slashCandidates(_ context: ComposerSlashContext?) -> [RuntimeSlashCommand] {
+        guard focused, panel == nil, !panelsBlocked, !controller.isDraftEditingLocked,
+              controller.connection == .connected, let context, context.token != dismissedSlashToken else { return [] }
+        return context.matches(controller.availableCommands)
+    }
+
+    private func selectedSlashCommand(in commands: [RuntimeSlashCommand]) -> RuntimeSlashCommand? {
+        commands.first { $0.id == highlightedSlashCommand } ?? commands.first
+    }
+
+    private func insertSlashCommand(_ command: RuntimeSlashCommand, context: ComposerSlashContext) {
+        guard panel == nil, !panelsBlocked, !controller.isDraftEditingLocked, controller.connection == .connected,
+              controller.availableCommands.contains(where: { $0.id == command.id }),
+              let replacement = context.replacement(for: command.name, in: controller.draft),
+              let range = Range(replacement.range, in: controller.draft) else { return }
+        dismissedSlashToken = "/" + command.name
+        controller.draft.replaceSubrange(range, with: replacement.text)
+        focused = true
+    }
+
+    private func handleSlashKey(_ key: UInt16, editor: NSTextView) -> Bool {
+        guard [36, 48, 53, 76, 125, 126].contains(key),
+              let context = ComposerSlashContext(text: editor.string, selection: editor.selectedRange()) else { return false }
+        let commands = slashCandidates(context)
+        guard let selected = selectedSlashCommand(in: commands) else { return false }
+        switch key {
+        case 53: // Escape
+            dismissedSlashToken = context.token
+        case 125, 126: // Down, Up
+            guard let index = commands.firstIndex(where: { $0.id == selected.id }) else { return false }
+            let next = key == 125 ? min(index + 1, commands.count - 1) : max(index - 1, 0)
+            highlightedSlashCommand = commands[next].id
+        default: // Return or Tab
+            guard let replacement = context.replacement(for: selected.name, in: editor.string) else { return false }
+            dismissedSlashToken = "/" + selected.name
+            editor.insertText(replacement.text, replacementRange: replacement.range)
+        }
+        return true
     }
 
     private var messagePrompt: some View {
@@ -384,24 +473,35 @@ struct ComposerView: View {
 
     private var acpModeMenu: some View {
         let availableModes = controller.session?.availableModes ?? []
-        let activeModeID = controller.session?.modeID ?? reference?.runtimeModeID
-        let selectedMode = activeModeID.flatMap { id in availableModes.first { $0.id == id } }
+        let activeModeID = controller.session?.modeID
+        let selectedMode = activeModeID.flatMap { id in availableModes.first { RuntimeConfigurationID.matches($0.id, id) } }
         let modeTitle = selectedMode?.name ?? activeModeID ?? String(localized: "Agent 模式")
         return Button {
-            panelBinding(.mode).wrappedValue.toggle()
+            if panel == .mode {
+                setPanel(nil)
+            } else {
+                show(.mode)
+                if panel == .mode, canDiscoverACPControls { onDiscoverACPControls?() }
+            }
         } label: {
             Text(verbatim: modeTitle)
         }
         .buttonStyle(FlatControlButtonStyle(isOpen: panel == .mode, height: typography.composerActionButtonSize))
         .fixedSize()
-        .disabled(sessionConfigurationDisabled || panelsBlocked)
-        .help(sessionConfigurationDisabled ? "运行或保存期间不可切换执行模式" : "切换 ACP 执行模式")
+        .disabled((sessionConfigurationDisabled && panel != .mode) || panelsBlocked)
+        .help(sessionConfigurationDisabled && panel != .mode ? "运行或保存期间不可切换执行模式" :
+                (canDiscoverACPControls ? "读取 ACP 执行模式" : "切换 ACP 执行模式"))
+        .focused($modeFocused)
         .accessibilityLabel("ACP 执行模式")
         .accessibilityValue(modeTitle)
         .accessibilityIdentifier("acp-agent-mode")
         .popover(isPresented: panelBinding(.mode), arrowEdge: .bottom) {
             let maxWidth = max(280, min(460, composerWidth > 0 ? composerWidth - 2 * AnchoredCardStyle.inset : 460))
-            ACPModePopoverContent(availableModes: availableModes, activeModeID: activeModeID, maxWidth: maxWidth) { optionID in
+            ACPModePopoverContent(
+                availableModes: availableModes, activeModeID: activeModeID, maxWidth: maxWidth,
+                loading: isDiscoveringACPControls, failure: acpControlsError,
+                retry: canDiscoverACPControls ? onDiscoverACPControls : nil
+            ) { optionID in
                 setPanel(nil)
                 if let id = reference?.id {
                     Task { await workspace.setACPMode(optionID, for: id) }
@@ -462,7 +562,7 @@ struct ComposerView: View {
                 let availableWidth = composerWidth - 2 * AnchoredCardStyle.inset
                 let width = availableWidth > 0 ? min(maximumWidth, availableWidth) : maximumWidth
                 ModelConfigurationPanel(workspace: workspace, reference: reference, saving: $savingModel, width: width,
-                                        opensHandoff: opensHandoffEditor) {
+                                        opensHandoff: opensHandoffEditor, settings: settings) {
                     setPanel(nil)
                 }
                 .id(reference.id)
@@ -650,19 +750,30 @@ struct ACPModePopoverContent: View {
     let availableModes: [RuntimeModeOption]
     let activeModeID: String?
     let maxWidth: CGFloat
+    var loading = false
+    var failure: String? = nil
+    var retry: (() -> Void)? = nil
     let select: (String) -> Void
 
     var body: some View {
         Group {
-            if availableModes.isEmpty {
-                Text("连接该 ACP Agent 后将显示其支持的原生执行模式。")
-                    .zivviFont(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            if loading {
+                FlatProgressView("正在读取执行模式…")
+            } else if availableModes.isEmpty {
+                VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
+                    if let failure {
+                        Text(failure).foregroundStyle(ZivviTheme.errorText)
+                    } else {
+                        Text("此智能体未提供执行模式。").foregroundStyle(.secondary)
+                    }
+                    if let retry { Button("重试", action: retry).buttonStyle(FlatControlButtonStyle()) }
+                }
+                .zivviFont(.callout)
+                .fixedSize(horizontal: false, vertical: true)
             } else {
                 VStack(spacing: ZivviSpacing.menuItemGap) {
-                    ForEach(availableModes) { option in
-                        let selected = option.id == activeModeID
+                    ForEach(availableModes, id: \.identity) { option in
+                        let selected = RuntimeConfigurationID.matches(option.id, activeModeID)
                         Button { select(option.id) } label: {
                             HStack(alignment: .top, spacing: 10) {
                                 VStack(alignment: .leading, spacing: 2) {

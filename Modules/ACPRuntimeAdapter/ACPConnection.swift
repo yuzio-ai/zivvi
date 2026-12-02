@@ -27,6 +27,27 @@ struct ACPStartupCleanupPending: Error, Sendable {
     }
 }
 
+extension JSONRPCProcess {
+    /// Call under the host's inbound dispatch lock after observing process or link termination.
+    /// Returns whether the link recorded a protocol failure.
+    func dispatchFinalInbound(_ dispatch: ([JSONRPCInboundMessage]) -> Void) -> Bool {
+        var remainingWait = Duration.seconds(1)
+        while !isTransportEnding && remainingWait > .zero {
+            let beforeRead = ContinuousClock.now
+            let batch = rpc.waitInbound(timeout: 0.05)
+            remainingWait -= beforeRead.duration(to: .now)
+            // A slow event consumer must not exhaust the reader's EOF wait budget.
+            dispatch(batch.messages)
+        }
+        // A descendant can still hold stdout open. Stop accepting new frames
+        // before taking the last snapshot, including on this fallback path.
+        if !isTransportEnding { rpc.close() }
+        let final = rpc.drainInbound()
+        dispatch(final.messages)
+        return final.failure != nil
+    }
+}
+
 /// Single supervised ACP v1 execution connection.
 /// Manages handshake, session creation/resume with replay isolation, non-blocking `session/prompt`,
 /// `session/cancel` with bounded settlement wait, dual-path config updates, and supervised close.
@@ -39,6 +60,7 @@ final class ACPConnection: @unchecked Sendable {
     let instanceID: UUID
     let sink: RuntimeEventChannel
     let broker: ACPInteractionBroker
+    let elicitationCompletions: ACPElicitationCompletions
     let clientServices: ACPClientServices
     let configuration: ACPConfiguration
     let initializeResult: ACPInitializeResult
@@ -50,6 +72,7 @@ final class ACPConnection: @unchecked Sendable {
     private let stateLock = NSLock()
     private let closeLock = NSLock()
     private let mapperLock = NSLock()
+    private var lastTerminalProjection = ContinuousClock.now
     private let inboundDispatchLock = NSLock()
     private let turnCondition = NSCondition()
 
@@ -57,21 +80,57 @@ final class ACPConnection: @unchecked Sendable {
     private var metadata = ACPSessionMetadata()
     private var configurationRevision = 0
     private var configOptionsReceiveOrder = 0
-    private var reportedMode: (id: String, receiveOrder: Int)?
+    private var legacyModeReceiveOrder = 0
     private var sessionID: String?
     private var pendingReplaySessionID: String?
+    private var dedicatedOpeningRouter = ACPSessionRouter<UUID>()
+    private var pendingReplayBoundary: JSONRPCResponseBoundary?
+    private struct RecoveryControls {
+        var configuration: (options: [ACPSessionConfigOption], receiveOrder: Int)?
+        var mode: (id: String, receiveOrder: Int)?
+        var commands: [RuntimeSlashCommand]?
+        var sessionInfo: RuntimeSessionInfoUpdate?
+        var resumeUpdates: [JSONRPCNotification] = []
+        var resumeUpdateBytes = 0
+        var omittedResumeUpdates = false
+
+        mutating func stageResumeUpdate(_ notification: JSONRPCNotification) {
+            guard !omittedResumeUpdates else { return }
+            let bytes = notification.paramsJSON?.count ?? 0
+            // Retain an ordered prefix within the inbound transport's default queue budget.
+            guard resumeUpdates.count < 128, resumeUpdateBytes + bytes <= 8 * 1_024 * 1_024 else {
+                omittedResumeUpdates = true
+                return
+            }
+            resumeUpdates.append(notification)
+            resumeUpdateBytes += bytes
+        }
+    }
+    private var recoveryControls = RecoveryControls()
+    private var recoveringSessionFailed = false
+    private var pendingAuthenticationIDs = Set<JSONRPCID>()
+    private var children: [Data: ACPSubagentEndpoint] = [:]
+    private var childCleanupPending: [ACPSubagentEndpoint] = []
+    private var childrenInAnnouncementOrder: [String] = []
     private var loadedHistory: [HistoryItem]?
     private var latestPromptUsage: ACPPromptUsage?
     private var activePromptID: JSONRPCID?
+    private var stoppingPromptID: JSONRPCID?
+    private var promptBoundary: (scope: JSONRPCResponseBoundary, promptID: UUID, isHandoff: Bool)?
+    private var ownedRootSessionID: String?
     private var unconfirmedPromptID: UUID?
     private var authenticationInteraction: (RuntimeInteraction, AsyncStream<InteractionResponse>.Continuation)?
     private var closing = false
+    private var sharedCloseRequested = false
+    private var closeResponseBoundary: JSONRPCResponseBoundary?
     private var disposed = false
     private var deferDisconnectEvents: Bool
     private var connectionEnded = false
     private var sharedDisconnectConfirmed = false
     private var sharedSessionMayBeOpen = false
     private var sharedSessionClosed = false
+    private let sessionSetupTimeout: TimeInterval
+    private let elicitationTimeout: TimeInterval
 
     private var defaultProvider: String {
         if let name = initializeResult.agentInfo?.name, !name.isEmpty {
@@ -90,7 +149,11 @@ final class ACPConnection: @unchecked Sendable {
         terminalAuthentication: Bool = false,
         deferDisconnectEvents: Bool = false,
         startPump: Bool = true,
-        initializeWriteGate: ACPWriteGate? = nil
+        supportsElicitation: Bool = true,
+        sessionSetupTimeout: TimeInterval = ACPConnection.sessionOpenTimeout,
+        elicitationTimeout: TimeInterval = ACPInteractionBroker.defaultTimeoutSeconds,
+        initializeWriteGate: ACPWriteGate? = nil,
+        onTransportReady: ((JSONRPCConnection) -> Void)? = nil
     ) throws {
         self.configuration = config
         self.instanceID = instanceID
@@ -98,6 +161,8 @@ final class ACPConnection: @unchecked Sendable {
         self.deferDisconnectEvents = deferDisconnectEvents
         self.sharedHost = nil
         self.isControl = false
+        self.sessionSetupTimeout = sessionSetupTimeout
+        self.elicitationTimeout = elicitationTimeout
         let command = config.executable.resolvingSymlinksInPath().lastPathComponent
         let shellCommands = ["sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "ssh", "mosh"]
         self.terminalAuthentication = terminalAuthentication && !shellCommands.contains(command)
@@ -112,6 +177,7 @@ final class ACPConnection: @unchecked Sendable {
         }
 
         let environment = try precheckedEnvironment ?? config.launchEnvironment(inheriting: ProcessInfo.processInfo.environment)
+        try config.validateExecutableApproval()
         self.launchEnvironment = environment
         let transport: JSONRPCProcess
         do {
@@ -131,15 +197,15 @@ final class ACPConnection: @unchecked Sendable {
         }
 
         self.client = transport
-        let protocolClient = ACPClient(rpc: transport.rpc)
+        onTransportReady?(transport.rpc)
+        let protocolClient = ACPClient(rpc: transport.rpc, managesIncomingRequests: true)
         self.protocolClient = protocolClient
-        let clientServices = ACPClientServices(client: transport, configuration: config)
+        let clientServices = ACPClientServices(client: protocolClient, configuration: config)
         self.clientServices = clientServices
+        let completions = ACPElicitationCompletions()
+        self.elicitationCompletions = completions
         self.broker = ACPInteractionBroker(
-            instanceID: instanceID,
-            sendResponse: { id, payload in
-                try clientServices.respondToApproval(id, payload: payload)
-            },
+            instanceID: instanceID, completions: completions,
             emit: { event in
                 sink.send(.init(instanceID: instanceID, event: event))
             }
@@ -148,6 +214,7 @@ final class ACPConnection: @unchecked Sendable {
         do {
             self.initializeResult = try Self.performInitialize(client: protocolClient, permissions: clientServices.advertisedPermissions,
                                                                terminalAuthentication: self.terminalAuthentication,
+                                                               supportsElicitation: supportsElicitation,
                                                                writeGate: initializeWriteGate)
         } catch {
             transport.crash()
@@ -166,25 +233,28 @@ final class ACPConnection: @unchecked Sendable {
     }
 
     init(configuration: ACPConfiguration, instanceID: UUID, sink: RuntimeEventChannel,
-         host: ACPSharedHost, deferDisconnectEvents: Bool, isControl: Bool = false) throws {
+         host: ACPSharedHost, deferDisconnectEvents: Bool, isControl: Bool = false,
+         sessionSetupTimeout: TimeInterval = ACPConnection.sessionOpenTimeout,
+         elicitationTimeout: TimeInterval = ACPInteractionBroker.defaultTimeoutSeconds) throws {
         self.configuration = configuration
         self.instanceID = instanceID
         self.sink = sink
         self.deferDisconnectEvents = deferDisconnectEvents
         self.sharedHost = host
         self.isControl = isControl
+        self.sessionSetupTimeout = sessionSetupTimeout
+        self.elicitationTimeout = elicitationTimeout
         let root = host.root
         client = root.client
         protocolClient = root.protocolClient
         initializeResult = root.initializeResult
+        elicitationCompletions = root.elicitationCompletions
         launchEnvironment = root.launchEnvironment
         terminalAuthentication = root.terminalAuthentication
-        let services = ACPClientServices(client: root.client, configuration: configuration,
+        let services = ACPClientServices(client: root.protocolClient, configuration: configuration,
                                          advertisedPermissions: root.clientServices.advertisedPermissions)
         clientServices = services
-        broker = ACPInteractionBroker(instanceID: instanceID, sendResponse: { id, payload in
-            try services.respondToApproval(id, payload: payload)
-        }, emit: { event in
+        broker = ACPInteractionBroker(instanceID: instanceID, completions: elicitationCompletions, emit: { event in
             sink.send(.init(instanceID: instanceID, event: event))
         })
         try host.attach(self)
@@ -193,17 +263,21 @@ final class ACPConnection: @unchecked Sendable {
     // MARK: - Handshake & Session Lifecycle
 
     private static func performInitialize(client: ACPClient, permissions: RuntimeACPClientPermissions,
-                                          terminalAuthentication: Bool, writeGate: ACPWriteGate?) throws -> ACPInitializeResult {
+                                          terminalAuthentication: Bool, supportsElicitation: Bool,
+                                          writeGate: ACPWriteGate?) throws -> ACPInitializeResult {
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-        let capabilities: Record = [
+        var capabilities = ACPClientSessionCapabilities(booleanConfiguration: true, plan: true, compaction: true,
+                                                        notices: true, subagents: true).adding(to: [
             "fs": [
                 "readTextFile": permissions.contains(.readFiles),
                 "writeTextFile": permissions.contains(.writeFiles)
             ],
             "terminal": permissions.contains(.terminals),
             "auth": ["terminal": terminalAuthentication],
-            "elicitation": ["form": [:] as Record, "url": [:] as Record]
-        ]
+        ])
+        if supportsElicitation {
+            capabilities["elicitation"] = ["form": [:] as Record, "url": [:] as Record]
+        }
 
         let response: JSONRPCResponse
         do {
@@ -216,7 +290,7 @@ final class ACPConnection: @unchecked Sendable {
         }
 
         if let rpcError = response.error {
-            throw ACPEventMapper.failure(from: Self.toACPError(rpcError))
+            throw ACPEventMapper.failure(from: rpcError)
         }
 
         guard let record = response.resultRecord,
@@ -236,7 +310,7 @@ final class ACPConnection: @unchecked Sendable {
 
     func openSession() throws -> RuntimeSession {
         if let sharedHost {
-            return try sharedHost.open(self, isNew: configuration.expectedSessionID?.isEmpty != false) {
+            return try sharedHost.open(self, isNew: configuration.expectedSessionID == nil) {
                 try self.openConfiguredSession()
             }
         }
@@ -244,7 +318,7 @@ final class ACPConnection: @unchecked Sendable {
     }
 
     private func openConfiguredSession() throws -> RuntimeSession {
-        if let expectedID = configuration.expectedSessionID, !expectedID.isEmpty {
+        if let expectedID = configuration.expectedSessionID {
             if initializeResult.agentCapabilities.loadSession {
                 return try loadSession(id: expectedID)
             }
@@ -256,8 +330,8 @@ final class ACPConnection: @unchecked Sendable {
     var authentication: RuntimeAgentAuthentication {
         .init(methods: initializeResult.authMethods.compactMap { method in
             switch method.type {
-            case "agent": return .init(id: method.id, name: method.name)
-            case "terminal" where terminalAuthentication: return .init(id: method.id, name: method.name, kind: .terminal)
+            case "agent": return .init(id: method.id, name: method.name, description: method.description)
+            case "terminal" where terminalAuthentication: return .init(id: method.id, name: method.name, kind: .terminal, description: method.description)
             default: return nil
             }
         }, canLogout: initializeResult.agentCapabilities.logout, connectionID: instanceID)
@@ -294,7 +368,7 @@ final class ACPConnection: @unchecked Sendable {
         } onCancel: { continuation.finish() }
         timeout.cancel()
         stateLock.withLock { authenticationInteraction = nil }
-        guard case .value(let id) = selection, let method = methods.first(where: { $0.id == id }) else {
+        guard case .value(let id) = selection, let method = methods.first(where: { $0.id.utf8.elementsEqual(id.utf8) }) else {
             emit(.interactionEnded(request.id, .cancelled))
             throw failure
         }
@@ -307,13 +381,22 @@ final class ACPConnection: @unchecked Sendable {
         guard isAvailable else {
             throw RuntimeFailure(.connection, String(localized: "连接在启动期间中断。", bundle: #bundle))
         }
-        guard authentication.methods.contains(where: { $0.id == methodID && $0.kind == .agent }) else {
+        guard authentication.methods.contains(where: { $0.kind == .agent && $0.id.utf8.elementsEqual(methodID.utf8) }) else {
             throw RuntimeFailure(.setup, String(localized: "ACP Agent 不支持此登录方式。", bundle: #bundle))
+        }
+        var registeredID: JSONRPCID?
+        defer {
+            if let registeredID {
+                stateLock.withLock { _ = pendingAuthenticationIDs.remove(registeredID) }
+                finishLinkedRequest(registeredID)
+            }
         }
         let response: JSONRPCResponse
         do {
-            let rpcID = try sendLinkedRequest(.authenticate(methodID: methodID), writeGate: writeGate)
-            defer { finishLinkedRequest(rpcID) }
+            let rpcID = try sendLinkedRequest(.authenticate(methodID: methodID), writeGate: writeGate) { [self] id in
+                registeredID = id
+                stateLock.withLock { _ = pendingAuthenticationIDs.insert(id) }
+            }
             response = try await client.rpc.awaitResponse(id: rpcID, timeout: 300, notifyPeerOnCancel: true)
         } catch is CancellationError {
             throw CancellationError()
@@ -322,12 +405,19 @@ final class ACPConnection: @unchecked Sendable {
         } catch {
             throw ACPEventMapper.failure(String(describing: error))
         }
-        if let error = response.error { throw ACPEventMapper.failure(from: Self.toACPError(error)) }
+        do {
+            try Self.requireObjectReceipt(response)
+        } catch let error as JSONRPCError {
+            throw ACPEventMapper.failure(from: error)
+        }
     }
 
     func terminalAuthenticationLaunch(methodID: String) throws -> RuntimeTerminalAuthenticationLaunch {
+        try configuration.validateExecutableApproval()
         guard terminalAuthentication,
-              let method = initializeResult.authMethods.first(where: { $0.id == methodID && $0.type == "terminal" }),
+              let method = initializeResult.authMethods.first(where: {
+                  $0.type == "terminal" && $0.id.utf8.elementsEqual(methodID.utf8)
+              }),
               method.arguments.allSatisfy({ !$0.utf8.contains(0) }),
               method.environment.allSatisfy({ name, value in
                   !name.isEmpty && !name.contains("=") && !name.utf8.contains(0)
@@ -358,7 +448,8 @@ final class ACPConnection: @unchecked Sendable {
     }
 
     var isAvailable: Bool {
-        stateLock.withLock { !closing && !disposed && !connectionEnded } && client.isRunning && !client.isTransportEnding
+        stateLock.withLock { !closing && !sharedCloseRequested && !disposed && !connectionEnded }
+            && client.isRunning && !client.isTransportEnding
     }
 
     func enableDisconnectEvents() throws {
@@ -385,21 +476,40 @@ final class ACPConnection: @unchecked Sendable {
             }
             continuation.yield(response)
             continuation.finish()
-        } else if let sharedHost {
-            try sharedHost.withInboundDispatch { try broker.respond(request, response) }
         } else {
-            try inboundDispatchLock.withLock { try broker.respond(request, response) }
+            try drainInbound {
+                let requestBroker: ACPInteractionBroker
+                if let childID = request.subagentID {
+                    guard let child = childEndpoint(childID) else {
+                        throw RuntimeFailure(.unsupportedInteraction,
+                                             String(localized: "交互来自已结束的执行实例。", bundle: #bundle))
+                    }
+                    if request.elicitation == nil, child.services.confirmedPermissionDirectory() == nil {
+                        child.broker.cancelPendingPermissions()
+                    }
+                    requestBroker = child.broker
+                } else {
+                    requestBroker = broker
+                }
+                try requestBroker.respond(request, response)
+            }
         }
     }
 
     func cancelInteractions() {
         stateLock.withLock { authenticationInteraction?.1.finish() }
         broker.cancelAll()
+        for child in childEndpoints { child.broker.cancelAll() }
     }
 
-    func sendLinkedRequest(_ call: ACPCall, writeGate: ACPWriteGate? = nil) throws -> JSONRPCID {
-        if let sharedHost { return try sharedHost.sendLinkedRequest(from: self, call: call, writeGate: writeGate) }
-        return try protocolClient.start(call, writeGate: writeGate)
+    func sendLinkedRequest(_ call: ACPCall, writeGate: ACPWriteGate? = nil,
+                           responseBoundary: JSONRPCResponseBoundary? = nil,
+                           register: ((JSONRPCID) throws -> Void)? = nil) throws -> JSONRPCID {
+        if let sharedHost {
+            return try sharedHost.sendLinkedRequest(from: self, call: call, writeGate: writeGate,
+                                                    responseBoundary: responseBoundary, register: register)
+        }
+        return try protocolClient.start(call, writeGate: writeGate, responseBoundary: responseBoundary, register: register)
     }
 
     func finishLinkedRequest(_ id: JSONRPCID) {
@@ -407,38 +517,88 @@ final class ACPConnection: @unchecked Sendable {
         broker.cancelLinkedRequests(id)
     }
 
-    private func sessionSetupRequest(_ call: ACPCall) throws -> JSONRPCResponse {
-        let request = try sendLinkedRequest(call)
+    func startElicitationAwareRequest(_ call: ACPCall, timeout: TimeInterval, writeGate: ACPWriteGate? = nil,
+                                      responseBoundary: JSONRPCResponseBoundary? = nil) throws -> JSONRPCID {
+        var registered: JSONRPCID?
+        do {
+            let id = try sendLinkedRequest(call, writeGate: writeGate, responseBoundary: responseBoundary) { [self] id in
+                registered = id
+                broker.trackLinkedElicitationBudget(id, responseTimeout: timeout, interactionTimeout: elicitationTimeout)
+            }
+            broker.beginLinkedResponseWait(id)
+            return id
+        } catch {
+            if let registered { finishLinkedRequest(registered) }
+            throw error
+        }
+    }
+
+    private func sessionSetupRequest(_ call: ACPCall, responseBoundary: JSONRPCResponseBoundary? = nil) throws -> JSONRPCResponse {
+        try configuration.validateApprovedAdditionalDirectories()
+        let request: JSONRPCID
+        do {
+            request = try startElicitationAwareRequest(call, timeout: sessionSetupTimeout, responseBoundary: responseBoundary)
+        } catch let error as ACPClientError {
+            throw RuntimeFailure(.setup, String(localized: "ACP Agent 无法使用指定的会话配置。", bundle: #bundle),
+                                 rawDetail: String(describing: error))
+        }
         defer { finishLinkedRequest(request) }
-        return try client.rpc.waitResponse(id: request, timeout: Self.sessionOpenTimeout)
+        return try client.rpc.waitResponse(id: request, timeout: sessionSetupTimeout) { [broker] in
+            broker.linkedResponseDeadline(request)
+        }
     }
 
     private func createSession() throws -> RuntimeSession {
+        if sharedHost == nil {
+            withInboundDispatch { dedicatedOpeningRouter.beginNewSession(for: instanceID) }
+        }
+        defer {
+            if sharedHost == nil {
+                withInboundDispatch { dedicatedOpeningRouter.endNewSession() }
+            }
+        }
         let response: JSONRPCResponse
         do {
-            response = try sessionSetupRequest(.newSession(cwd: configuration.workspace.path))
+            response = try sessionSetupRequest(
+                .newSession(cwd: configuration.workspace.path, options: configuration.effectiveSessionSetup),
+                responseBoundary: JSONRPCResponseBoundary())
         } catch let failure as RuntimeFailure where failure.kind == .setup {
             throw failure
+        } catch ACPClientError.reusedSessionID {
+            sharedHost?.markIncompatible()
+            throw RuntimeFailure(.protocolError, String(localized: "ACP Agent 返回的会话标识已在此连接上使用。", bundle: #bundle))
+        } catch ACPClientError.invalidSessionCreationResult {
+            sharedHost?.markUnknownCreation(self)
+            throw RuntimeFailure(.protocolError, String(localized: "ACP Agent 未返回有效的会话标识。", bundle: #bundle))
         } catch {
             sharedHost?.markUnknownCreation(self)
             throw ACPEventMapper.failure(String(describing: error))
         }
 
         if let rpcError = response.error {
-            throw ACPEventMapper.failure(from: Self.toACPError(rpcError))
+            throw ACPEventMapper.failure(from: rpcError)
         }
 
         guard let record = response.resultRecord,
-              let id = record["sessionId"] as? String, !id.isEmpty else {
+              let id = record["sessionId"] as? String else {
             sharedHost?.markUnknownCreation(self)
             throw RuntimeFailure(.protocolError, String(localized: "ACP Agent 未返回有效的会话标识。", bundle: #bundle))
         }
 
-        updateConfiguration {
-            sessionID = id
-            mergeSessionMetadata(response)
+        try withInboundDispatch {
+            stateLock.withLock {
+                sessionID = id
+                mergeSessionMetadata(response)
+            }
+            if let sharedHost {
+                try sharedHost.bind(self, sessionID: id, newlyCreated: true)
+            } else {
+                guard protocolClient.bindRootSession(id) else { throw ACPClientError.restrictedChildSession(id) }
+                let early = try dedicatedOpeningRouter.bind(instanceID, sessionID: id, newlyCreated: true)
+                handleInboundMessages(early.map(JSONRPCInboundMessage.notification))
+            }
+            stateLock.withLock { ownedRootSessionID = id }
         }
-        try sharedHost?.bind(self, sessionID: id, newlyCreated: true)
         sharedSessionMayBeOpen = sharedHost != nil
 
         try applyInitialModeIfNeeded()
@@ -453,24 +613,15 @@ final class ACPConnection: @unchecked Sendable {
             )
         }
 
-        mapperLock.withLock {
-            pendingReplaySessionID = expectedID
-            mapper.beginHistoryReplay()
-        }
-        if let sharedHost {
-            try sharedHost.bind(self, sessionID: expectedID)
-            stateLock.withLock { sessionID = expectedID }
-            sharedSessionMayBeOpen = true
-        }
+        let boundary = try beginRecovery(expectedID, replay: true)
 
         let response: JSONRPCResponse
         do {
-            response = try sessionSetupRequest(.loadSession(id: expectedID, cwd: configuration.workspace.path))
+            response = try sessionSetupRequest(
+                .loadSession(id: expectedID, cwd: configuration.workspace.path, options: configuration.effectiveSessionSetup),
+                responseBoundary: boundary)
         } catch {
-            _ = mapperLock.withLock { () -> [HistoryItem] in
-                pendingReplaySessionID = nil
-                return mapper.finishHistoryReplay()
-            }
+            drainInbound { finishReplay(response: nil) }
             if let failure = error as? RuntimeFailure, failure.kind == .setup {
                 sharedSessionMayBeOpen = false
                 throw failure
@@ -478,45 +629,96 @@ final class ACPConnection: @unchecked Sendable {
             throw ACPEventMapper.failure(String(describing: error))
         }
 
-        if let rpcError = response.error {
-            sharedSessionMayBeOpen = false
-            _ = mapperLock.withLock { () -> [HistoryItem] in
-                pendingReplaySessionID = nil
-                return mapper.finishHistoryReplay()
-            }
-            throw ACPEventMapper.failure(from: Self.toACPError(rpcError))
-        }
-
-        // Drain any remaining notifications emitted before the session/load response
-        // while replayingHistory is still active, so nothing leaks as a live turn.
-        let finishReplay = {
-            self.mapperLock.withLock {
-                self.pendingReplaySessionID = nil
-                return self.mapper.finishHistoryReplay()
-            }
-        }
-        let replayedItems: [HistoryItem]
-        if let sharedHost {
-            replayedItems = sharedHost.drainInbound(then: finishReplay)
-        } else {
-            replayedItems = inboundDispatchLock.withLock {
-                handleInboundMessages(client.rpc.drainInbound().messages)
-                return finishReplay()
-            }
-        }
-
-        updateConfiguration {
-            sessionID = expectedID
-            loadedHistory = replayedItems
-            mergeSessionMetadata(response)
-        }
-
-        if !replayedItems.isEmpty {
-            emit(.historyReplayed(replayedItems))
-        }
+        try completeRecovery(response)
 
         try applyInitialModeIfNeeded()
         return sessionSnapshot()
+    }
+
+    private func beginRecovery(_ id: String, replay: Bool) throws -> JSONRPCResponseBoundary {
+        try withInboundDispatch {
+            if let sharedHost {
+                try sharedHost.bind(self, sessionID: id)
+                sharedSessionMayBeOpen = true
+            }
+            guard protocolClient.beginSessionRecovery(id) else { throw ACPClientError.restrictedChildSession(id) }
+            let boundary = JSONRPCResponseBoundary()
+            mapperLock.withLock {
+                pendingReplaySessionID = id
+                pendingReplayBoundary = boundary
+                recoveryControls = RecoveryControls()
+                if replay { mapper.beginHistoryReplay() }
+            }
+            stateLock.withLock {
+                recoveringSessionFailed = false
+                sessionID = id
+                ownedRootSessionID = id
+            }
+            emit(.availableCommandsUpdated([]))
+            return boundary
+        }
+    }
+
+    private func completeRecovery(_ response: JSONRPCResponse) throws {
+        // Only an explicit rejection confirms that the Agent did not open the session.
+        if response.isError { sharedSessionMayBeOpen = false }
+        drainInbound { finishReplay(response: response) }
+        do {
+            try Self.requireObjectReceipt(response)
+        } catch let error as JSONRPCError {
+            throw ACPEventMapper.failure(from: error)
+        }
+        if stateLock.withLock({ recoveringSessionFailed }) {
+            throw Self.invalidSuccessReceipt
+        }
+    }
+
+    // The inbound dispatcher serializes publication with the first post-response event.
+    private func finishReplay(response: JSONRPCResponse?) {
+        let verifiedResponse = response?.resultRecord == nil ? nil : response
+        let pending: (String, [HistoryItem]?, [AgentEvent], RecoveryControls)? = mapperLock.withLock {
+            guard let id = pendingReplaySessionID else { return nil }
+            pendingReplaySessionID = nil
+            pendingReplayBoundary = nil
+            let controls = recoveryControls
+            recoveryControls = RecoveryControls()
+            guard verifiedResponse != nil else {
+                mapper = ACPEventMapper()
+                return (id, nil, [], controls)
+            }
+            guard mapper.replayingHistory else { return (id, nil, [], controls) }
+            var plans: [AgentEvent] = mapper.legacyPlan.map { [.plan($0)] } ?? []
+            plans.append(contentsOf: mapper.plans.map(AgentEvent.identifiedPlan))
+            return (id, mapper.finishHistoryReplay(), plans, controls)
+        }
+        guard let (id, replayedItems, plans, controls) = pending else { return }
+        guard let response = verifiedResponse else {
+            protocolClient.finishSessionRecovery(id, succeeded: false)
+            stateLock.withLock { recoveringSessionFailed = true }
+            discardRecoveredChildren()
+            emit(.subagentsDiscarded)
+            return
+        }
+        protocolClient.finishSessionRecovery(id, succeeded: true)
+        stateLock.withLock {
+            loadedHistory = replayedItems
+            if let config = controls.configuration {
+                replaceConfigOptions(config.options, receiveOrder: config.receiveOrder)
+            }
+            if let mode = controls.mode { replaceLegacyMode(mode.id, receiveOrder: mode.receiveOrder) }
+            mergeSessionMetadata(response)
+        }
+        if let commands = controls.commands { emit(.availableCommandsUpdated(commands)) }
+        if let info = controls.sessionInfo { emit(.sessionInfoUpdated(info)) }
+        if let replayedItems, !replayedItems.isEmpty { emit(.historyReplayed(replayedItems)) }
+        for plan in plans { emit(plan) }
+        refreshChildDirectoryScopes()
+        for id in childrenInAnnouncementOrder { publishChild(id) }
+        for notification in controls.resumeUpdates { handleNotification(notification) }
+        if controls.omittedResumeUpdates {
+            let title = String(localized: "恢复期间收到的部分 ACP 会话更新超过暂存上限，未显示。", bundle: #bundle)
+            emit(.liveNotice(.init(severity: "warning", title: title, detail: nil)))
+        }
     }
 
     func takeLoadedHistory() -> [HistoryItem]? {
@@ -531,93 +733,85 @@ final class ACPConnection: @unchecked Sendable {
         guard initializeResult.agentCapabilities.sessions.contains("resume") else {
             throw RuntimeFailure(.setup, String(localized: "当前 ACP Agent 不支持恢复已有会话（session/load），请新建会话。", bundle: #bundle))
         }
-        if let sharedHost {
-            try sharedHost.bind(self, sessionID: id)
-            stateLock.withLock { sessionID = id }
-            sharedSessionMayBeOpen = true
-        }
+        let boundary = try beginRecovery(id, replay: false)
         let response: JSONRPCResponse
         do {
-            response = try sessionSetupRequest(.resumeSession(id: id, cwd: configuration.workspace.path))
-        } catch let failure as RuntimeFailure where failure.kind == .setup {
-            sharedSessionMayBeOpen = false
-            throw failure
+            response = try sessionSetupRequest(
+                .resumeSession(id: id, cwd: configuration.workspace.path, options: configuration.effectiveSessionSetup),
+                responseBoundary: boundary)
+        } catch {
+            drainInbound { finishReplay(response: nil) }
+            if let failure = error as? RuntimeFailure, failure.kind == .setup { sharedSessionMayBeOpen = false }
+            throw error
         }
-        if let rpcError = response.error {
-            sharedSessionMayBeOpen = false
-            throw ACPEventMapper.failure(from: Self.toACPError(rpcError))
-        }
-        updateConfiguration {
-            sessionID = id
-            mergeSessionMetadata(response)
-        }
+        try completeRecovery(response)
         emit(.notice(String(localized: "已恢复 ACP 会话。历史记录可能不完整。", bundle: #bundle)))
         try applyInitialModeIfNeeded()
         return sessionSnapshot()
     }
 
     func controlRequest(_ method: String, params: Record? = nil, timeout: Double = defaultControlTimeout) throws -> Record {
-        let response = try client.rpc.request(method: method, params: params, timeout: timeout)
-        if let error = response.error { throw ACPEventMapper.failure(from: Self.toACPError(error)) }
+        let response = try protocolClient.request(.init(method: method, params: params), timeout: timeout)
+        if let error = response.error { throw ACPEventMapper.failure(from: error) }
         return response.resultRecord ?? [:]
     }
 
     private func applyInitialModeIfNeeded() throws {
-        guard let targetMode = configuration.initialModeID, !targetMode.isEmpty else { return }
+        guard let targetMode = configuration.initialModeID else { return }
         let current = stateLock.withLock { metadata }
-        guard current.currentModeID() != targetMode,
-              current.availableModesList().contains(where: { $0.id == targetMode }) else { return }
+        guard !ACPJSON.sameID(current.currentModeID(), targetMode),
+              current.availableModesList().contains(where: { $0.id.utf8.elementsEqual(targetMode.utf8) }) else { return }
         _ = try setMode(targetMode)
     }
 
     // MARK: - Session Snapshot & Configuration
 
-    private func updateConfiguration(_ update: () -> Void) {
-        stateLock.withLock {
-            let previous = metadata
-            update()
-            if metadata != previous { configurationRevision += 1 }
+    private func withInboundDispatch<T>(_ body: () throws -> T) rethrows -> T {
+        if let sharedHost { return try sharedHost.withInboundDispatch(body) }
+        return try inboundDispatchLock.withLock(body)
+    }
+
+    private func drainInbound<T>(then read: () throws -> T) rethrows -> T {
+        if let sharedHost { return try sharedHost.drainInbound(then: read) }
+        return try inboundDispatchLock.withLock {
+            handleInboundMessages(client.rpc.drainInbound().messages)
+            return try read()
         }
     }
 
-    // The following metadata helpers run inside updateConfiguration.
+    // The caller holds stateLock while applying session configuration.
     private func mergeSessionMetadata(_ response: JSONRPCResponse) {
-        guard let record = response.resultRecord else { return }
-        if var modes = ACPModesState.parse(record["modes"] as? Record) {
-            if let reportedMode, reportedMode.receiveOrder > response.receiveOrder { modes.currentModeID = reportedMode.id }
-            metadata.modes = modes
-        }
-        if let models = ACPModelsState.parse(record["models"] as? Record) { metadata.models = models }
-        if let options = ACPConfigOption.parseList(record["configOptions"]) {
+        guard let result = response.resultRecord else { return }
+        if let options = ACPSessionConfigOption.parseList(result["configOptions"]) {
             replaceConfigOptions(options, receiveOrder: response.receiveOrder)
         }
+        if let modes = ACPSessionModeState.parseSetupResult(result) {
+            replaceLegacyMode(modes.currentModeID, modes: modes.availableModes, receiveOrder: response.receiveOrder)
+        }
     }
 
-    private func replaceConfigOptions(_ options: [ACPConfigOption], receiveOrder: Int) {
+    private func replaceConfigOptions(_ options: [ACPSessionConfigOption], receiveOrder: Int) {
         guard receiveOrder >= configOptionsReceiveOrder else { return }
+        if configOptionsReceiveOrder == 0 || metadata.configOptions != options { configurationRevision += 1 }
         configOptionsReceiveOrder = receiveOrder
-        metadata.replaceConfigOptions(options)
-        if let reportedMode, reportedMode.receiveOrder > receiveOrder,
-           let index = options.firstIndex(where: { $0.category == "mode" }) {
-            metadata.updateConfigValue(reportedMode.id, at: index)
-        }
+        metadata.configOptions = options
     }
 
-    private func reportMode(_ id: String, receiveOrder: Int) {
-        guard receiveOrder >= (reportedMode?.receiveOrder ?? 0) else { return }
-        reportedMode = (id, receiveOrder)
-        if let modes = metadata.modes {
-            metadata.modes = ACPModesState(currentModeID: id, availableModes: modes.availableModes)
-        } else {
-            metadata.modes = ACPModesState(currentModeID: id, availableModes: [])
-        }
-        if receiveOrder >= configOptionsReceiveOrder,
-           let index = metadata.configOptions.firstIndex(where: { $0.category == "mode" }) {
-            metadata.updateConfigValue(id, at: index)
-        }
+    @discardableResult
+    private func replaceLegacyMode(_ id: String, modes: [ACPSessionMode]? = nil, receiveOrder: Int) -> Bool {
+        guard receiveOrder >= legacyModeReceiveOrder else { return false }
+        legacyModeReceiveOrder = receiveOrder
+        let changed = !ACPJSON.sameID(metadata.legacyModeID, id) || modes.map { $0 != metadata.legacyModes } == true
+        metadata.legacyModeID = id
+        if let modes { metadata.legacyModes = modes }
+        guard changed, metadata.configOptions == nil else { return false }
+        configurationRevision += 1
+        return true
     }
 
-    func sessionSnapshot() -> RuntimeSession {
+    func sessionSnapshot() -> RuntimeSession { sessionSnapshotWithMetadata().session }
+
+    private func sessionSnapshotWithMetadata() -> (session: RuntimeSession, metadata: ACPSessionMetadata) {
         let (id, currentMetadata, revision) = stateLock.withLock { (sessionID ?? "", metadata, configurationRevision) }
         let models = currentMetadata.availableRuntimeModels(defaultProvider: defaultProvider)
         let thinkingLevels = currentMetadata.availableThinkingLevels()
@@ -640,7 +834,7 @@ final class ACPConnection: @unchecked Sendable {
         let displayModel = currentMetadata.currentModelDisplayName(
             fallback: String(localized: "默认模型", bundle: #bundle)
         )
-        return RuntimeSession(
+        let session = RuntimeSession(
             id: id,
             model: displayModel,
             thinking: currentMetadata.currentThinkingLevel(),
@@ -650,18 +844,22 @@ final class ACPConnection: @unchecked Sendable {
             modelID: currentModelID,
             runtimeID: configuration.runtimeID,
             modeID: currentMetadata.currentModeID(),
-            availableModes: modes.map { RuntimeModeOption(id: $0.id, name: $0.name, description: $0.description) },
+            availableModes: modes,
             resumable: initializeResult.agentCapabilities.canRestoreSession,
             replaysHistory: initializeResult.agentCapabilities.loadSession,
-            configurationRevision: revision
+            configurationRevision: revision,
+            additionalConfigurationOptions: currentMetadata.additionalConfigurationOptions
         )
+        return (session, currentMetadata)
     }
 
     func configurationOptions() -> RuntimeConfigurationOptions {
         let currentMetadata = stateLock.withLock { metadata }
         return RuntimeConfigurationOptions(
             models: currentMetadata.availableRuntimeModels(defaultProvider: defaultProvider),
-            thinkingLevels: currentMetadata.availableThinkingLevels()
+            thinkingLevels: currentMetadata.availableThinkingLevels(),
+            modelSelectionDeclared: currentMetadata.configOption(category: "model") != nil,
+            modeCount: currentMetadata.configOption(category: "mode").map { $0.options.count }
         )
     }
 
@@ -669,8 +867,13 @@ final class ACPConnection: @unchecked Sendable {
         stateLock.withLock { metadata.availableRuntimeModels(defaultProvider: defaultProvider) }
     }
 
-    func thinkingLevels() -> [String] {
-        stateLock.withLock { metadata.availableThinkingLevels() }
+    func thinkingLevels(forModelID modelID: String? = nil) throws -> [String] {
+        try stateLock.withLock {
+            if let modelID, !ACPJSON.sameID(metadata.currentModelID(), modelID) {
+                throw ACPEventMapper.failure("ACP protocol response did not confirm the selected model")
+            }
+            return metadata.availableThinkingLevels()
+        }
     }
 
     func usage() -> RuntimeUsage {
@@ -681,28 +884,37 @@ final class ACPConnection: @unchecked Sendable {
 
     func configure(_ selection: RuntimeSelection) throws -> RuntimeSession {
         try requireIdleForConfiguration()
-        let (id, before) = stateLock.withLock { (sessionID, metadata) }
-        guard let id, !id.isEmpty else {
+        let (id, before) = drainInbound { stateLock.withLock { (sessionID, metadata) } }
+        guard let id else {
             throw RuntimeFailure(.connection, String(localized: "尚未建立 ACP 会话。", bundle: #bundle))
         }
 
-        let modelChanged = before.currentModelID() != selection.modelID && !selection.modelID.isEmpty
+        let expectedModelID = selection.modelID
+        let expectedThinking = selection.thinking
+        let modelChanged = !ACPJSON.sameID(before.currentModelID(), expectedModelID)
         if modelChanged {
             try applyModel(sessionID: id, modelID: selection.modelID)
         }
 
-        if let thinking = selection.thinking, !thinking.isEmpty {
-            let current = stateLock.withLock { metadata }
+        if let thinking = expectedThinking {
+            let current = drainInbound { stateLock.withLock { metadata } }
+            guard ACPJSON.sameID(current.currentModelID(), expectedModelID) else {
+                throw ACPEventMapper.failure("ACP protocol response did not confirm the selected model")
+            }
             guard let thoughtOption = current.configOption(category: "thought_level") else {
                 throw RuntimeFailure(.setup, String(localized: "当前 ACP Agent 不支持推理强度配置。", bundle: #bundle))
             }
-            guard thoughtOption.options.contains(where: { $0.value == thinking }) else {
+            guard thoughtOption.options.contains(where: { $0.value.utf8.elementsEqual(thinking.utf8) }) else {
                 throw RuntimeFailure(.setup, String(localized: "该模型不支持所选推理强度，请重新选择。", bundle: #bundle))
             }
             try applyConfigOption(sessionID: id, configID: thoughtOption.id, value: thinking)
         }
 
-        let updated = sessionSnapshot()
+        let updated = drainInbound { sessionSnapshot() }
+        guard ACPJSON.sameID(updated.modelID, expectedModelID),
+              (expectedThinking == nil || ACPJSON.sameID(updated.thinking, expectedThinking)) else {
+            throw ACPEventMapper.failure("ACP protocol response did not confirm the selected model or thinking level")
+        }
         emit(.sessionUpdated(updated))
         return updated
     }
@@ -710,110 +922,104 @@ final class ACPConnection: @unchecked Sendable {
     func setMode(_ modeID: String) throws -> RuntimeSession {
         try requireIdleForConfiguration()
         let (id, current) = stateLock.withLock { (sessionID, metadata) }
-        guard let id, !id.isEmpty else {
+        guard let id else {
             throw RuntimeFailure(.connection, String(localized: "尚未建立 ACP 会话。", bundle: #bundle))
         }
-        guard !modeID.isEmpty else {
+        guard current.availableModesList().contains(where: { $0.id.utf8.elementsEqual(modeID.utf8) }) else {
             throw RuntimeFailure(.setup, String(localized: "无效的执行模式。", bundle: #bundle))
         }
-
-        if let modeOption = current.configOption(category: "mode") {
-            try applyConfigOption(sessionID: id, configID: modeOption.id, value: modeID)
+        if let option = current.configOption(category: "mode") {
+            try applyConfigOption(sessionID: id, configID: option.id, value: modeID)
         } else {
-            guard !current.hasConfigOptions else {
-                throw RuntimeFailure(.setup, String(localized: "无效的执行模式。", bundle: #bundle))
-            }
             let response: JSONRPCResponse
             do {
-                response = try client.rpc.request(
-                    method: ACPProtocol.Method.sessionSetMode,
-                    params: ["sessionId": id, "modeId": modeID],
-                    timeout: Self.defaultControlTimeout
-                )
+                response = try protocolClient.request(.setMode(sessionID: id, modeID: modeID), timeout: Self.defaultControlTimeout)
             } catch {
                 throw ACPEventMapper.failure(String(describing: error))
             }
-            if let rpcError = response.error {
-                throw ACPEventMapper.failure(from: Self.toACPError(rpcError))
+            if let error = response.error { throw ACPEventMapper.failure(from: error) }
+            guard response.resultRecord != nil else {
+                throw ACPEventMapper.failure("Malformed session/set_mode response: expected result object")
             }
-            updateConfiguration { reportMode(modeID, receiveOrder: response.receiveOrder) }
+            let updated = drainInbound {
+                _ = stateLock.withLock { replaceLegacyMode(modeID, receiveOrder: response.receiveOrder) }
+                return sessionSnapshot()
+            }
+            emit(.sessionUpdated(updated))
+            return updated
         }
 
-        let updated = sessionSnapshot()
+        let updated = drainInbound { sessionSnapshot() }
+        if !ACPJSON.sameID(updated.modeID, modeID),
+           updated.availableModes.contains(where: { $0.id.utf8.elementsEqual(modeID.utf8) }) {
+            throw ACPEventMapper.failure("ACP protocol response did not confirm the selected mode")
+        }
         emit(.sessionUpdated(updated))
         return updated
     }
 
     private func applyModel(sessionID: String, modelID: String) throws {
-        let current = stateLock.withLock { metadata }
-        guard !current.hasConfigOptions || !current.configOptions.isEmpty else {
+        let option = stateLock.withLock { metadata.configOption(category: "model") }
+        guard let option, option.options.contains(where: { $0.value.utf8.elementsEqual(modelID.utf8) }) else {
             throw RuntimeFailure(.setup, String(localized: "当前 ACP Agent 不支持模型配置。", bundle: #bundle))
         }
-        if let modelOption = current.configOption(category: "model") {
-            do {
-                try applyConfigOption(sessionID: sessionID, configID: modelOption.id, value: modelID)
-                return
-            } catch let failure as RuntimeFailure where failure.kind != .protocolError {
-                // If session/set_config_option failed with methodNotFound, fallback below.
-                if current.models == nil { throw failure }
-            }
-        }
+        try applyConfigOption(sessionID: sessionID, configID: option.id, value: modelID)
+    }
 
-        let response: JSONRPCResponse
-        do {
-            response = try client.rpc.request(
-                method: ACPProtocol.Method.sessionSetModel,
-                params: ["sessionId": sessionID, "modelId": modelID],
-                timeout: Self.defaultControlTimeout
-            )
-        } catch {
-            throw ACPEventMapper.failure(String(describing: error))
+    func setBooleanOption(_ configID: String, value: Bool) throws -> RuntimeSession {
+        let (id, option) = stateLock.withLock {
+            (sessionID, metadata.booleanOptions.first { $0.id.utf8.elementsEqual(configID.utf8) })
         }
-        if let rpcError = response.error {
-            throw ACPEventMapper.failure(from: Self.toACPError(rpcError))
+        guard let id, let option else {
+            throw RuntimeFailure(.setup, String(localized: "此会话配置已不可用。", bundle: #bundle))
         }
-        updateConfiguration {
-            if metadata.models != nil {
-                metadata.models?.currentModelID = modelID
-            } else {
-                metadata.models = ACPModelsState(currentModelID: modelID, availableModels: [])
-            }
+        if option.value != value {
+            try applyConfigOption(.setConfigOption(sessionID: id, configID: configID, value: value))
         }
+        let updated = drainInbound { sessionSnapshot() }
+        emit(.sessionUpdated(updated))
+        return updated
+    }
+
+    func setSelectOption(_ configID: String, value: String) throws -> RuntimeSession {
+        let (id, option) = drainInbound {
+            stateLock.withLock { (sessionID, metadata.additionalSelectOption(id: configID)) }
+        }
+        guard let id, let option, option.options.contains(where: { ACPJSON.sameID($0.value, value) }) else {
+            throw RuntimeFailure(.setup, String(localized: "此会话配置已不可用。", bundle: #bundle))
+        }
+        if !ACPJSON.sameID(option.currentValue, value) {
+            try applyConfigOption(sessionID: id, configID: configID, value: value)
+        }
+        let (updated, latest) = drainInbound { sessionSnapshotWithMetadata() }
+        emit(.sessionUpdated(updated))
+        let confirmed = latest.configOptions?.first { ACPJSON.sameID($0.id, configID) }
+        guard case .select(let retained)? = confirmed,
+              ACPJSON.sameID(retained.currentValue, value),
+              retained.options.contains(where: { ACPJSON.sameID($0.value, value) }) else {
+            throw RuntimeFailure(.setup, String(localized: "ACP Agent 未确认所选配置。请检查当前值后重试。", bundle: #bundle))
+        }
+        return updated
     }
 
     private func applyConfigOption(sessionID: String, configID: String, value: String) throws {
+        try applyConfigOption(.setConfigOption(sessionID: sessionID, configID: configID, value: value))
+    }
+
+    private func applyConfigOption(_ call: ACPCall) throws {
         let response: JSONRPCResponse
         do {
-            response = try protocolClient.request(.setConfigOption(sessionID: sessionID, configID: configID, value: value),
-                                                  timeout: Self.defaultControlTimeout)
+            response = try protocolClient.request(call, timeout: Self.defaultControlTimeout)
         } catch {
             throw ACPEventMapper.failure(String(describing: error))
         }
         if let rpcError = response.error {
-            throw ACPEventMapper.failure(from: Self.toACPError(rpcError))
+            throw ACPEventMapper.failure(from: rpcError)
         }
-        if let options = ACPConfigOption.parseList(response.resultRecord?["configOptions"]) {
-            updateConfiguration { replaceConfigOptions(options, receiveOrder: response.receiveOrder) }
-            return
+        guard let options = ACPSessionConfigOption.parseList(response.resultRecord?["configOptions"]) else {
+            throw ACPEventMapper.failure("Malformed session/set_config_option response: expected configOptions")
         }
-        // Fallback if server acknowledged without echoing the full configOptions array.
-        let acknowledge = {
-            self.updateConfiguration {
-                guard response.receiveOrder >= self.configOptionsReceiveOrder,
-                      let index = self.metadata.configOptions.firstIndex(where: { $0.id == configID }) else { return }
-                if self.metadata.configOptions[index].category == "mode",
-                   let mode = self.reportedMode, mode.receiveOrder > response.receiveOrder { return }
-                self.metadata.updateConfigValue(value, at: index)
-            }
-        }
-        if let sharedHost {
-            sharedHost.drainInbound(then: acknowledge)
-        } else {
-            inboundDispatchLock.withLock {
-                handleInboundMessages(client.rpc.drainInbound().messages)
-                acknowledge()
-            }
-        }
+        stateLock.withLock { replaceConfigOptions(options, receiveOrder: response.receiveOrder) }
     }
 
     private func requireIdleForConfiguration() throws {
@@ -827,16 +1033,22 @@ final class ACPConnection: @unchecked Sendable {
 
     func send(_ prompt: UserPrompt) throws -> PromptDisposition {
         let id = stateLock.withLock { sessionID }
-        guard let id, !id.isEmpty else {
+        guard let id else {
             throw RuntimeFailure(.connection, String(localized: "尚未建立 ACP 会话。", bundle: #bundle))
         }
 
-        let blocks = Self.buildPromptBlocks(
+        let blocks = Self.buildTypedPromptBlocks(
             prompt: prompt,
             supportsImage: initializeResult.agentCapabilities.promptCapabilities.image
         )
         let promptID = prompt.id
         let isHandoff = prompt.handoffContext != nil
+        drainInbound {
+            if turnCondition.withLock({ activePromptID == nil }),
+               case let previous = mapperLock.withLock({ mapper.finishBackgroundOutput() }), !previous.isEmpty {
+                emit(.backgroundOutput(previous))
+            }
+        }
         let requestID = try issuePrompt(sessionID: id, blocks: blocks, promptID: promptID, isHandoff: isHandoff)
 
         client.rpc.onResponse(id: requestID) { [weak self] result in
@@ -846,24 +1058,28 @@ final class ACPConnection: @unchecked Sendable {
         return isHandoff ? .awaitingAcceptance : .started
     }
 
-    private func issuePrompt(sessionID: String, blocks: [Record], promptID: UUID, isHandoff: Bool) throws -> JSONRPCID {
+    private func issuePrompt(sessionID: String, blocks: [ACPContentBlock], promptID: UUID, isHandoff: Bool) throws -> JSONRPCID {
         try turnCondition.withLock {
-            guard activePromptID == nil else {
+            guard activePromptID == nil, stoppingPromptID == nil else {
                 throw RuntimeFailure(.setup, String(localized: "当前 ACP 会话正在运行，不支持并发排队发送。", bundle: #bundle))
             }
             let requestID: JSONRPCID
+            let boundary = JSONRPCResponseBoundary()
             do {
-                guard stateLock.withLock({ !closing && !disposed && !connectionEnded }) else {
+                guard !client.rpc.isTransportEnding,
+                      stateLock.withLock({ !closing && !sharedCloseRequested && !disposed && !connectionEnded }) else {
                     throw RuntimeFailure(.setup, String(localized: "尚未建立 ACP 会话。", bundle: #bundle))
                 }
-                requestID = try protocolClient.start(.prompt(sessionID: sessionID, content: blocks),
-                                                   writeGate: sharedHost.map { host in { try host.admitRequest($0) } })
+                requestID = try protocolClient.start(.prompt(sessionID: sessionID, contentBlocks: blocks),
+                                                   writeGate: sharedHost.map { host in { try host.admitRequest($0) } },
+                                                   responseBoundary: boundary)
             } catch let failure as RuntimeFailure {
                 throw failure
             } catch {
                 throw ACPEventMapper.failure(String(describing: error))
             }
             activePromptID = requestID
+            promptBoundary = (boundary, promptID, isHandoff)
             unconfirmedPromptID = isHandoff ? nil : promptID
             emit(.phase(.running))
             emit(.runStarted)
@@ -880,50 +1096,44 @@ final class ACPConnection: @unchecked Sendable {
     }
 
     static func buildPromptBlocks(prompt: UserPrompt, supportsImage: Bool) -> [Record] {
-        var blocks: [Record] = []
-        var fallbackPaths: [String] = []
-        var imageBlocks: [Record] = []
+        buildTypedPromptBlocks(prompt: prompt, supportsImage: supportsImage).map(\.record)
+    }
 
+    private static func buildTypedPromptBlocks(prompt: UserPrompt, supportsImage: Bool) -> [ACPContentBlock] {
+        var fallbackPaths: [String] = []
+        var attachments: [ACPContentBlock] = []
         for file in prompt.files {
-            if supportsImage, let imageBlock = encodeImageBlock(file) {
-                imageBlocks.append(imageBlock)
+            if supportsImage, let image = typedImageBlock(file) {
+                attachments.append(image)
             } else {
                 fallbackPaths.append(file.path.debugDescription)
+                if let link = ACPContentBlock.resourceLink(uri: file.absoluteString, name: file.lastPathComponent) {
+                    attachments.append(link)
+                }
             }
         }
 
-        let trimmedText = prompt.messageText.trimmingCharacters(in: .whitespacesAndNewlines)
-        var textBody = trimmedText
+        var text = prompt.messageText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !fallbackPaths.isEmpty {
-            let prefix = textBody.isEmpty ? "请查看以下文件。" : textBody
-            textBody = "\(prefix)\n\n本地文件引用（按需读取）\n\(fallbackPaths.joined(separator: "\n"))"
-        } else if textBody.isEmpty && !imageBlocks.isEmpty {
-            textBody = "请查看以下图片。"
+            let prefix = text.isEmpty ? "请查看以下文件。" : text
+            text = "\(prefix)\n\n本地文件引用（按需读取）\n\(fallbackPaths.joined(separator: "\n"))"
+        } else if text.isEmpty && !attachments.isEmpty {
+            text = "请查看以下图片。"
         }
-
-        if !textBody.isEmpty {
-            blocks.append(["type": "text", "text": textBody])
-        }
-        blocks.append(contentsOf: imageBlocks)
-        return blocks
+        return (text.isEmpty ? [] : [.text(text)]) + attachments
     }
 
-    static func encodeImageBlock(_ url: URL) -> Record? {
-        guard let mimeType = RuntimeACPInlineImage.mimeType(for: url) else { return nil }
-        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              values.isRegularFile == true,
-              let fileSize = values.fileSize,
-              fileSize > 0, fileSize <= ACPJSON.maximumImageBytes else {
+    static func encodeImageBlock(_ url: URL) -> Record? { typedImageBlock(url)?.record }
+
+    private static func typedImageBlock(_ url: URL) -> ACPContentBlock? {
+        guard let mimeType = RuntimeACPInlineImage.mimeType(for: url),
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true, let fileSize = values.fileSize,
+              fileSize > 0, fileSize <= ACPJSON.maximumImageBytes,
+              let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= ACPJSON.maximumImageBytes else {
             return nil
         }
-        guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= ACPJSON.maximumImageBytes else {
-            return nil
-        }
-        return [
-            "type": "image",
-            "mimeType": mimeType,
-            "data": data.base64EncodedString()
-        ]
+        return .image(data, mimeType: mimeType)
     }
 
     private func handlePromptResponse(requestID: JSONRPCID, promptID: UUID, isHandoff: Bool, result: Result<JSONRPCResponse, Error>) {
@@ -946,19 +1156,37 @@ final class ACPConnection: @unchecked Sendable {
     }
 
     private func settlePrompt(requestID: JSONRPCID, promptID: UUID, isHandoff: Bool, result: Result<JSONRPCResponse, Error>) {
-        let shouldEmit: Bool = stateLock.withLock { !closing && !disposed }
+        guard ownsPromptRequest(requestID) else { return }
+        let shouldEmit = stateLock.withLock {
+            guard !disposed else { return false }
+            if !closing && !sharedCloseRequested { return true }
+            guard case .success(let response) = result else { return false }
+            return isBeforeCloseReceipt(response.receiveOrder)
+        }
+        var finalEvents: [AgentEvent] = []
         defer {
             turnCondition.withLock {
                 if activePromptID == requestID {
+                    promptBoundary = nil
                     activePromptID = nil
                     unconfirmedPromptID = nil
                 }
+                // Keep new prompt admission behind publication of this round's final state.
+                for event in finalEvents { emit(event) }
                 turnCondition.broadcast()
             }
         }
         guard shouldEmit else { return }
 
-        broker.cancelAll(reason: .cancelled, send: false)
+        broker.cancelAll(reason: .cancelled, send: !client.rpc.isTransportEnding)
+        if case .success = result {
+            let confirmedStop = turnCondition.withLock {
+                guard stoppingPromptID == requestID else { return false }
+                stoppingPromptID = nil
+                return true
+            }
+            if confirmedStop { resumeInteractionsIfOpen() }
+        }
 
         func reportAcceptance(_ acceptance: RuntimePromptAcceptance) {
             if isHandoff { emit(.promptAcceptance(promptID, acceptance)) }
@@ -968,8 +1196,9 @@ final class ACPConnection: @unchecked Sendable {
         case .failure(let error):
             reportAcceptance(.unknown)
             let failure = (error as? RuntimeFailure) ?? ACPEventMapper.failure(String(describing: error))
-            let events = mapperLock.withLock { mapper.finishTurnWithError(failure) }
-            for event in events { emit(event) }
+            let hasUnconfirmedStop = turnCondition.withLock { stoppingPromptID == requestID }
+            let outcome = hasUnconfirmedStop && !failure.kind.leavesTurnOutcomeUnknown ? Self.unconfirmedStop : failure
+            finalEvents = mapperLock.withLock { mapper.finishTurnWithError(outcome) }
 
         case .success(let response):
             if let rpcError = response.error {
@@ -978,22 +1207,26 @@ final class ACPConnection: @unchecked Sendable {
                 if rejected, let ordinaryPromptID = takeUnconfirmedPrompt(requestID: requestID) {
                     emit(.promptAcceptance(ordinaryPromptID, .rejected))
                 }
-                let error = Self.toACPError(rpcError)
-                // Keep the primary error when a provider echoes the rejected request in its message.
-                let structuredLength = RuntimeFailure.promptLengthRejection(error.dataCode)
-                let lengthMessage = error.messageBeforeExplicitAuthenticationReason.map(String.init) ?? error.message
-                let messageLength = RuntimeFailure.promptLengthRejection(lengthMessage)
-                let hintedLength = error.isAuthRequired ? nil : RuntimeFailure.promptLengthRejection(error.authHint)
-                let lengthRejection = error.hasAuthenticationCode ? nil : (structuredLength ?? messageLength ?? hintedLength)
+                let data = rpcError.dataObject as? JSONRecord
+                let message = rpcError.message
+                let primaryMessage = message.range(of: "Request echo:", options: .caseInsensitive)
+                    .map { String(message[..<$0.lowerBound]) } ?? message
+                let lengthRejection = rpcError.code == ACPProtocol.ErrorCode.authRequired ? nil :
+                    (RuntimeFailure.promptLengthRejection(data?["code"] as? String)
+                     ?? RuntimeFailure.promptLengthRejection(primaryMessage))
                 let failure: RuntimeFailure
                 if let lengthRejection {
                     failure = rejected ? lengthRejection : .init(.outcomeUnknown, String(localized:
                         "运行时报告请求超出输入长度限制。请先核实送达，再缩短内容。", bundle: #bundle))
+                } else if rpcError.code == ACPProtocol.ErrorCode.internalError,
+                          primaryMessage.range(of: "EPROTO: The TLS handshake failed", options: .caseInsensitive) != nil {
+                    // The Agent returned a terminal response for the model request over the live ACP channel.
+                    failure = .init(.model, String(localized:
+                        "模型服务 TLS 握手失败。请检查 Agent 的服务地址和代理设置后再试。", bundle: #bundle), rawDetail: primaryMessage)
                 } else {
-                    failure = ACPEventMapper.failure(from: error)
+                    failure = ACPEventMapper.failure(from: rpcError)
                 }
-                let events = mapperLock.withLock { mapper.finishTurnWithError(failure) }
-                for event in events { emit(event) }
+                finalEvents = mapperLock.withLock { mapper.finishTurnWithError(failure) }
                 return
             }
 
@@ -1001,8 +1234,7 @@ final class ACPConnection: @unchecked Sendable {
                   let parsed = ACPPromptResponse.parse(record) else {
                 reportAcceptance(.unknown)
                 let failure = RuntimeFailure(.protocolError, String(localized: "ACP 回合结束响应格式无效。", bundle: #bundle))
-                let events = mapperLock.withLock { mapper.finishTurnWithError(failure) }
-                for event in events { emit(event) }
+                finalEvents = mapperLock.withLock { mapper.finishTurnWithError(failure) }
                 return
             }
 
@@ -1015,43 +1247,77 @@ final class ACPConnection: @unchecked Sendable {
                 emit(.usageUpdated(self.usage()))
             }
 
-            let events = mapperLock.withLock { mapper.finishTurn(stopReason: parsed.stopReason) }
-            for event in events { emit(event) }
+            finalEvents = mapperLock.withLock { mapper.finishTurn(stopReason: parsed.stopReason) }
         }
     }
 
     func stop() throws {
-        let id = stateLock.withLock { sessionID }
-        emit(.phase(.stopping))
-        broker.pause()
-
+        let requestedTurn = turnCondition.withLock { activePromptID }
+        let target: JSONRPCID?
         do {
-            if let id, !id.isEmpty {
-                try protocolClient.cancelPrompt(sessionID: id)
-            }
-            broker.cancelAll(reason: .cancelled, send: true)
-
-            let deadline = Date().addingTimeInterval(max(0.1, configuration.cancelTimeoutSeconds))
-            let settled: Bool = turnCondition.withLock {
-                while activePromptID != nil && Date() < deadline {
-                    if stateLock.withLock({ closing || disposed }) {
-                        return false
-                    }
-                    turnCondition.wait(until: deadline)
+            target = try drainInbound {
+                // The response callback may still be queued after its wire receipt.
+                if let pending = turnCondition.withLock({ promptBoundary }),
+                   let response = pending.scope.observedResponse {
+                    settlePrompt(requestID: response.id, promptID: pending.promptID, isHandoff: pending.isHandoff,
+                                 result: .success(response))
                 }
-                return activePromptID == nil
+                return try turnCondition.withLock {
+                    guard !client.rpc.isTransportEnding,
+                          let id = stateLock.withLock({
+                              closing || sharedCloseRequested || disposed || connectionEnded ? nil : sessionID
+                          }) else {
+                        throw RuntimeFailure(.connection, String(localized: "尚未建立 ACP 会话。", bundle: #bundle))
+                    }
+                    let active = activePromptID
+                    guard active == requestedTurn else { return requestedTurn }
+                    if let active, stoppingPromptID == active { return active }
+                    stoppingPromptID = active
+                    broker.pause()
+                    defer {
+                        broker.cancelAll(reason: .cancelled, send: !client.rpc.isTransportEnding)
+                        if active == nil { resumeInteractionsIfOpen() }
+                    }
+                    if active != nil { emit(.phase(.stopping)) }
+                    try protocolClient.cancelPrompt(sessionID: id)
+                    let interruptions = mapperLock.withLock { mapper.interruptRunningTools() }
+                    if active != nil {
+                        for event in interruptions { emit(event) }
+                    } else if !interruptions.isEmpty {
+                        emit(.backgroundOutput(interruptions))
+                    }
+                    return active
+                }
             }
-
-            guard settled else {
-                throw RuntimeFailure(.outcomeUnknown, String(localized: "任务尚未确认停止，请强制结束受管进程。", bundle: #bundle))
-            }
-            broker.resume()
         } catch let failure as RuntimeFailure {
-            broker.cancelAll(reason: .cancelled, send: true)
             throw failure
         } catch {
-            broker.cancelAll(reason: .cancelled, send: true)
             throw ACPEventMapper.failure(String(describing: error))
+        }
+
+        guard let target else { return }
+        let deadline = Date().addingTimeInterval(max(0.1, configuration.cancelTimeoutSeconds))
+        let settled = turnCondition.withLock {
+            while activePromptID == target && Date() < deadline {
+                if stateLock.withLock({ closing || sharedCloseRequested || disposed || connectionEnded }) { return false }
+                turnCondition.wait(until: deadline)
+            }
+            return activePromptID != target && stoppingPromptID != target &&
+                stateLock.withLock { !closing && !sharedCloseRequested && !disposed && !connectionEnded }
+        }
+        guard settled else { throw Self.unconfirmedStop }
+    }
+
+    private static var unconfirmedStop: RuntimeFailure {
+        .init(.outcomeUnknown, String(localized: "任务尚未确认停止，请强制结束受管进程。", bundle: #bundle))
+    }
+
+    // Call under inbound dispatch so close cannot race broker recovery.
+    private func resumeInteractionsIfOpen() {
+        guard !client.rpc.isTransportEnding else { return }
+        stateLock.withLock {
+            guard !closing, !sharedCloseRequested, !disposed, !connectionEnded else { return }
+            broker.resume()
         }
     }
 
@@ -1063,20 +1329,29 @@ final class ACPConnection: @unchecked Sendable {
             try closeShared(on: sharedHost, force: force, notify: notify)
             return
         }
+        let target = stateLock.withLock { sessionID }
+        let boundary = !force && target != nil && initializeResult.agentCapabilities.sessions.contains("close")
+            ? JSONRPCResponseBoundary() : nil
+        withInboundDispatch {
+            stateLock.withLock {
+                closing = true
+                closeResponseBoundary = boundary
+                authenticationInteraction?.1.finish()
+            }
+        }
         broker.pause()
         broker.cancelAll(reason: .disconnected, send: !force)
-        stateLock.withLock {
-            closing = true
-            authenticationInteraction?.1.finish()
-        }
+        closeChildInteractions(send: !force)
         turnCondition.withLock { turnCondition.broadcast() }
         if force {
             client.crash()
-        } else if initializeResult.agentCapabilities.sessions.contains("close"),
-                  let id = stateLock.withLock({ sessionID }) {
-            _ = try? controlRequest(ACPProtocol.Method.sessionClose, params: ["sessionId": id], timeout: 2)
+        } else if let boundary, let target {
+            _ = try? Self.sessionMutationReceipt(requestClose(target, boundary: boundary, timeout: 2))
+            finishCloseNotifications()
         }
-        let childTerminalsClosed = clientServices.close()
+        let childTerminalsClosed = closeChildTerminals()
+        let rootTerminalsClosed = clientServices.close()
+        withInboundDispatch { refreshEmbeddedTerminalOutput(force: true) }
         do {
             try client.close()
             if client.supervisionStatusURL != nil {
@@ -1084,15 +1359,12 @@ final class ACPConnection: @unchecked Sendable {
                     throw RuntimeFailure(.supervision, String(localized: "工具进程清理未确认。", bundle: #bundle))
                 }
             }
-            guard childTerminalsClosed, configuration.handoffCleanup?.isConfirmed != false else {
+            guard childTerminalsClosed, rootTerminalsClosed, configuration.handoffCleanup?.isConfirmed != false else {
                 throw RuntimeFailure(.supervision, String(localized: "终端进程清理未确认。", bundle: #bundle))
             }
+            invalidateChildControl()
             stateLock.withLock { disposed = true }
-            turnCondition.withLock {
-                activePromptID = nil
-                unconfirmedPromptID = nil
-                turnCondition.broadcast()
-            }
+            discardPromptState()
             if notify { emit(.disconnected(cleanupConfirmed: true)) }
         } catch let failure as RuntimeFailure {
             stateLock.withLock { closing = false }
@@ -1104,23 +1376,46 @@ final class ACPConnection: @unchecked Sendable {
     }
 
     private func closeShared(on host: ACPSharedHost, force: Bool, notify: Bool) throws {
-        stateLock.withLock {
-            closing = true
-            authenticationInteraction?.1.finish()
+        let send = !force && host.isRunning
+        let target = stateLock.withLock { sessionID }
+        let boundary = !force && sharedSessionMayBeOpen && !sharedSessionClosed && target != nil
+            ? JSONRPCResponseBoundary() : nil
+        host.withInboundDispatch {
+            stateLock.withLock {
+                closing = true
+                sharedCloseRequested = true
+                closeResponseBoundary = boundary
+                authenticationInteraction?.1.finish()
+            }
+            broker.pause()
+            broker.cancelAll(reason: .disconnected, send: send)
+            closeChildInteractions(send: send)
+            if send {
+                clientServices.cancelPendingTerminalWaits()
+                for child in childEndpoints { child.services.cancelPendingTerminalWaits() }
+            }
         }
         defer { stateLock.withLock { closing = false } }
-        broker.pause()
-        broker.cancelAll(reason: .disconnected, send: !force && host.isRunning)
-        if force {
-            try host.shutdown(force: true)
-        } else if host.hasUnknownCreation(for: self) {
-            throw RuntimeFailure(.outcomeUnknown, String(localized: "ACP 会话创建结果待核实。", bundle: #bundle))
-        } else if sharedSessionMayBeOpen, !sharedSessionClosed, let id = stateLock.withLock({ sessionID }) {
-            try releaseSharedSession(id, on: host)
-        } else if !isControl, !host.isRunning || client.isTransportEnding {
-            try confirmEndedHost(host)
+        let remoteClose = Result<Void, Error> {
+            if force {
+                try host.shutdown(force: true)
+            } else if host.hasUnknownCreation(for: self) {
+                throw RuntimeFailure(.outcomeUnknown, String(localized: "ACP 会话创建结果待核实。", bundle: #bundle))
+            } else if let boundary, let target {
+                try releaseSharedSession(target, on: host, boundary: boundary)
+            } else if !isControl, !host.isRunning || client.isTransportEnding {
+                try confirmEndedHost(host)
+            }
         }
-        guard clientServices.close() else {
+        if boundary != nil { finishCloseNotifications() }
+        let childTerminalsClosed = closeChildTerminals()
+        let rootTerminalsClosed = clientServices.close()
+        host.withInboundDispatch {
+            refreshEmbeddedTerminalOutput(force: true)
+            invalidateChildControl()
+        }
+        try remoteClose.get()
+        guard rootTerminalsClosed, childTerminalsClosed else {
             throw RuntimeFailure(.supervision, String(localized: "终端进程清理未确认。", bundle: #bundle))
         }
         if sharedSessionClosed || !sharedSessionMayBeOpen { try configuration.handoffCleanup?.recordSharedSessionClose() }
@@ -1128,29 +1423,62 @@ final class ACPConnection: @unchecked Sendable {
             throw RuntimeFailure(.supervision, String(localized: "终端进程清理未确认。", bundle: #bundle))
         }
         stateLock.withLock { disposed = true }
-        turnCondition.withLock {
-            activePromptID = nil
-            unconfirmedPromptID = nil
-            turnCondition.broadcast()
-        }
-        host.detach(self)
+        discardPromptState()
+        host.withInboundDispatch { host.detach(self) }
         if notify { emit(.disconnected(cleanupConfirmed: true)) }
     }
 
-    private func releaseSharedSession(_ id: String, on host: ACPSharedHost) throws {
+    private func discardPromptState() {
+        turnCondition.withLock {
+            activePromptID = nil
+            stoppingPromptID = nil
+            promptBoundary = nil
+            unconfirmedPromptID = nil
+            turnCondition.broadcast()
+        }
+    }
+
+    private func requestClose(_ id: String, boundary: JSONRPCResponseBoundary, timeout: Double) throws -> JSONRPCResponse {
+        // Host-driven projection keeps child display state available until the
+        // inbound dispatcher has processed every frame before the close receipt.
+        let request = try protocolClient.start(.closeSession(id: id), responseBoundary: boundary)
+        return try client.rpc.waitResponse(id: request, timeout: timeout)
+    }
+
+    private func finishCloseNotifications() {
+        drainInbound {
+            // A response without a following update still belongs ahead of
+            // close if the reader observed it before the close receipt.
+            if let pending = turnCondition.withLock({ promptBoundary }),
+               let response = pending.scope.observedResponse {
+                settlePrompt(requestID: response.id, promptID: pending.promptID, isHandoff: pending.isHandoff,
+                             result: .success(response))
+            }
+            stateLock.withLock { closeResponseBoundary = nil }
+        }
+    }
+
+    // The caller holds stateLock.
+    private func isBeforeCloseReceipt(_ receiveOrder: Int) -> Bool {
+        guard let boundary = closeResponseBoundary else { return false }
+        return boundary.observedResponse.map { receiveOrder < $0.receiveOrder } ?? true
+    }
+
+    private func releaseSharedSession(_ id: String, on host: ACPSharedHost, boundary: JSONRPCResponseBoundary) throws {
         guard host.isRunning, !client.isTransportEnding else { return try confirmEndedHost(host) }
         let response: JSONRPCResponse
         do {
-            response = try protocolClient.request(.closeSession(id: id), timeout: 5)
+            response = try requestClose(id, boundary: boundary, timeout: 5)
         } catch {
             guard client.isTransportEnding || !host.isRunning else { throw error }
             return try confirmEndedHost(host)
         }
-        if let error = response.error, error.code != ACPProtocol.ErrorCode.resourceNotFound {
+        do {
+            _ = try Self.sessionMutationReceipt(response)
+        } catch let error as JSONRPCError {
             if error.code == -32601 { host.markIncompatible() }
-            throw ACPEventMapper.failure(from: Self.toACPError(error))
+            throw ACPEventMapper.failure(from: error)
         }
-        try Self.requireSessionMutationResult(response)
         sharedSessionClosed = true
     }
 
@@ -1161,11 +1489,20 @@ final class ACPConnection: @unchecked Sendable {
         try host.confirmCleanup()
     }
 
-    static func requireSessionMutationResult(_ response: JSONRPCResponse) throws {
-        if response.error?.code == ACPProtocol.ErrorCode.resourceNotFound { return }
-        guard let result = response.resultRecord, result.keys.allSatisfy({ $0 == "_meta" }),
-              result["_meta"].map({ $0 is Record || $0 is NSNull }) ?? true else {
-            throw RuntimeFailure(.protocolError, String(localized: "ACP Agent 响应格式无效。", bundle: #bundle))
+    static func requireObjectReceipt(_ response: JSONRPCResponse) throws {
+        if let error = response.error { throw error }
+        guard response.resultRecord != nil else { throw invalidSuccessReceipt }
+    }
+
+    static var invalidSuccessReceipt: RuntimeFailure {
+        .init(.protocolError, String(localized: "ACP Agent 响应格式无效。", bundle: #bundle))
+    }
+
+    static func sessionMutationReceipt(_ response: JSONRPCResponse) throws -> ACPSessionMutationReceipt {
+        do {
+            return try ACPSessionMutationReceipt.decode(response)
+        } catch ACPClientError.invalidSessionMutationResult {
+            throw invalidSuccessReceipt
         }
     }
 
@@ -1178,13 +1515,16 @@ final class ACPConnection: @unchecked Sendable {
         }
         if first {
             broker.cancelAll(reason: .disconnected, send: false)
-            turnCondition.withLock {
-                activePromptID = nil
-                unconfirmedPromptID = nil
-                turnCondition.broadcast()
-            }
+            closeChildInteractions(send: false)
+            discardPromptState()
         }
-        let terminalsClean = clientServices.close()
+        let childTerminalsClean = closeChildTerminals()
+        let rootTerminalsClean = clientServices.close()
+        withInboundDispatch {
+            refreshEmbeddedTerminalOutput(force: true)
+            if first { invalidateChildControl() }
+        }
+        let terminalsClean = rootTerminalsClean && childTerminalsClean
         let confirmed = clean && terminalsClean && configuration.handoffCleanup?.isConfirmed != false
         let notification = stateLock.withLock { () -> (failure: Bool, disconnected: Bool) in
             let becameConfirmed = confirmed && !sharedDisconnectConfirmed
@@ -1204,6 +1544,21 @@ final class ACPConnection: @unchecked Sendable {
     func expirePendingInteractions() {
         do { try broker.expire() }
         catch { emit(.failure(ACPEventMapper.failure(String(describing: error)))) }
+        for child in childEndpoints { try? child.broker.expire() }
+        refreshEmbeddedTerminalOutput()
+    }
+
+    // The inbound dispatcher also serializes terminal-driven changes with tool frames.
+    private func refreshEmbeddedTerminalOutput(force: Bool = false) {
+        let now = ContinuousClock.now
+        guard force || lastTerminalProjection.duration(to: now) >= .milliseconds(100) else { return }
+        lastTerminalProjection = now
+        guard !mapperLock.withLock({ pendingReplaySessionID != nil }) else { return }
+        let root = mapperLock.withLock { mapper.refreshEmbeddedTerminals() }
+        if !root.isEmpty { emit(.backgroundOutput(root)) }
+        for id in childrenInAnnouncementOrder {
+            if childEndpoint(id)?.refreshEmbeddedTerminals() == true { publishChild(id) }
+        }
     }
 
     // MARK: - Inbound Pump & Dispatch
@@ -1216,14 +1571,16 @@ final class ACPConnection: @unchecked Sendable {
         while !stateLock.withLock({ disposed }) {
             // A prompt reply or approval action can dispatch while the transport is idle.
             client.rpc.waitForInboundActivity(timeout: 0.02)
-            let observation: (messages: [JSONRPCInboundMessage], ended: Bool, failure: String?) = inboundDispatchLock.withLock {
+            let observation: (ended: Bool, failed: Bool) = inboundDispatchLock.withLock {
                 expirePendingInteractions()
                 let batch = client.rpc.drainInbound()
                 handleInboundMessages(batch.messages)
-                return batch
+                if batch.ended || batch.failure != nil { return (true, batch.failure != nil) }
+                guard !client.isRunning else { return (false, false) }
+                return (true, client.dispatchFinalInbound(handleInboundMessages))
             }
 
-            if observation.ended || observation.failure != nil || !client.isRunning {
+            if observation.ended {
                 let canUseTerminal = authentication.methods.contains { $0.kind == .terminal }
                 let shouldNotify = stateLock.withLock { () -> Bool? in
                     guard !closing, !disposed else { return nil }
@@ -1243,16 +1600,19 @@ final class ACPConnection: @unchecked Sendable {
                     agentClean = !client.isRunning
                 }
                 broker.cancelAll(reason: .disconnected, send: false)
-                let terminalsClean = clientServices.close()
-                let clean = agentClean && terminalsClean && configuration.handoffCleanup?.isConfirmed != false
-                turnCondition.withLock {
-                    activePromptID = nil
-                    unconfirmedPromptID = nil
-                    turnCondition.broadcast()
+                closeChildInteractions(send: false)
+                let childTerminalsClean = closeChildTerminals()
+                let rootTerminalsClean = clientServices.close()
+                withInboundDispatch {
+                    refreshEmbeddedTerminalOutput(force: true)
+                    invalidateChildControl()
                 }
+                let terminalsClean = rootTerminalsClean && childTerminalsClean
+                let clean = agentClean && terminalsClean && configuration.handoffCleanup?.isConfirmed != false
+                discardPromptState()
                 if shouldNotify {
                     emit(.failure(.init(
-                        observation.failure == nil ? .connection : .protocolError,
+                        observation.failed ? .protocolError : .connection,
                         clean
                             ? String(localized: "ACP 运行时连接已中断，受管进程已清理。不会自动重发任务。", bundle: #bundle)
                             : String(localized: "ACP 运行时连接已中断，进程清理尚未确认。", bundle: #bundle)
@@ -1266,9 +1626,23 @@ final class ACPConnection: @unchecked Sendable {
 
     func handleInboundMessages(_ messages: [JSONRPCInboundMessage]) {
         for message in messages {
+            if let pending = turnCondition.withLock({ promptBoundary }),
+               let response = pending.scope.observedResponse, response.receiveOrder < message.receiveOrder {
+                settlePrompt(requestID: response.id, promptID: pending.promptID, isHandoff: pending.isHandoff,
+                             result: .success(response))
+            }
+            if let response = mapperLock.withLock({ pendingReplayBoundary })?.observedResponse,
+               message.receiveOrder > response.receiveOrder {
+                finishReplay(response: response)
+            }
             switch message {
             case .notification(let notification):
-                handleNotification(notification)
+                if sharedHost == nil, dedicatedOpeningRouter.isOpeningNewSession(for: instanceID),
+                   notification.method == ACPProtocol.Method.sessionUpdate {
+                    _ = dedicatedOpeningRouter.route(message)
+                } else {
+                    handleNotification(notification)
+                }
             case .request(let request):
                 handleAgentRequest(request)
             }
@@ -1278,36 +1652,103 @@ final class ACPConnection: @unchecked Sendable {
     private func handleNotification(_ notification: JSONRPCNotification) {
         switch notification.method {
         case ACPProtocol.Method.cancelRequest:
-            if let id = JSONRPCID(jsonValue: notification.params["requestId"]) {
-                broker.cancel(id)
-                clientServices.cancel(id)
-            }
             return
         case ACPProtocol.Method.elicitationComplete:
-            if let id = notification.params["elicitationId"] as? String { broker.completeElicitation(id) }
+            elicitationCompletions.complete(notification)
             return
         default: break
         }
-        guard notification.method == ACPProtocol.Method.sessionUpdate,
+        guard stateLock.withLock({
+                  !disposed && !recoveringSessionFailed
+                      && ((!closing && !sharedCloseRequested) || isBeforeCloseReceipt(notification.receiveOrder))
+              }),
+              notification.method == ACPProtocol.Method.sessionUpdate,
+              let targetSessionID = notification.params["sessionId"] as? String,
               let update = notification.params["update"] as? Record else {
             return
         }
 
-        let targetSessionID = notification.params["sessionId"] as? String
         let activeID = stateLock.withLock { sessionID }
-        let replayID = mapperLock.withLock { pendingReplaySessionID }
-        if let targetSessionID, !targetSessionID.isEmpty {
-            let expected = replayID ?? activeID
-            if let expected, !expected.isEmpty, !targetSessionID.utf8.elementsEqual(expected.utf8) {
+        let replay = mapperLock.withLock { (pendingReplaySessionID, mapper.replayingHistory) }
+        guard let rootID = replay.0 ?? activeID else { return }
+        let isRoot = targetSessionID.utf8.elementsEqual(rootID.utf8)
+        let child = isRoot ? nil : childEndpoint(targetSessionID)
+        guard isRoot || child != nil else { return }
+        if update["sessionUpdate"] as? String == "subagent_update" {
+            handleSubagentAnnouncement(notification, update: update, parentID: targetSessionID,
+                                       historical: replay.1, duringRecovery: replay.0 != nil)
+            return
+        }
+        if let child {
+            if replay.0 != nil, !replay.1, update["sessionUpdate"] as? String == "notice" {
+                mapperLock.withLock { recoveryControls.stageResumeUpdate(notification) }
                 return
             }
+            if !replay.1 {
+                child.broker.receiveToolUpdate(update, sessionID: targetSessionID)
+            }
+            child.update(update, historical: replay.1, sessionInfo: ACPSessionInfoUpdate(notification),
+                         knowsSession: protocolClient.knowsToolReference)
+            if !replay.1, update["sessionUpdate"] as? String == "notice", let notice = ACPNotice(update) {
+                let label = protocolClient.subagentForDisplay(targetSessionID, belongingTo: rootID)?.title ?? targetSessionID
+                emit(.liveNotice(.init(severity: notice.severity, title: label + " · " + notice.title, detail: notice.description)))
+            }
+            if replay.0 == nil { publishChild(targetSessionID) }
+            return
+        }
+
+        if let sessionInfo = ACPSessionInfoUpdate(notification) {
+            let info = ACPJSON.sessionInfoUpdate(sessionInfo)
+            guard info.hasChanges else { return }
+            if replay.0 != nil {
+                mapperLock.withLock {
+                    if recoveryControls.sessionInfo == nil {
+                        recoveryControls.sessionInfo = info
+                    } else {
+                        recoveryControls.sessionInfo?.merge(info)
+                    }
+                }
+            } else {
+                emit(.sessionInfoUpdated(info))
+            }
+            return
+        }
+
+        if let mode = ACPCurrentModeUpdate(update) {
+            if replay.0 != nil {
+                mapperLock.withLock { recoveryControls.mode = (mode.currentModeID, notification.receiveOrder) }
+            } else if stateLock.withLock({
+                replaceLegacyMode(mode.currentModeID, receiveOrder: notification.receiveOrder)
+            }) {
+                emit(.sessionUpdated(sessionSnapshot()))
+            }
+            return
+        }
+        if let update = ACPAvailableCommandsUpdate(update) {
+            let commands = update.availableCommands.map {
+                RuntimeSlashCommand(name: $0.name, description: $0.description, inputHint: $0.inputHint)
+            }
+            if replay.0 != nil {
+                mapperLock.withLock { recoveryControls.commands = commands }
+            } else {
+                emit(.availableCommandsUpdated(commands))
+            }
+            return
+        }
+
+        // Buffer live root output until resume succeeds. Recovery controls and child scopes
+        // are already staged separately above or in the mapper.
+        if replay.0 != nil, !replay.1, update["sessionUpdate"] as? String != "config_option_update" {
+            mapperLock.withLock { recoveryControls.stageResumeUpdate(notification) }
+            return
         }
 
         let mapped: (events: [AgentEvent], metadata: ACPEventMapper.MetadataUpdate, replaying: Bool) = mapperLock.withLock {
-            let result = mapper.mapSessionUpdate(update)
+            let result = mapper.mapSessionUpdate(update, knowsSession: protocolClient.knowsToolReference,
+                                                 embeddedTerminal: clientServices.embeddedTerminal)
             return (result.events, result.metadata, mapper.replayingHistory)
         }
-        if !mapped.replaying, let activeID, targetSessionID?.utf8.elementsEqual(activeID.utf8) == true {
+        if !mapped.replaying, let activeID, targetSessionID.utf8.elementsEqual(activeID.utf8) {
             // Output from the active prompt proves receipt. Configuration and usage
             // notifications can arrive outside a prompt and do not prove receipt.
             let kind = update["sessionUpdate"] as? String
@@ -1320,22 +1761,28 @@ final class ACPConnection: @unchecked Sendable {
             broker.receiveToolUpdate(update, sessionID: activeID)
         }
 
-        var sessionChanged = false
-        if let modeID = mapped.metadata.currentModeID {
-            updateConfiguration { reportMode(modeID, receiveOrder: notification.receiveOrder) }
-            sessionChanged = true
-        }
-        if let configOptions = mapped.metadata.configOptions {
-            updateConfiguration { replaceConfigOptions(configOptions, receiveOrder: notification.receiveOrder) }
-            sessionChanged = true
+        let configOptions = mapped.metadata.configOptions
+        if let configOptions {
+            if replay.0 != nil {
+                mapperLock.withLock { recoveryControls.configuration = (configOptions, notification.receiveOrder) }
+            } else {
+                stateLock.withLock { replaceConfigOptions(configOptions, receiveOrder: notification.receiveOrder) }
+            }
         }
 
+        let background = !mapped.replaying && turnCondition.withLock { activePromptID == nil }
         for event in mapped.events {
-            emit(event)
+            switch event {
+            case .assistantStarted, .assistantCompleted, .textDelta, .assistantImage, .assistantAudio,
+                 .assistantResource, .tool, .thought, .contextCompaction, .sessionMessage:
+                if background { emit(.backgroundOutput([event])) } else { emit(event) }
+            default:
+                emit(event)
+            }
         }
 
         if !mapped.replaying {
-            if sessionChanged && activeID != nil {
+            if configOptions != nil && activeID != nil && replay.0 == nil {
                 emit(.sessionUpdated(sessionSnapshot()))
             }
             if mapped.metadata.usage != nil && activeID != nil {
@@ -1344,9 +1791,207 @@ final class ACPConnection: @unchecked Sendable {
         }
     }
 
+    private var childEndpoints: [ACPSubagentEndpoint] { stateLock.withLock { Array(children.values) } }
+
+    private func childEndpoint(_ id: String) -> ACPSubagentEndpoint? { stateLock.withLock { children[Data(id.utf8)] } }
+
+    private func closeChildInteractions(send: Bool) {
+        for child in childEndpoints {
+            child.broker.pause()
+            child.broker.cancelAll(reason: .disconnected, send: send)
+        }
+    }
+
+    private func discardRecoveredChildren() {
+        let recovered = stateLock.withLock {
+            let endpoints = Array(children.values)
+            childCleanupPending.append(contentsOf: endpoints)
+            children.removeAll()
+            childrenInAnnouncementOrder.removeAll()
+            return endpoints
+        }
+        for child in recovered {
+            child.broker.pause()
+            child.broker.cancelAll(reason: .disconnected, send: client.isRunning)
+            if child.services.close() {
+                stateLock.withLock { childCleanupPending.removeAll { $0 === child } }
+            }
+        }
+    }
+
+    private func closeChildTerminals() -> Bool {
+        let endpoints = stateLock.withLock { Array(children.values) + childCleanupPending }
+        return endpoints.map { $0.services.close() }.allSatisfy { $0 }
+    }
+
+    private func invalidateChildControl() {
+        let rootID = stateLock.withLock {
+            defer { ownedRootSessionID = nil }
+            return ownedRootSessionID
+        }
+        if let rootID { protocolClient.detachRootSession(rootID) }
+    }
+
+    private func handleSubagentAnnouncement(_ notification: JSONRPCNotification, update raw: Record,
+                                            parentID: String, historical: Bool, duringRecovery: Bool) {
+        guard let update = ACPSubagentUpdate(raw),
+              let announced = protocolClient.observeReceivedSubagent(notification, historical: historical),
+              sharedHost?.bindChild(announced.id, parentID: parentID, endpoint: self) != false else { return }
+        let key = Data(announced.id.utf8)
+        let child = stateLock.withLock {
+            if let child = children[key] { return child }
+            let child = ACPSubagentEndpoint(id: announced.id, instanceID: instanceID, client: protocolClient,
+                                            configuration: configuration,
+                                            permissions: clientServices.advertisedPermissions, sink: sink, restoring: duringRecovery,
+                                            elicitationCompletions: elicitationCompletions)
+            children[key] = child
+            childrenInAnnouncementOrder.append(announced.id)
+            return child
+        }
+        child.updateDirectories(update, historical: historical)
+        if !historical, case .replace(let state) = update.state, state.record["state"] as? String == "idle" {
+            child.finishThought()
+            if state.record["stopReason"] as? String == "cancelled" {
+                child.confirmCancellationFromAgent()
+            }
+        }
+        if mapperLock.withLock({ pendingReplaySessionID == nil }) {
+            refreshChildDirectoryScopes()
+            for id in childrenInAnnouncementOrder { publishChild(id) }
+        }
+    }
+
+    private func refreshChildDirectoryScopes() {
+        let scopes = resolvedChildDirectoryScopes()
+        for id in childrenInAnnouncementOrder {
+            childEndpoint(id)?.applyDirectoryScope(scopes[Data(id.utf8)])
+        }
+    }
+
+    private func resolvedChildDirectoryScopes() -> [Data: ACPDirectoryScope] {
+        guard let rootID = stateLock.withLock({ sessionID }) else { return [:] }
+        let rootScope = clientServices.rootScope
+        // Announcements are parent-first. Resolve the two declarations independently
+        // so a child that declares its own directories can ignore an unknown ancestor.
+        var cwdBySession: [Data: ACPProjectFiles] = [Data(rootID.utf8): rootScope.cwd]
+        var extrasBySession: [Data: [ACPProjectFiles]] = [Data(rootID.utf8): rootScope.additional]
+        var scopes: [Data: ACPDirectoryScope] = [:]
+        for id in childrenInAnnouncementOrder {
+            guard let child = protocolClient.subagent(id, belongingTo: rootID),
+                  let endpoint = childEndpoint(id) else { continue }
+            let parent = Data(child.parentID.utf8)
+            switch endpoint.cwd {
+            case .unconfirmed: break
+            case .inherit: cwdBySession[Data(id.utf8)] = cwdBySession[parent]
+            case .confirmed(let cwd): cwdBySession[Data(id.utf8)] = cwd
+            }
+            switch endpoint.additionalDirectories {
+            case .unconfirmed: break
+            case .inherit: extrasBySession[Data(id.utf8)] = extrasBySession[parent]
+            case .confirmed(let extras): extrasBySession[Data(id.utf8)] = extras
+            }
+            let key = Data(id.utf8)
+            if let cwd = cwdBySession[key], let extras = extrasBySession[key] {
+                scopes[key] = .init(cwd: cwd, additional: extras)
+            }
+        }
+        return scopes
+    }
+
+    private func publishChild(_ id: String) {
+        guard let root = stateLock.withLock({ sessionID }),
+              let child = protocolClient.subagentForDisplay(id, belongingTo: root),
+              let endpoint = childEndpoint(id) else { return }
+        emit(.subagentUpdated(endpoint.snapshot(child, workingDirectory: endpoint.directoryScope?.cwd.declaredRoot)))
+    }
+
+    func stopSubagent(_ id: String) throws {
+        try drainInbound {
+            guard let root = stateLock.withLock({ closing || sharedCloseRequested || disposed || connectionEnded ? nil : sessionID }),
+                  protocolClient.subagent(id, belongingTo: root)?.canCancel == true,
+                  let child = childEndpoint(id) else {
+                throw RuntimeFailure(.setup, String(localized: "此子会话当前无法停止。", bundle: #bundle))
+            }
+            try protocolClient.cancelPrompt(sessionID: id)
+            // Request cancellation is local. The Agent still owns the tool
+            // outcomes until it reports the child as idle and cancelled.
+            child.broker.cancelAll()
+        }
+    }
+
+    private func handleChildRequest(_ request: JSONRPCRequest, scope: ACPSubagentEndpoint, sessionID: String) {
+        guard let root = stateLock.withLock({ self.sessionID }),
+              protocolClient.subagent(sessionID, belongingTo: root) != nil else {
+            try? protocolClient.rejectUnhandled(request)
+            return
+        }
+        do {
+            switch request.clientMethod {
+            case .requestPermission:
+                guard let directory = scope.services.confirmedPermissionDirectory() else {
+                    try protocolClient.respond(to: request, errorCode: -32001,
+                                                     message: "Subagent working directory is unconfirmed or outside the workspace")
+                    return
+                }
+                try scope.broker.accept(request, workingDirectory: directory)
+            case .elicit:
+                handleElicitation(request, broker: scope.broker)
+            case .readTextFile:
+                // Resume announcements describe current directories. Apply their scope to this
+                // read without publishing child state or enabling side effects before the receipt.
+                let resuming = mapperLock.withLock { pendingReplaySessionID != nil && !mapper.replayingHistory }
+                let readScope = resuming ? resolvedChildDirectoryScopes()[Data(sessionID.utf8)] : nil
+                scope.services.handle(request, sessionID: sessionID, broker: scope.broker, recoveryReadScope: readScope)
+            default:
+                scope.services.handle(request, sessionID: sessionID, broker: scope.broker)
+            }
+        } catch {
+            // Reverse requests belong to the child even when their payload cannot be presented.
+            try? protocolClient.rejectUnhandled(request)
+        }
+    }
+
+    private func handleElicitation(_ request: JSONRPCRequest, broker: ACPInteractionBroker) {
+        do {
+            guard let message = request.params["message"] as? String,
+                  message.utf8.count <= ACPInteractionBroker.maximumMessageBytes,
+                  let elicitation = try ACPElicitation(request.params) else {
+                throw ACPClientError.invalidParameters("Invalid ACP elicitation")
+            }
+            let name = initializeResult.agentInfo?.displayName ?? defaultProvider
+            try broker.acceptElicitation(request, elicitation: elicitation, agentName: name,
+                                         message: message, parentID: request.parentRequestID,
+                                         parentIsPending: client.rpc.hasPendingRequest)
+        } catch ACPElicitation.PresentationError.unsupportedRequiredField {
+            try? protocolClient.rejectUnhandled(request)
+        } catch ACPClientError.invalidParameters(let message) {
+            try? protocolClient.respond(to: request, errorCode: ACPProtocol.ErrorCode.invalidParams, message: message)
+        } catch {
+            // A failed transport write must not be attempted a second time.
+        }
+    }
+
     private func handleAgentRequest(_ request: JSONRPCRequest) {
-        if sharedHost != nil, stateLock.withLock({ closing || disposed || connectionEnded }) {
-            try? client.rpc.sendErrorResponse(id: request.id, code: ACPProtocol.ErrorCode.resourceNotFound, message: "Session is closing")
+        guard let managed = request.managed, !managed.isCancelled else { return }
+        if sharedHost == nil, request.clientMethod == .elicit,
+           (try? protocolClient.rejectInvalidElicitation(request)) != false { return }
+        if request.clientMethod == nil {
+            try? protocolClient.rejectUnhandled(request)
+            return
+        }
+        if stateLock.withLock({
+            if closing || sharedCloseRequested || disposed || connectionEnded { return true }
+            guard recoveringSessionFailed else { return false }
+            // Recovery has closed the session scope. Its authentication retry can still
+            // receive Elicitation tied to a pending authenticate on this endpoint.
+            guard request.clientMethod == .elicit, let id = request.parentRequestID else { return true }
+            return !pendingAuthenticationIDs.contains(id)
+        }) {
+            try? protocolClient.respond(to: request, errorCode: ACPProtocol.ErrorCode.resourceNotFound, message: "Session is closing")
+            return
+        }
+        if let id = request.sessionID, let child = childEndpoint(id) {
+            handleChildRequest(request, scope: child, sessionID: id)
             return
         }
         switch request.clientMethod {
@@ -1355,29 +2000,29 @@ final class ACPConnection: @unchecked Sendable {
             let parentID = request.parentRequestID
             let validScope: Bool
             if let requestSession {
-                validScope = parentID == nil && requestSession == stateLock.withLock { sessionID }
+                validScope = stateLock.withLock { sessionID.map { $0.utf8.elementsEqual(requestSession.utf8) } == true }
             } else {
                 validScope = parentID.map(client.rpc.hasPendingRequest) ?? false
             }
-            guard validScope, let message = request.params["message"] as? String,
-                  message.utf8.count <= ACPInteractionBroker.maximumMessageBytes,
-                  let elicitation = ACPElicitation(request.params) else {
-                try? client.rpc.sendErrorResponse(id: request.id, code: ACPProtocol.ErrorCode.invalidParams,
-                                              message: "Invalid ACP elicitation")
+            guard validScope else {
+                try? protocolClient.respond(to: request, errorCode: ACPProtocol.ErrorCode.resourceNotFound,
+                                                 message: "Unknown session or request")
                 return
             }
-            try? broker.acceptElicitation(request, elicitation: elicitation, message: message, parentID: parentID)
+            handleElicitation(request, broker: broker)
         case .requestPermission:
             guard let id = request.sessionID,
                   let activeID = stateLock.withLock({ sessionID }),
                   id.utf8.elementsEqual(activeID.utf8) else {
-                try? client.rpc.sendErrorResponse(id: request.id, code: ACPProtocol.ErrorCode.resourceNotFound,
+                try? protocolClient.respond(to: request, errorCode: ACPProtocol.ErrorCode.resourceNotFound,
                                               message: "Unknown session")
                 return
             }
             do {
                 try broker.accept(request, workingDirectory: configuration.workspace.path)
                 if let promptID = takeUnconfirmedPrompt() { emit(.promptConfirmed(promptID)) }
+            } catch is CancellationError {
+                return
             } catch {
                 emit(.failure((error as? RuntimeFailure) ?? ACPEventMapper.failure(String(describing: error))))
                 if sharedHost == nil { client.crash() }
@@ -1385,9 +2030,5 @@ final class ACPConnection: @unchecked Sendable {
         default:
             clientServices.handle(request, sessionID: stateLock.withLock { sessionID }, broker: broker)
         }
-    }
-
-    static func toACPError(_ error: JSONRPCError) -> ACPJSONRPCError {
-        ACPJSONRPCError(rpcError: error)
     }
 }

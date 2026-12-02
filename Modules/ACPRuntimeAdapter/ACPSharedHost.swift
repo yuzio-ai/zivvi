@@ -17,10 +17,12 @@ final class ACPSharedHost: @unchecked Sendable {
     private var router = ACPSessionRouter<UUID>()
     private var ended = false
     private var retiring = false
+    private var keepsExistingSessions = false
     private var acceptsNewControls = true
     private var unknownCreation: UUID?
     private var pendingCleanup: [UUID: ACPConnection] = [:]
     private var admitsNewWork = true
+    private var admitsSessionOpen = true
     private var admittedControls = Set<ObjectIdentifier>()
     private var incompatible = false
 
@@ -66,6 +68,7 @@ final class ACPSharedHost: @unchecked Sendable {
             if endpoint.isControl {
                 _ = admissionLock.withLock { admittedControls.remove(ObjectIdentifier(endpoint)) }
             }
+            releaseRequestScopedURLs(for: endpoint)
             endpoints.removeValue(forKey: endpoint.instanceID)
             pendingCleanup.removeValue(forKey: endpoint.instanceID)
             for id in router.detach(endpoint.instanceID) {
@@ -75,18 +78,27 @@ final class ACPSharedHost: @unchecked Sendable {
         onChange(id)
     }
 
-    func retire() { revokeControls(retiringHost: true) }
+    func retire(keepExistingSessions: Bool = false) {
+        revokeControls(retiringHost: true, keepExistingSessions: keepExistingSessions)
+    }
 
-    func revokeControls(retiringHost: Bool = false) {
+    func revokeControls(retiringHost: Bool = false, keepExistingSessions: Bool = false) {
         let controls = lock.withLock { () -> [ACPConnection] in
-            if retiringHost { retiring = true }
+            if retiringHost {
+                retiring = true
+                keepsExistingSessions = keepExistingSessions
+            }
             acceptsNewControls = false
             admissionLock.withLock {
-                if retiringHost { admitsNewWork = false }
+                if retiringHost {
+                    admitsNewWork = keepExistingSessions
+                    admitsSessionOpen = false
+                }
                 admittedControls.removeAll()
             }
             let controls = endpoints.values.filter(\.isControl)
             for control in controls {
+                releaseRequestScopedURLs(for: control)
                 endpoints.removeValue(forKey: control.instanceID)
                 for id in router.detach(control.instanceID) {
                     root.client.rpc.cancelPendingRequest(id, error: unavailable())
@@ -104,14 +116,21 @@ final class ACPSharedHost: @unchecked Sendable {
         }
     }
 
+    private func releaseRequestScopedURLs(for endpoint: ACPConnection) {
+        if endpoint.isControl { endpoint.broker.releaseURLCompletions() }
+        root.client.rpc.detachRequestScopedURLs(owner: endpoint.broker.completionOwner)
+    }
+
     // The transport attempts only the first nonblocking write under this lock.
     func admitRequest(_ write: () throws -> Void) throws {
         try admitLinkedWrite(write, control: nil)
     }
 
-    private func admitLinkedWrite(_ write: () throws -> Void, control: ACPConnection?) throws {
+    private func admitLinkedWrite(
+        _ write: () throws -> Void, control: ACPConnection?, requiresOpenAdmission: Bool = false
+    ) throws {
         try admissionLock.withLock {
-            guard admitsNewWork else { throw retiredFailure() }
+            guard admitsNewWork, !requiresOpenAdmission || admitsSessionOpen else { throw retiredFailure() }
             if let control, !admittedControls.contains(ObjectIdentifier(control)) { throw unavailable() }
             try write()
         }
@@ -157,6 +176,9 @@ final class ACPSharedHost: @unchecked Sendable {
             guard !ended, endpoints[endpoint.instanceID] === endpoint else { throw unavailable() }
             let early: [JSONRPCNotification]
             do {
+                guard root.protocolClient.bindRootSession(sessionID) else {
+                    throw ACPSessionRouter<UUID>.BindingFailure.sessionAlreadyInUse
+                }
                 early = try router.bind(endpoint.instanceID, sessionID: sessionID, newlyCreated: newlyCreated)
             } catch {
                 if newlyCreated { markIncompatible() }
@@ -166,22 +188,32 @@ final class ACPSharedHost: @unchecked Sendable {
         }
     }
 
+    func bindChild(_ id: String, parentID: String, endpoint: ACPConnection) -> Bool {
+        lock.withLock { router.bindChild(id, parentID: parentID, owner: endpoint.instanceID) }
+    }
+
     func sendLinkedRequest(from endpoint: ACPConnection, call: ACPCall,
-                           writeGate: ACPWriteGate?) throws -> JSONRPCID {
+                           writeGate: ACPWriteGate?, responseBoundary: JSONRPCResponseBoundary?,
+                           register: ((JSONRPCID) throws -> Void)? = nil) throws -> JSONRPCID {
         let control = endpoint.isControl ? endpoint : nil
+        let openingSession = switch call.method {
+        case ACPProtocol.Method.sessionNew, ACPProtocol.Method.sessionLoad, ACPProtocol.Method.sessionResume: true
+        default: false
+        }
         var registered: JSONRPCID?
         do {
             return try root.protocolClient.start(call, writeGate: { write in
                 try self.admitLinkedWrite({
                     if let writeGate { try writeGate(write) }
                     else { try write() }
-                }, control: control)
-            }) { [self] id in
+                }, control: control, requiresOpenAdmission: openingSession)
+            }, responseBoundary: responseBoundary) { [self] id in
                 try lock.withLock {
-                    guard !retiring else { throw retiredFailure() }
+                    guard !retiring || (keepsExistingSessions && !openingSession && control == nil) else { throw retiredFailure() }
                     guard !ended, endpoints[endpoint.instanceID] === endpoint else { throw unavailable() }
                     router.link(id, owner: endpoint.instanceID)
                     registered = id
+                    try register?(id)
                 }
             }
         } catch {
@@ -207,10 +239,10 @@ final class ACPSharedHost: @unchecked Sendable {
         try lock.withLock(body)
     }
 
-    func drainInbound<T>(then finishReplay: () -> T) -> T {
-        withInboundDispatch {
+    func drainInbound<T>(then finishReplay: () throws -> T) rethrows -> T {
+        try withInboundDispatch {
             route(root.client.rpc.drainInbound().messages)
-            return finishReplay()
+            return try finishReplay()
         }
     }
 
@@ -220,16 +252,20 @@ final class ACPSharedHost: @unchecked Sendable {
 
     func shutdown(force: Bool) throws {
         try shutdownLock.withLock {
+            let failed = lock.withLock {
+                guard !force, !ended, !root.client.isRunning || root.client.isTransportEnding else { return false }
+                return root.client.dispatchFinalInbound(route)
+            }
             retire()
             if force, root.client.isRunning { root.client.crash() }
             do {
                 try root.client.close(timeout: force ? 2 : 5)
                 try confirmCleanup()
             } catch {
-                finish(clean: false, failed: false)
+                finish(clean: false, failed: failed)
                 throw ACPStartupCleanupPending(process: root.client).failure
             }
-            guard finish(clean: true, failed: false) else {
+            guard finish(clean: true, failed: failed) else {
                 throw RuntimeFailure(.supervision, String(localized: "终端进程清理未确认。", bundle: #bundle))
             }
         }
@@ -242,12 +278,12 @@ final class ACPSharedHost: @unchecked Sendable {
                 guard !ended else { return nil }
                 let batch = root.client.rpc.drainInbound()
                 route(batch.messages)
-                let didEnd = batch.ended || !root.client.isRunning
-                let failed = batch.failure != nil
-                if !didEnd, !failed {
-                    for endpoint in endpoints.values { endpoint.expirePendingInteractions() }
+                if batch.ended || batch.failure != nil { return (true, batch.failure != nil) }
+                if !root.client.isRunning {
+                    return (true, root.client.dispatchFinalInbound(route))
                 }
-                return (didEnd, failed)
+                for endpoint in endpoints.values { endpoint.expirePendingInteractions() }
+                return (false, false)
             }
             guard let observation else { return }
             if observation.ended || observation.failed {
@@ -288,17 +324,37 @@ final class ACPSharedHost: @unchecked Sendable {
 
     private func route(_ messages: [JSONRPCInboundMessage]) {
         for message in messages {
+            if case .request(let request) = message, request.managed?.isCancelled == true { continue }
+            if case .notification(let notification) = message, notification.method == ACPProtocol.Method.cancelRequest { continue }
+            if case .notification(let notification) = message, notification.method == ACPProtocol.Method.elicitationComplete {
+                let owner = notification.requestScopedElicitationOwner
+                if let owner, !endpoints.values.contains(where: { $0.broker.completionOwner == owner }) { continue }
+                root.elicitationCompletions.complete(notification, broker: owner)
+                continue
+            }
+            if case .request(let request) = message, request.clientMethod == .elicit,
+               (try? root.protocolClient.rejectInvalidElicitation(request)) != false { continue }
+            if case .request(let request) = message, request.clientMethod == nil {
+                try? root.protocolClient.rejectUnhandled(request)
+                continue
+            }
             let destination = router.route(message) { id in
                 endpoints.values.first { $0.ownsPromptRequest(id) }?.instanceID
             }
             switch destination {
             case .owner(let id):
-                endpoints[id]?.handleInboundMessages([message])
+                guard let endpoint = endpoints[id] else { continue }
+                if case .request(let request) = message, request.clientMethod == .elicit {
+                    request.managed?.associateRequestScopedURL(with: endpoint.broker.completionOwner)
+                }
+                endpoint.handleInboundMessages([message])
             case .broadcast:
                 for endpoint in endpoints.values { endpoint.handleInboundMessages([message]) }
-            case .unknownRequest(let id):
-                try? root.client.rpc.sendErrorResponse(id: id, code: ACPProtocol.ErrorCode.resourceNotFound,
-                                                      message: "Unknown session or request")
+            case .unknownRequest:
+                if case .request(let request) = message {
+                    try? root.protocolClient.respond(to: request, errorCode: ACPProtocol.ErrorCode.resourceNotFound,
+                                                     message: "Unknown session or request")
+                }
             case .ignore:
                 break
             }

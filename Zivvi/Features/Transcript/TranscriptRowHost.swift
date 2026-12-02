@@ -77,7 +77,7 @@ struct TranscriptHost: View {
     var markdownStore: TranscriptMarkdownStore? = nil
     let toolExpansion: ToolCallExpansion
     var onOpenFile: ((URL) -> Void)? = nil
-    var onOpenToolDiff: ((TranscriptItem) -> Void)? = nil
+    var onOpenToolDiff: ((TranscriptItem, String?) -> Void)? = nil
     var onOpenHandoffFile: HandoffFileOpener? = nil
     let onEditUserMessage: ((TranscriptItem) -> Void)?
     var onPreviewImage: ((ImagePreviewSelection) -> Void)? = nil

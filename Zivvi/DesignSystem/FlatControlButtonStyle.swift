@@ -2,7 +2,7 @@ import SwiftUI
 
 struct FlatControlButtonStyle: ButtonStyle {
     enum Treatment {
-        case quiet, outlined, prominent
+        case quiet, outlined, prominent, brandProminent
     }
 
     var treatment: Treatment = .quiet
@@ -23,7 +23,9 @@ struct FlatControlButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius)
-        let fill: Color = if showsPressedBackground && isEnabled && configuration.isPressed {
+        let fill: Color = if treatment == .brandProminent {
+            ZivviTheme.brandYellow
+        } else if showsPressedBackground && isEnabled && configuration.isPressed {
             ZivviTheme.pressed
         } else if isOpen {
             ZivviTheme.selected
@@ -39,11 +41,13 @@ struct FlatControlButtonStyle: ButtonStyle {
             .clear
         }
         let outline: Color = switch treatment {
-        case .quiet: .clear
+        case .quiet, .brandProminent: .clear
         case .outlined: ZivviTheme.border
         case .prominent: ZivviTheme.selectionBorder
         }
-        let foreground: Color = if treatment == .prominent {
+        let foreground: Color = if treatment == .brandProminent {
+            ZivviTheme.brandBadgeText
+        } else if treatment == .prominent {
             ZivviTheme.accentText
         } else if configuration.role == .destructive {
             ZivviTheme.errorText
@@ -59,6 +63,13 @@ struct FlatControlButtonStyle: ButtonStyle {
             .padding(.vertical, inset && height == nil ? 5 : 0)
             .frame(minWidth: minimumWidth)
             .frame(height: height)
+            .background {
+                if treatment == .brandProminent && isEnabled {
+                    let isPressed = showsPressedBackground && configuration.isPressed
+                    let isHovering = showsHoverBackground && isHovered
+                    shape.fill(ZivviTheme.brandBadgeText.opacity(isPressed ? 0.14 : isHovering ? 0.07 : 0))
+                }
+            }
             .background(fill, in: shape)
             .overlay {
                 shape.strokeBorder(isEnabled && hasKeyboardFocus ? ZivviTheme.focusBorder : outlineColor ?? outline,

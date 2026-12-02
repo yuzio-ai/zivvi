@@ -25,7 +25,7 @@ struct ImagePreviewSelection: Identifiable, Equatable, Sendable {
 
     @MainActor var isCurrent: Bool {
         guard let toolResult, case .embedded(let data, _) = source else { return true }
-        return toolResult.current?.tool?.outputImage == data
+        return toolResult.current?.tool?.outputImages.contains(data) == true
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {

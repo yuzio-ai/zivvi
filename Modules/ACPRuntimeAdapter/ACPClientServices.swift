@@ -3,30 +3,64 @@ import Foundation
 import AgentRuntimeCore
 import ProcessSupervision
 
+struct ACPDirectoryScope: Equatable, Sendable {
+    let cwd: ACPProjectFiles
+    let additional: [ACPProjectFiles]
+
+    var roots: [ACPProjectFiles] { [cwd] + additional }
+}
+
 final class ACPClientServices: @unchecked Sendable {
-    private let client: JSONRPCProcess
+    private let client: ACPClient
     private let configuration: ACPConfiguration
-    private let files: ACPProjectFiles
+    private let files: [ACPProjectFiles]
     let advertisedPermissions: RuntimeACPClientPermissions
     private let lock = NSLock()
-    private var terminals: [String: ACPClientTerminal] = [:]
-    private var writes: [JSONRPCID: (path: String, content: String)] = [:]
-    private var waiting: [JSONRPCID: UUID] = [:]
+    private var terminals: [Data: ACPClientTerminal] = [:]
+    private var releasedTerminals: [Data: ACPClientTerminal] = [:]
+    private var releasedTerminalOrder: [Data] = []
+    private var waiting: [UUID: JSONRPCRequest] = [:]
     private var closed = false
+    private var closeDeadline: Date?
+    private let isSubagent: Bool
+    private var subagentScope: ACPDirectoryScope?
 
-    init(client: JSONRPCProcess, configuration: ACPConfiguration,
-         advertisedPermissions: RuntimeACPClientPermissions? = nil) {
+    var rootScope: ACPDirectoryScope { .init(cwd: files[0], additional: Array(files.dropFirst())) }
+
+    init(client: ACPClient, configuration: ACPConfiguration,
+         advertisedPermissions: RuntimeACPClientPermissions? = nil, isSubagent: Bool = false) {
         self.client = client
         self.configuration = configuration
+        self.isSubagent = isSubagent
         self.advertisedPermissions = advertisedPermissions ?? configuration.effectiveClientPermissions
-        files = ACPProjectFiles(workspace: configuration.workspace)
+        files = [ACPProjectFiles(workspace: configuration.workspace)] +
+            (configuration.effectiveSessionSetup.additionalDirectories ?? []).filter(ACPSessionSetupOptions.isAbsolutePath).map {
+                if configuration.approvedAdditionalDirectories != nil { return ACPProjectFiles(approvedRoot: $0) }
+                return ACPProjectFiles(workspace: URL(fileURLWithPath: $0, isDirectory: true))
+            }
+    }
+
+    func embeddedTerminal(_ id: String) -> ACPClientTerminal? {
+        let key = Data(id.utf8)
+        return lock.withLock { terminals[key] ?? releasedTerminals[key] }
+    }
+
+    func setSubagentScope(_ scope: ACPDirectoryScope?) {
+        lock.withLock { subagentScope = scope }
+    }
+
+    func confirmedPermissionDirectory() -> String? {
+        guard let scope = lock.withLock({ subagentScope }) else { return nil }
+        return try? withWorkingDirectory(nil) { _ in scope.cwd.declaredRoot }
     }
 
     private func allows(_ permission: RuntimeACPClientPermissions) -> Bool {
         advertisedPermissions.contains(permission) && configuration.effectiveClientPermissions.contains(permission)
     }
 
-    func handle(_ request: JSONRPCRequest, sessionID: String?, broker: ACPInteractionBroker) {
+    func handle(_ request: JSONRPCRequest, sessionID: String?, broker: ACPInteractionBroker,
+                recoveryReadScope: ACPDirectoryScope? = nil) {
+        guard let managed = request.managed, !managed.isCancelled else { return }
         let permission: RuntimeACPClientPermissions
         switch request.clientMethod {
         case .readTextFile: permission = .readFiles
@@ -34,68 +68,84 @@ final class ACPClientServices: @unchecked Sendable {
         case .createTerminal, .terminalOutput, .waitForTerminal, .killTerminal, .releaseTerminal:
             permission = .terminals
         default:
-            error(request.id, code: -32601, message: "Unknown client method")
+            error(request, code: -32601, message: "Unknown client method")
             return
         }
         guard allows(permission) else {
-            error(request.id, code: -32601, message: "Client capability not enabled")
+            error(request, code: -32601, message: "Client capability not enabled")
             return
         }
-        guard let sessionID, request.sessionID == sessionID else {
-            error(request.id, code: -32002, message: "Unknown session")
+        guard let sessionID, request.sessionID?.utf8.elementsEqual(sessionID.utf8) == true else {
+            error(request, code: -32002, message: "Unknown session")
             return
         }
-        guard lock.withLock({ !closed && waiting[request.id] == nil && writes[request.id] == nil }) else { return }
+        guard lock.withLock({ !closed }) else {
+            error(request, code: ACPProtocol.ErrorCode.resourceNotFound, message: "Session is closing")
+            return
+        }
         do {
             switch request.clientMethod {
             case .readTextFile:
-                let line = try Self.integer(request.params, "line", minimum: 1)
-                let limit = try Self.integer(request.params, "limit", minimum: 0)
-                let content = try files.read(try Self.string(request.params, "path"), line: line, limit: limit)
-                try client.rpc.sendResponse(id: request.id, result: ["content": content])
+                let line = try Self.lineCount(request.params, "line", minimum: 1)
+                let limit = try Self.lineCount(request.params, "limit", minimum: 0)
+                let path = try Self.string(request.params, "path")
+                let content = try withFileTarget(path, recoveryReadScope: recoveryReadScope) {
+                    try $0.read(line: line, limit: limit)
+                }
+                try client.respond(to: request, result: ["content": content])
             case .writeTextFile:
                 try write(request, broker: broker)
             default:
                 try terminalRequest(request)
             }
         } catch {
-            respondToError(request.id, error: error)
+            respondToError(request, error: error)
         }
     }
 
-    func respondToApproval(_ id: JSONRPCID, payload: Record) throws {
-        let write = lock.withLock { writes.removeValue(forKey: id) }
-        guard let write else {
-            try client.rpc.sendResponse(id: id, result: payload)
-            return
-        }
+    private func finishWrite(
+        _ request: JSONRPCRequest, path: String, content: String, approved: ACPProjectFiles.WriteApproval,
+        payload: Record
+    ) throws {
         let outcome = payload["outcome"] as? Record
         if outcome?["outcome"] as? String == "cancelled" {
-            error(id, code: -32800, message: "Request cancelled")
+            try client.respond(to: request, errorCode: ACPProtocol.ErrorCode.requestCancelled, message: "Request cancelled")
         } else if outcome?["optionId"] as? String == "write", allows(.writeFiles),
                   lock.withLock({ !closed }) {
             do {
-                try files.write(write.path, content: write.content, confirmed: true)
-                try client.rpc.sendResponse(id: id, result: [:] as Record)
-            } catch { respondToError(id, error: error) }
+                try withFileTarget(path) { target in
+                    try target.write(content, expected: .approval(approved)) {
+                        _ = try authorizedRoots(for: target)
+                        guard allows(.writeFiles), lock.withLock({ !closed }) else { throw Failure.writeDenied }
+                        try request.managed?.claimExecution()
+                    }
+                }
+            } catch let cancelled as CancellationError {
+                throw cancelled
+            } catch {
+                respondToError(request, error: error)
+                return
+            }
+            try client.respond(to: request, result: [:] as Record)
         } else {
-            error(id, code: -32001, message: "File write denied")
+            try client.respond(to: request, errorCode: -32001, message: "File write denied")
         }
     }
 
-    func cancel(_ id: JSONRPCID) {
-        guard lock.withLock({ waiting.removeValue(forKey: id) != nil }) else { return }
-        error(id, code: -32800, message: "Request cancelled")
+    func cancelPendingTerminalWaits() {
+        let requests = lock.withLock { waiting.values.filter { $0.clientMethod == .waitForTerminal } }
+        for request in requests { request.managed?.cancel() }
     }
 
     func close() -> Bool {
+        let deadline = Date().addingTimeInterval(5)
         let active = lock.withLock {
             closed = true
-            waiting.removeAll()
+            closeDeadline = deadline
             return Array(terminals.values)
         }
+        cancelPendingTerminalWaits()
         for terminal in active { terminal.terminate() }
-        let deadline = Date().addingTimeInterval(5)
         for terminal in active { _ = try? terminal.wait { Date() >= deadline } }
         return active.allSatisfy(\.didConfirmCleanup)
     }
@@ -105,16 +155,30 @@ final class ACPClientServices: @unchecked Sendable {
         guard let content = request.params["content"] as? String, content.utf8.count <= ACPProjectFiles.maximumBytes else {
             throw Failure.invalidParameters
         }
-        do {
-            try files.write(path, content: content, confirmed: false)
-        } catch ACPProjectFiles.Failure.confirmationRequired {
-            let previousText = try files.previousTextForWrite(path)
-            guard (previousText?.utf8.count ?? 0) + content.utf8.count <= ACPInteractionBroker.maximumApprovalPayloadBytes else {
+        let pending = try withFileTarget(path) { target -> ACPProjectFiles.WriteApproval? in
+            let identity = try target.identity()
+            if try target.requiresConfirmation(roots: authorizedRoots(for: target)) {
+                return try target.writeApproval(expected: identity)
+            }
+            try target.write(content, expected: .identity(identity)) {
+                if try target.requiresConfirmation(roots: authorizedRoots(for: target)) {
+                    throw ACPProjectFiles.Failure.confirmationRequired
+                }
+                try request.managed?.claimExecution()
+            }
+            return nil
+        }
+        if let pending {
+            let previousText = try pending.contents.map { bytes in
+                guard let text = String(data: bytes, encoding: .utf8) else { throw ACPProjectFiles.Failure.fileUnavailable }
+                return text
+            }
+            guard (pending.contents?.count ?? 0) + content.utf8.count <= ACPInteractionBroker.maximumApprovalPayloadBytes else {
                 throw Failure.approvalTooLarge
             }
             var diff: Record = ["type": "diff", "path": path, "newText": content]
             diff["oldText"] = previousText
-            let approval: Record = [
+            var approval: Record = [
                 "toolCall": [
                     "title": String(localized: "批准写入项目配置文件", bundle: #bundle),
                     "kind": "edit", "locations": [["path": path]],
@@ -125,15 +189,19 @@ final class ACPClientServices: @unchecked Sendable {
                     ["optionId": "deny", "kind": "reject_once", "name": String(localized: "拒绝", bundle: #bundle)]
                 ]
             ]
-            lock.withLock { writes[request.id] = (path, content) }
-            do { try broker.accept(id: request.id, params: approval, workingDirectory: configuration.workspace.path) }
-            catch {
-                _ = lock.withLock { writes.removeValue(forKey: request.id) }
-                throw error
+            approval["sessionId"] = request.sessionID
+            // A host-generated write approval does not have an Agent tool call ID.
+            var toolCall = approval["toolCall"] as? Record ?? [:]
+            toolCall["toolCallId"] = "local-write:" + UUID().uuidString
+            approval["toolCall"] = toolCall
+            let sessionDirectory = lock.withLock { subagentScope?.cwd.declaredRoot } ?? configuration.workspace.path
+            try broker.accept(id: request.id, params: approval, workingDirectory: sessionDirectory,
+                              managed: request.managed) { [self] payload in
+                try finishWrite(request, path: path, content: content, approved: pending, payload: payload)
             }
             return
         }
-        try client.rpc.sendResponse(id: request.id, result: [:] as Record)
+        try client.respond(to: request, result: [:] as Record)
     }
 
     private func terminalRequest(_ request: JSONRPCRequest) throws {
@@ -141,75 +209,140 @@ final class ACPClientServices: @unchecked Sendable {
             try createTerminal(request)
             return
         }
-        let id = try Self.string(request.params, "terminalId")
+        guard let terminalID = request.params["terminalId"] as? String else { throw Failure.invalidParameters }
+        let id = Data(terminalID.utf8)
         guard let terminal = lock.withLock({ terminals[id] }) else { throw Failure.unknownTerminal }
         switch request.clientMethod {
         case .terminalOutput:
-            try client.rpc.sendResponse(id: request.id, result: terminal.snapshot())
+            try client.respond(to: request, result: terminal.snapshot())
         case .waitForTerminal:
-            respondAfterExit(request.id, terminal: terminal, includeExit: true)
+            try respondAfterExit(request, terminal: terminal, terminate: false)
         case .killTerminal:
-            terminal.terminate()
-            respondAfterExit(request.id, terminal: terminal, includeExit: false)
+            try respondAfterExit(request, terminal: terminal, terminate: true)
         case .releaseTerminal:
-            terminal.terminate()
             // Keep ownership until the child and its descendants have exited.
-            respondAfterExit(request.id, terminal: terminal, includeExit: false, releasedID: id)
+            try respondAfterExit(request, terminal: terminal, terminate: true, releasedID: id)
         default:
             throw Failure.invalidParameters
         }
     }
 
+    private func directoryScope() throws -> ACPDirectoryScope? {
+        let scope = lock.withLock { subagentScope }
+        if isSubagent, scope == nil { throw Failure.scopeUnconfirmed }
+        return scope
+    }
+
+    private func matchingRoot(_ path: String, childScope: ACPDirectoryScope?, directory: Bool = false) throws -> ACPProjectFiles {
+        let candidates = files + (childScope?.roots ?? [])
+        guard let root = candidates.compactMap({ root in
+            root.matchingPrefixLength(path, directory: directory).map { (root, $0) }
+        }).max(by: { $0.1 < $1.1 })?.0 else {
+            throw ACPProjectFiles.Failure.outsideWorkspace
+        }
+        return root
+    }
+
+    private func withFileTarget<T>(_ path: String, recoveryReadScope: ACPDirectoryScope? = nil,
+                                   _ body: (ACPProjectFiles.Target) throws -> T) throws -> T {
+        let root = try matchingRoot(path, childScope: recoveryReadScope ?? directoryScope())
+        return try root.withTarget(path) { target in
+            _ = try authorizedRoots(for: target, recoveryReadScope: recoveryReadScope)
+            return try body(target)
+        }
+    }
+
+    private func authorizedRoots(for target: ACPProjectFiles.Target,
+                                 recoveryReadScope: ACPDirectoryScope? = nil) throws -> [ACPProjectFiles] {
+        let path = try target.resolvedPath()
+        let hostRoots = files.filter { $0.containsResolvedFile(path) }
+        let childRoots = try (recoveryReadScope ?? directoryScope())?.roots.filter { $0.containsResolvedFile(path) }
+        guard !hostRoots.isEmpty, childRoots?.isEmpty != true else { throw ACPProjectFiles.Failure.outsideWorkspace }
+        return hostRoots + (childRoots ?? [])
+    }
+
+    private func withWorkingDirectory<T>(_ requested: String?, _ body: (Int32) throws -> T) throws -> T {
+        let childScope = try directoryScope()
+        let path = requested ?? childScope?.cwd.declaredRoot ?? files[0].declaredRoot
+        let root = try matchingRoot(path, childScope: childScope, directory: true)
+        return try root.withWorkingDirectory(path) { descriptor, resolved in
+            guard files.contains(where: { $0.authorizesResolvedDirectory(resolved) }),
+                  childScope?.roots.contains(where: { $0.authorizesResolvedDirectory(resolved) }) != false else {
+                throw ACPProjectFiles.Failure.outsideWorkspace
+            }
+            return try body(descriptor)
+        }
+    }
+
     private func createTerminal(_ request: JSONRPCRequest) throws {
         let command = try Self.string(request.params, "command")
-        let args = request.params["args"] as? [String] ?? []
+        let args: [String] = try Self.optional(request.params, "args") ?? []
         guard args.allSatisfy({ !$0.utf8.contains(0) }) else { throw Failure.invalidParameters }
-        let cwd = try files.workingDirectory(request.params["cwd"] as? String)
-        let limit = try Self.integer(request.params, "outputByteLimit", minimum: 0) ?? ACPClientTerminal.maximumOutputBytes
-        var env = try configuration.launchEnvironment(inheriting: ProcessInfo.processInfo.environment)
-        for entry in request.params["env"] as? [Record] ?? [] {
+        let cwd: String? = try Self.optional(request.params, "cwd")
+        let environment: [Record] = try Self.optional(request.params, "env") ?? []
+        var overrides: [String: String] = [:]
+        for entry in environment {
             let name = try Self.string(entry, "name")
             guard !name.contains("="), !name.hasPrefix("ZIVVI_"),
                   let value = entry["value"] as? String, !value.utf8.contains(0) else { throw Failure.invalidParameters }
-            env[name] = value
+            overrides[name] = value
         }
+        let requestedLimit = try request.terminalOutputByteLimit()
+        let maximum = UInt64(ACPClientTerminal.maximumOutputBytes)
+        let limit = Int(min(requestedLimit ?? maximum, maximum))
+        var env = try configuration.launchEnvironment(inheriting: ProcessInfo.processInfo.environment)
+        env.merge(overrides) { _, override in override }
         let id = UUID().uuidString
-        try lock.withLock {
-            guard !closed, terminals.count < 16,
-                  allows(.terminals) else { throw Failure.unavailable }
-            terminals[id] = try ACPClientTerminal(command: command, args: args, cwd: cwd, environment: env,
-                                                  limit: limit, supervisionRoot: configuration.handoffCleanup?.directory)
+        let key = Data(id.utf8)
+        try withWorkingDirectory(cwd) { descriptor in
+            try lock.withLock {
+                guard !closed, terminals.count < 16,
+                      allows(.terminals) else { throw Failure.unavailable }
+                try request.managed?.claimExecution()
+                terminals[key] = try ACPClientTerminal(command: command, args: args, directory: descriptor, environment: env,
+                                                      limit: limit, supervisionRoot: configuration.handoffCleanup?.directory)
+            }
         }
-        try client.rpc.sendResponse(id: request.id, result: ["terminalId": id])
+        try client.respond(to: request, result: ["terminalId": id])
     }
 
-    private func respondAfterExit(_ id: JSONRPCID, terminal: ACPClientTerminal, includeExit: Bool, releasedID: String? = nil) {
+    private func respondAfterExit(
+        _ request: JSONRPCRequest, terminal: ACPClientTerminal, terminate: Bool, releasedID: Data? = nil
+    ) throws {
         let ticket = UUID()
-        let started = lock.withLock {
-            guard !closed, waiting.count < 32 else { return false }
-            waiting[id] = ticket
-            return true
+        try lock.withLock {
+            guard !closed, waiting.count < 32 else { throw Failure.unavailable }
+            if terminate { try request.managed?.claimExecution() }
+            waiting[ticket] = request
         }
-        guard started else {
-            error(id, code: -32603, message: "Too many terminal requests")
-            return
+        if terminate { terminal.terminate() }
+        request.managed?.onCancellation { [weak self] in
+            guard let self else { return }
+            _ = lock.withLock { waiting.removeValue(forKey: ticket) }
         }
         Thread.detachNewThread { [self] in
             let result = try? terminal.wait {
-                lock.withLock { closed || (releasedID == nil && waiting[id] != ticket) }
+                if request.managed?.isCancelled == true || client.rpc.isTransportEnding { return true }
+                return lock.withLock { waiting[ticket] == nil || closeDeadline.map { $0 <= Date() } == true }
             }
             let claimed = lock.withLock {
-                if let releasedID, terminal.didConfirmCleanup { terminals.removeValue(forKey: releasedID) }
-                guard waiting[id] == ticket else { return false }
-                waiting.removeValue(forKey: id)
-                return true
-            }
-            if claimed, let result {
-                if terminal.didConfirmCleanup {
-                    try? client.rpc.sendResponse(id: id, result: includeExit ? result : [:])
-                } else {
-                    error(id, code: -32603, message: "Terminal cleanup unconfirmed")
+                if let releasedID, terminal.didConfirmCleanup,
+                   let released = terminals.removeValue(forKey: releasedID) {
+                    // Keep recent releases available to ordered tool updates. An existing tool
+                    // retains its own reference until it has projected the terminal's final bytes.
+                    if releasedTerminalOrder.count == 16 {
+                        releasedTerminals.removeValue(forKey: releasedTerminalOrder.removeFirst())
+                    }
+                    releasedTerminals[releasedID] = released
+                    releasedTerminalOrder.append(releasedID)
                 }
+                return waiting.removeValue(forKey: ticket) != nil
+            }
+            guard claimed else { return }
+            if let result, terminal.didConfirmCleanup {
+                try? client.respond(to: request, result: terminate ? [:] : result)
+            } else {
+                error(request, code: -32603, message: "Terminal cleanup unconfirmed")
             }
         }
     }
@@ -221,34 +354,49 @@ final class ACPClientServices: @unchecked Sendable {
         return value
     }
 
-    private static func integer(_ params: Record, _ key: String, minimum: Int) throws -> Int? {
+    private static func optional<Value>(_ params: Record, _ key: String) throws -> Value? {
         guard let raw = params[key], !(raw is NSNull) else { return nil }
-        guard case .int(let value) = JSONRPCID(jsonValue: raw), value >= minimum else { throw Failure.invalidParameters }
+        guard let value = raw as? Value else { throw Failure.invalidParameters }
         return value
     }
 
-    private func respondToError(_ id: JSONRPCID, error failure: Error) {
+    private static func lineCount(_ params: Record, _ key: String, minimum: UInt32) throws -> Int? {
+        guard let raw = params[key], !(raw is NSNull) else { return nil }
+        guard case .int(let value) = JSONRPCID(jsonValue: raw),
+              let count = UInt32(exactly: value), count >= minimum else { throw Failure.invalidParameters }
+        return Int(count)
+    }
+
+    private func respondToError(_ request: JSONRPCRequest, error failure: Error) {
         switch failure {
-        case Failure.invalidParameters:
-            error(id, code: -32602, message: "Invalid client method parameters")
+        case is CancellationError:
+            break
+        case Failure.invalidParameters, ACPClientError.invalidParameters:
+            error(request, code: -32602, message: "Invalid client method parameters")
         case Failure.unknownTerminal:
-            error(id, code: -32002, message: "Unknown terminal")
+            error(request, code: -32002, message: "Unknown terminal")
         case ACPProjectFiles.Failure.outsideWorkspace:
-            error(id, code: -32001, message: "Path is outside the session workspace or crosses a symbolic link")
+            error(request, code: -32001, message: "Path is outside the session workspace or crosses a symbolic link")
+        case ACPProjectFiles.Failure.approvalStale:
+            error(request, code: ACPProtocol.ErrorCode.requestCancelled, message: "File changed since approval was requested")
+        case Failure.writeDenied:
+            error(request, code: -32001, message: "File write denied")
+        case Failure.scopeUnconfirmed:
+            error(request, code: -32001, message: "Subagent directory scope is not confirmed; retry after the agent confirms it")
         case Failure.approvalTooLarge:
-            error(id, code: -32001, message: "File write is too large to display for approval")
+            error(request, code: -32001, message: "File write is too large to display for approval")
         case let detail as ProbeError:
-            error(id, code: -32603, message: detail.description)
+            error(request, code: -32603, message: detail.description)
         default:
-            error(id, code: -32603, message: "Client operation failed")
+            error(request, code: -32603, message: "Client operation failed")
         }
     }
 
-    private func error(_ id: JSONRPCID, code: Int, message: String) {
-        try? client.rpc.sendErrorResponse(id: id, code: code, message: message)
+    private func error(_ request: JSONRPCRequest, code: Int, message: String) {
+        try? client.respond(to: request, errorCode: code, message: message)
     }
 
     private enum Failure: Error {
-        case invalidParameters, unknownTerminal, unavailable, approvalTooLarge
+        case invalidParameters, unknownTerminal, unavailable, approvalTooLarge, scopeUnconfirmed, writeDenied
     }
 }

@@ -115,6 +115,7 @@ struct SidebarSettledBatches {
 struct SessionSidebar: View {
     let workspace: WorkspaceController
     @Binding var filter: SessionSidebarFilter
+    @Binding var searchFocusRequested: Bool
     let navigator: ProjectNavigatorModel
     let gitStore: GitStatusStore
     let openProject: () -> Void
@@ -137,6 +138,7 @@ struct SessionSidebar: View {
             SessionSidebarControls(
                 workspace: workspace,
                 filter: $filter,
+                searchFocusRequested: $searchFocusRequested,
                 openProject: openProject,
                 showsImportHistory: showsImportHistory,
                 importHistory: importHistory
@@ -210,6 +212,7 @@ private struct SessionHistoryWarning: View {
 private struct SessionSidebarControls: View {
     let workspace: WorkspaceController
     @Binding var filter: SessionSidebarFilter
+    @Binding var searchFocusRequested: Bool
     let openProject: () -> Void
     let showsImportHistory: Bool
     let importHistory: () -> Void
@@ -225,6 +228,11 @@ private struct SessionSidebarControls: View {
                     .textFieldStyle(.plain)
                     .focused($searchFocused)
                     .accessibilityIdentifier("search-sessions")
+                    .task(id: searchFocusRequested) {
+                        guard searchFocusRequested else { return }
+                        searchFocused = true
+                        searchFocusRequested = false
+                    }
                 if !filter.query.isEmpty {
                     Button {
                         filter.query = ""

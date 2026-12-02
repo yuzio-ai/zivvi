@@ -8,7 +8,7 @@ struct ToolRow: View {
     @Binding var expanded: Bool
     var workspaceDirectory: URL? = nil
     var onOpenFile: ((URL) -> Void)? = nil
-    var onOpenToolDiff: ((TranscriptItem) -> Void)? = nil
+    var onOpenToolDiff: ((TranscriptItem, String?) -> Void)? = nil
     var onShowOutput: ((ToolOutputSelection) -> Void)? = nil
     var onPreviewImage: ((ImagePreviewSelection) -> Void)? = nil
     var showsRunningEffect = false
@@ -245,7 +245,7 @@ private struct TranscriptToolDetails: View {
     let presentation: ToolCallPresentation
     let workspaceDirectory: URL?
     let onOpenFile: ((URL) -> Void)?
-    let onOpenToolDiff: ((TranscriptItem) -> Void)?
+    let onOpenToolDiff: ((TranscriptItem, String?) -> Void)?
     let onShowOutput: ((ToolOutputSelection) -> Void)?
     let onPreviewImage: ((ImagePreviewSelection) -> Void)?
     let contentChanged: () -> Void
@@ -303,6 +303,25 @@ private struct TranscriptToolDetails: View {
         }
     }
 
+    private func editDetails(_ edit: RuntimeTool.EditArguments, completed: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                ToolDetailLabel(title: "文件")
+                Spacer(minLength: 4)
+                if let onOpenToolDiff, !ToolEditDiff.preview(for: edit).isEmpty {
+                    Button("在编辑区查看历史变更") {
+                        onOpenToolDiff(item, presentation.historyFilePath(for: edit))
+                    }
+                    .buttonStyle(FlatControlButtonStyle(treatment: .outlined, height: 22))
+                    .zivviFont(.caption2)
+                    .accessibilityValue(edit.path)
+                }
+            }
+            pathRow(edit.path)
+            ToolEditDetails(edit: edit, completed: completed).equatable()
+        }
+    }
+
     var body: some View {
         if let tool = item.tool {
             let output = ToolOutputPresentation(output: tool.output, failed: tool.state == .failed)
@@ -329,20 +348,10 @@ private struct TranscriptToolDetails: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 case .edit(let edit):
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            ToolDetailLabel(title: "文件")
-                            Spacer(minLength: 4)
-                            if let onOpenToolDiff, !ToolEditDiff.preview(for: edit).isEmpty {
-                                Button("在编辑区查看历史变更") {
-                                    onOpenToolDiff(item)
-                                }
-                                .buttonStyle(FlatControlButtonStyle(treatment: .outlined, height: 22))
-                                .zivviFont(.caption2)
-                            }
-                        }
-                        pathRow(edit.path)
-                        ToolEditDetails(edit: edit, completed: tool.state == .completed).equatable()
+                    editDetails(edit, completed: tool.state == .completed)
+                case .edits(let preview):
+                    ToolEditFileList(preview: preview) { edit in
+                        editDetails(edit, completed: tool.state == .completed)
                     }
                 case .read(let read):
                     ToolDetailLabel(title: "读取文件")
@@ -396,31 +405,35 @@ private struct TranscriptToolDetails: View {
                     }
                 }
 
+                if let references = tool.sessionReferences, !references.isEmpty {
+                    ToolDetailLabel(title: "关联会话")
+                    Text(verbatim: references.joined(separator: ", "))
+                        .zivviFont(.caption)
+                        .textSelection(.enabled)
+                }
                 if !tool.output.isEmpty || tool.truncated {
                     ZivviDivider(color: ZivviTheme.subtleDivider)
                     ToolOutputSection(item: item, tool: tool, presentation: output, onShowOutput: onShowOutput)
-                } else if tool.state != .running && tool.outputImage == nil {
+                } else if tool.state != .running && tool.outputImages.isEmpty
+                            && tool.outputAudio == nil && tool.omittedOutputImageCount == nil {
                     Text("无输出").zivviFont(.caption).foregroundStyle(ZivviTheme.tertiaryText)
                 }
-                if let image = tool.outputImage {
-                    TranscriptImageThumbnail(data: image, name: presentation.object, identifier: "tool-image-thumbnail",
-                                             onPreviewImage: onPreviewImage.map { preview in
-                                                 { preview($0.trackingToolOutput(item)) }
-                                             }, contentChanged: contentChanged)
-                }
+                ToolOutputMedia(tool: tool, name: presentation.object, onPreviewImage: onPreviewImage.map { preview in
+                    { preview($0.trackingToolOutput(item)) }
+                }, contentChanged: contentChanged)
 
-                if !tool.arguments.isEmpty {
+                if tool.programName != nil || !tool.arguments.isEmpty {
                     DisclosureGroup(isExpanded: $rawExpanded) {
                         if rawExpanded {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(verbatim: "Tool: \(tool.name)")
-                                    .zivviFont(.caption2, design: .monospaced)
-                                    .foregroundStyle(ZivviTheme.tertiaryText)
+                                ToolProgramName(name: tool.name, programName: tool.programName)
                                 if tool.argumentsTruncated == true {
                                     Text("原始参数过长，仅显示开头。").zivviFont(.caption)
                                         .foregroundStyle(ZivviTheme.warningText)
                                 }
-                                ToolMonospaceText(text: tool.arguments)
+                                if !tool.arguments.isEmpty {
+                                    ToolMonospaceText(text: tool.arguments)
+                                }
                             }
                             .padding(.top, 4)
                         }
@@ -444,6 +457,35 @@ private struct TranscriptToolDetails: View {
             .accessibilityIdentifier("tool-details-\(item.id)")
             .onChange(of: tool) { _, _ in contentChanged() }
             .onChange(of: rawExpanded) { _, _ in contentChanged() }
+        }
+    }
+}
+
+struct ToolOutputMedia: View {
+    let tool: RuntimeTool
+    let name: String
+    var onPreviewImage: ((ImagePreviewSelection) -> Void)? = nil
+    var contentChanged: () -> Void = {}
+    @State private var images: [TranscriptImage] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(images.enumerated(), id: \.element.id) { index, image in
+                let identifier = index == 0 ? "tool-image-thumbnail" : "tool-image-thumbnail-\(index)"
+                TranscriptImageThumbnail(data: image.data, name: name, identifier: identifier,
+                                         onPreviewImage: onPreviewImage, contentChanged: contentChanged)
+            }
+            if let omitted = tool.omittedOutputImageCount, omitted > 0 {
+                Text("有 \(omitted) 张图片无法显示。").zivviFont(.caption).foregroundStyle(ZivviTheme.secondaryText)
+            }
+            if let audio = tool.outputAudio { ProtocolTranscriptAudio(content: audio) }
+        }
+        .onChange(of: tool.outputImages, initial: true) { _, data in
+            images = data.enumerated().map { index, image in
+                if images.indices.contains(index), images[index].data == image { return images[index] }
+                return TranscriptImage(data: image)
+            }
+            contentChanged()
         }
     }
 }
@@ -501,7 +543,41 @@ struct TranscriptImageThumbnail: View {
     }
 }
 
-private struct ToolEditDetails: View, Equatable {
+struct ToolProgramName: View {
+    let name: String
+    let programName: RuntimeTool.ProgramName?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: "Tool: \(programName?.text ?? name)")
+                .zivviFont(.caption2, design: .monospaced)
+                .foregroundStyle(ZivviTheme.tertiaryText)
+            if programName?.isTruncated == true {
+                Text("工具名称过长，仅显示开头。")
+                    .zivviFont(.caption)
+                    .foregroundStyle(ZivviTheme.warningText)
+            }
+        }
+    }
+}
+
+struct ToolEditFileList<Content: View>: View {
+    let preview: RuntimeTool.EditPreview
+    @ViewBuilder let file: (RuntimeTool.EditArguments) -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(preview.files, id: \.pathIdentity, content: file)
+            if preview.omittedFileCount > 0 {
+                Text("有 \(preview.omittedFileCount) 个文件超出差异预览上限。")
+                    .zivviFont(.caption)
+                    .foregroundStyle(ZivviTheme.secondaryText)
+            }
+        }
+    }
+}
+
+struct ToolEditDetails: View, Equatable {
     let edit: RuntimeTool.EditArguments
     let completed: Bool
 

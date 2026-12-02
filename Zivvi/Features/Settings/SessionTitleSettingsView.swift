@@ -77,12 +77,12 @@ struct SessionTitleSettingsView: View {
     }
 
     private var modelPicker: some View {
-        let choices = Dictionary(uniqueKeysWithValues: (models ?? []).map { ($0.id, $0) })
-        let selectedID = Binding<String?>(get: { draft.model?.id }, set: { id in
+        let choices = Dictionary(uniqueKeysWithValues: (models ?? []).map { ($0.identity, $0) })
+        let selectedID = Binding<String?>(get: { draft.model?.identity }, set: { id in
             if let id, let model = choices[id] { draft.model = model }
         })
         return VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
-            FlatPanelPicker(title: "标题模型", selection: selectedID, options: (models ?? []).map { Optional($0.id) },
+            FlatPanelPicker(title: "标题模型", selection: selectedID, options: (models ?? []).map { Optional($0.identity) },
                             maximumMenuHeight: 280) { id in
                 if let choice = id.flatMap({ choices[$0] }) ?? draft.model {
                     let name = workspace.runtimeDisplayName(for: choice.runtimeID)
@@ -99,7 +99,7 @@ struct SessionTitleSettingsView: View {
                         .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
                 }
             } else if let models {
-                if let selected = draft.model, !models.contains(where: { $0.id == selected.id }) {
+                if let selected = draft.model, !models.contains(where: { $0.identity == selected.identity }) {
                     Text("所选模型当前不可用。将使用首条消息标题。").settingsDetailLines()
                 } else if models.isEmpty {
                     Text("没有可用的标题模型。需要 Claude Agent ACP 0.88 起的 0.x 版本、Claude Code 2.1.293 或更新版本，以及 API 或云服务认证。")
@@ -132,7 +132,7 @@ struct SessionTitleSettingsView: View {
             let catalogue = try await settings.titleModelCatalogue()
             guard !Task.isCancelled else { return }
             var seen: Set<String> = []
-            models = catalogue.filter { seen.insert($0.id).inserted }
+            models = catalogue.filter { seen.insert($0.identity).inserted }
         } catch {
             if !Task.isCancelled { catalogueFailed = true }
         }

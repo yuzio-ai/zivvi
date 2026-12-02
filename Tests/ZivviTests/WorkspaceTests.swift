@@ -1,17 +1,42 @@
 import XCTest
 import Foundation
 import Observation
-import SwiftData
+import os
 import AgentRuntimeCore
 import OrchestrationCore
+@testable import ACPRuntimeAdapter
 @testable import WorkspacePersistence
 @testable import Zivvi
+
+private final class IsolatedWorkspaceDefaults: UserDefaults, @unchecked Sendable {
+    override func persistentDomain(forName domainName: String) -> [String: Any]? {
+        guard domainName.hasPrefix("test.zivvi.") else {
+            XCTFail("Unexpected preferences domain: \(domainName)")
+            return nil
+        }
+        return super.persistentDomain(forName: domainName)
+    }
+
+    override func setPersistentDomain(_ domain: [String: Any], forName domainName: String) {
+        guard domainName.hasPrefix("test.zivvi.") else {
+            XCTFail("Unexpected preferences domain: \(domainName)")
+            return
+        }
+        super.setPersistentDomain(domain, forName: domainName)
+    }
+}
 
 private actor MemoryWorkspaceStore: WorkspaceStore {
     var snapshot: WorkspaceSnapshot
     var fail = false
+    private var failActivation = false
+    private var failActivationRollback = false
+    private var activationBegan: XCTestExpectation?
+    private var resumeActivation: CheckedContinuation<Void, Never>?
     private var deletionBegan: XCTestExpectation?
     private var resumeDeletion: CheckedContinuation<Void, Never>?
+    private var agentInsertionBegan: XCTestExpectation?
+    private var resumeAgentInsertion: CheckedContinuation<Void, Never>?
     init(_ snapshot: WorkspaceSnapshot = .init()) { self.snapshot = snapshot }
     func load() -> WorkspaceSnapshot { snapshot }
     func setFailure(_ value: Bool) { fail = value }
@@ -20,6 +45,23 @@ private actor MemoryWorkspaceStore: WorkspaceStore {
         resumeDeletion?.resume()
         resumeDeletion = nil
     }
+    func setFailActivation(_ value: Bool) { failActivation = value }
+
+    func pauseNextAgentInsertion(began: XCTestExpectation) { agentInsertionBegan = began }
+
+    func pauseNextAgentActivation(began: XCTestExpectation) { activationBegan = began }
+    func setFailActivationRollback(_ value: Bool) { failActivationRollback = value }
+
+    func releaseAgentActivation() {
+        resumeActivation?.resume()
+        resumeActivation = nil
+    }
+
+    func releaseAgentInsertion() {
+        resumeAgentInsertion?.resume()
+        resumeAgentInsertion = nil
+    }
+
     func save(_ value: WorkspaceSnapshot) async throws {
         if let began = deletionBegan,
            value.projects.count < snapshot.projects.count || value.sessions.count < snapshot.sessions.count {
@@ -28,6 +70,28 @@ private actor MemoryWorkspaceStore: WorkspaceStore {
                 resumeDeletion = continuation
                 began.fulfill()
             }
+        }
+        if let began = agentInsertionBegan,
+           (value.preferences.acpAgents?.count ?? 0) > (snapshot.preferences.acpAgents?.count ?? 0) {
+            agentInsertionBegan = nil
+            await withCheckedContinuation { continuation in
+                resumeAgentInsertion = continuation
+                began.fulfill()
+            }
+        }
+        let activates = value.preferences.acpAgents?.contains(where: \.enabled) == true
+        if let began = activationBegan, activates {
+            activationBegan = nil
+            await withCheckedContinuation { continuation in
+                resumeActivation = continuation
+                began.fulfill()
+            }
+        }
+        if failActivationRollback, !activates, snapshot.preferences.acpAgents?.contains(where: \.enabled) == true {
+            throw RuntimeFailure(.setup, "injected activation rollback failure")
+        }
+        if failActivation, value.preferences.acpAgents?.contains(where: \.enabled) == true {
+            throw RuntimeFailure(.setup, "injected activation save failure")
         }
         if fail { throw RuntimeFailure(.setup, "injected storage error") }
         if value.revision > snapshot.revision { snapshot = value }
@@ -104,6 +168,279 @@ private final class WorkspaceTestRuntime: AgentRuntime, @unchecked Sendable {
     func emit(_ event: AgentEvent) { sink.yield(.init(instanceID: instanceID, event: event)) }
 }
 @MainActor final class WorkspaceTests: XCTestCase {
+
+    func testExecutableChangedDuringInsertRemainsDisabledAndUnverified() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("agent")
+        let replacement = root.appendingPathComponent("replacement")
+        for file in [executable, replacement] {
+            XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: Data(), attributes: [.posixPermissions: 0o700]))
+        }
+        let settings = AppSettings(arguments: ["--fake", "--state-dir", root.path])
+        guard case .acquired(let lock) = try WorkspaceLaunchLock.acquire(for: settings.stateURL) else {
+            return XCTFail("Fixture store is already locked")
+        }
+        let store = MemoryWorkspaceStore()
+        let workspace = try await settings.bootstrap(with: lock, store: store)
+        let profile = RuntimeAgentProfile(id: "acp:launch-identity", name: "Fixture", executablePath: executable.path)
+        let verification = await settings.verifyNewACPAgent(profile)
+        XCTAssertTrue(verification.result.isReady)
+
+        let inserting = expectation(description: "save started")
+        await store.pauseNextAgentInsertion(began: inserting)
+        let commit = Task { await settings.commitNewACPAgent(profile, verification: verification) }
+        await fulfillment(of: [inserting], timeout: 5)
+        try FileManager.default.removeItem(at: executable)
+        try FileManager.default.moveItem(at: replacement, to: executable)
+        await store.releaseAgentInsertion()
+        let saved = await commit.value
+        XCTAssertTrue(saved)
+        XCTAssertEqual(settings.acpAgents.first?.enabled, false)
+        XCTAssertEqual(workspace.acpAgents.first?.enabled, false)
+        XCTAssertNil(workspace.defaultRuntimeID)
+        XCTAssertEqual(settings.acpCheckResult(for: profile.id)?.isReady, false)
+        let persisted = await store.load()
+        XCTAssertEqual(persisted.preferences.acpAgents?.first?.enabled, false)
+    }
+
+    func testDeferredAgentLoginIsPersistedWithoutBecomingTheDefault() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("agent")
+        XCTAssertTrue(FileManager.default.createFile(atPath: executable.path, contents: Data(), attributes: [.posixPermissions: 0o700]))
+        let settings = AppSettings(arguments: ["--fake", "--state-dir", root.path])
+        guard case .acquired(let lock) = try WorkspaceLaunchLock.acquire(for: settings.stateURL) else {
+            return XCTFail("Fixture store is already locked")
+        }
+        let store = MemoryWorkspaceStore()
+        let workspace = try await settings.bootstrap(with: lock, store: store)
+        let profile = RuntimeAgentProfile(id: "acp:deferred", name: "Fixture", executablePath: executable.path)
+        let checked = ACPNewAgentVerification(
+            profile: profile,
+            result: .init(runtimeID: profile.id, executablePath: executable.path, protocolVersion: .failed, authRequired: true),
+            executableIdentity: .capture(executable)
+        )
+        var deferred = profile
+        deferred.onboardingStatus = .loginRequired
+        let added = await settings.commitNewACPAgent(deferred, verification: checked)
+        XCTAssertTrue(added)
+        let stored = await store.load()
+        let persisted = try XCTUnwrap(stored.preferences.acpAgents?.first)
+        XCTAssertTrue(persisted.enabled)
+        XCTAssertEqual(persisted.onboardingStatus, .loginRequired)
+        XCTAssertTrue(workspace.isRuntimeAvailable(profile.id))
+        XCTAssertNil(workspace.defaultRuntimeID)
+        XCTAssertNil(stored.preferences.defaultRuntimeID)
+        XCTAssertEqual(settings.agentAvailability(for: persisted), .loginRequired)
+
+        let reloaded = try JSONDecoder().decode(RuntimeAgentProfile.self, from: JSONEncoder().encode(persisted))
+        XCTAssertEqual(reloaded, persisted)
+        await settings.completeACPOnboardingAfterVerifiedUse(profile.id, revision: settings.acpConfigurationRevision(for: profile.id))
+        XCTAssertEqual(workspace.defaultRuntimeID, profile.id)
+        XCTAssertEqual(settings.defaultRuntimeID, profile.id)
+    }
+
+    func testDeferredAgentCompletionSerializesWithLogoutDuringSave() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let profile = RuntimeAgentProfile(id: "acp:deferred", name: "Fixture", executablePath: "/fixture",
+                                          onboardingStatus: .loginRequired)
+        var snapshot = WorkspaceSnapshot()
+        snapshot.preferences = .init(acpAgents: [profile])
+        let store = MemoryWorkspaceStore(snapshot)
+        let settings = AppSettings(arguments: ["--fake", "--state-dir", root.path])
+        guard case .acquired(let lock) = try WorkspaceLaunchLock.acquire(for: settings.stateURL) else {
+            return XCTFail("Fixture store is already locked")
+        }
+        let workspace = try await settings.bootstrap(with: lock, store: store)
+        let saving = expectation(description: "onboarding completion write started")
+        await store.pauseNextAgentActivation(began: saving)
+        let revision = settings.acpConfigurationRevision(for: profile.id)
+        let completion = Task { await settings.completeACPOnboardingAfterVerifiedUse(profile.id, revision: revision) }
+        await fulfillment(of: [saving], timeout: 5)
+        do {
+            try await settings.performACPAuthentication(for: profile.id, loggingOut: true) {
+                XCTFail("Logout must wait for the pending onboarding write")
+            }
+            XCTFail("Logout was admitted while the onboarding write was pending")
+        } catch let failure as RuntimeFailure {
+            XCTAssertEqual(failure.kind, .setup)
+        }
+        XCTAssertEqual(settings.acpConfigurationRevision(for: profile.id), revision)
+        XCTAssertNil(workspace.defaultRuntimeID)
+        await store.releaseAgentActivation()
+        await completion.value
+        XCTAssertEqual(workspace.defaultRuntimeID, profile.id)
+        let saved = await store.load()
+        XCTAssertNil(saved.preferences.acpAgents?.first?.onboardingStatus)
+        XCTAssertEqual(saved.preferences.defaultRuntimeID, profile.id)
+    }
+
+    func testDeferredAgentCompletionRejectsAnExecutableChangedDuringSave() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("agent")
+        XCTAssertTrue(FileManager.default.createFile(atPath: executable.path, contents: Data("first".utf8),
+                                                     attributes: [.posixPermissions: 0o700]))
+        let approved = RuntimeACPExecutableApproval.capture(executable)
+        let profile = RuntimeAgentProfile(id: "acp:deferred", name: "Fixture", executablePath: executable.path,
+                                          onboardingStatus: .loginRequired, executableApproval: approved)
+        var snapshot = WorkspaceSnapshot()
+        snapshot.preferences = .init(acpAgents: [profile])
+        let store = MemoryWorkspaceStore(snapshot)
+        let settings = AppSettings(arguments: ["--fake", "--state-dir", root.path])
+        guard case .acquired(let lock) = try WorkspaceLaunchLock.acquire(for: settings.stateURL) else {
+            return XCTFail("Fixture store is already locked")
+        }
+        let workspace = try await settings.bootstrap(with: lock, store: store)
+        let saving = expectation(description: "onboarding completion write started")
+        await store.pauseNextAgentActivation(began: saving)
+        let revision = settings.acpConfigurationRevision(for: profile.id)
+        let completion = Task { await settings.completeACPOnboardingAfterVerifiedUse(profile.id, revision: revision) }
+        await fulfillment(of: [saving], timeout: 5)
+        try Data("replacement executable".utf8).write(to: executable)
+        await settings.refreshACPExecutableResolution(for: profile.id)
+        await store.releaseAgentActivation()
+        await completion.value
+
+        XCTAssertNil(workspace.defaultRuntimeID)
+        XCTAssertEqual(settings.acpAgents.first?.onboardingStatus, .loginRequired)
+        let restored = await store.load()
+        XCTAssertNil(restored.preferences.defaultRuntimeID)
+        XCTAssertEqual(restored.preferences.acpAgents?.first?.executableApproval, approved)
+        XCTAssertEqual(restored.preferences.acpAgents?.first?.onboardingStatus, .loginRequired)
+    }
+
+    func testNewAgentPublishesEnablementOnlyAfterItIsSaved() async throws {
+        for shouldFail in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let executable = root.appendingPathComponent("agent")
+            XCTAssertTrue(FileManager.default.createFile(atPath: executable.path, contents: Data(), attributes: [.posixPermissions: 0o700]))
+            let settings = AppSettings(arguments: ["--fake", "--state-dir", root.path])
+            guard case .acquired(let lock) = try WorkspaceLaunchLock.acquire(for: settings.stateURL) else {
+                return XCTFail("Fixture store is already locked")
+            }
+            let store = MemoryWorkspaceStore()
+            let workspace = try await settings.bootstrap(with: lock, store: store)
+            await store.setFailActivation(shouldFail)
+            let profile = RuntimeAgentProfile(id: "acp:activation", name: "Fixture", executablePath: executable.path)
+            let verification = await settings.verifyNewACPAgent(profile)
+            let added = await settings.commitNewACPAgent(profile, verification: verification)
+            XCTAssertTrue(added)
+            let persisted = await store.load()
+            XCTAssertEqual(persisted.preferences.acpAgents?.first?.enabled, !shouldFail)
+            XCTAssertEqual(settings.acpAgents.first?.enabled, !shouldFail)
+            XCTAssertEqual(workspace.defaultRuntimeID, shouldFail ? nil : profile.id)
+            XCTAssertEqual(persisted.preferences.defaultRuntimeID, workspace.defaultRuntimeID)
+            XCTAssertEqual(settings.acpCheckResult(for: profile.id)?.isReady, !shouldFail)
+            XCTAssertEqual(workspace.storageError != nil, shouldFail)
+        }
+    }
+
+    func testRestartRejectsExecutableChangedDuringActivationEvenIfRollbackFails() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("agent")
+        XCTAssertTrue(FileManager.default.createFile(atPath: executable.path, contents: Data(), attributes: [.posixPermissions: 0o700]))
+        let settings = AppSettings(arguments: ["--fake", "--state-dir", root.path])
+        guard case .acquired(let lock) = try WorkspaceLaunchLock.acquire(for: settings.stateURL) else {
+            return XCTFail("Fixture store is already locked")
+        }
+        let store = MemoryWorkspaceStore()
+        let workspace = try await settings.bootstrap(with: lock, store: store)
+        let profile = RuntimeAgentProfile(id: "acp:rollback", name: "Fixture", executablePath: executable.path)
+        let verification = await settings.verifyNewACPAgent(profile)
+        let writingActivation = expectation(description: "activation save started")
+        await store.pauseNextAgentActivation(began: writingActivation)
+        await store.setFailActivationRollback(true)
+
+        let commit = Task { await settings.commitNewACPAgent(profile, verification: verification) }
+        await fulfillment(of: [writingActivation], timeout: 5)
+        let file = try FileHandle(forWritingTo: executable)
+        try file.write(contentsOf: Data("modified executable".utf8))
+        try file.close()
+        await store.releaseAgentActivation()
+        let added = await commit.value
+        XCTAssertTrue(added)
+        XCTAssertFalse(settings.acpAgents.first?.enabled ?? true)
+        XCTAssertNotNil(workspace.storageError)
+        let persisted = await store.load()
+        XCTAssertEqual(persisted.preferences.acpAgents?.first?.enabled, true)
+        let serialized = try JSONEncoder().encode(persisted)
+        let reloaded = try JSONDecoder().decode(WorkspaceSnapshot.self, from: serialized)
+        XCTAssertNotNil(reloaded.preferences.acpAgents?.first?.executableApproval)
+
+        let reopened = AppSettings(arguments: ["--fake", "--state-dir", root.path])
+        let reopenedWorkspace = try await reopened.bootstrap(with: lock, store: MemoryWorkspaceStore(reloaded))
+        XCTAssertEqual(reopened.acpAgents.first?.enabled, false)
+        XCTAssertNil(reopenedWorkspace.defaultRuntimeID)
+        XCTAssertEqual(reopened.acpCheckResult(for: profile.id)?.dependencyFailure, .executable)
+    }
+
+    func testPendingHandshakeCleanupBlocksAnotherLaunchUntilConfirmed() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let receipt = root.appendingPathComponent("retained-probe", isDirectory: true)
+        try FileManager.default.createDirectory(at: receipt, withIntermediateDirectories: true)
+        let canConfirm = OSAllocatedUnfairLock(initialState: false)
+        let probeCount = OSAllocatedUnfairLock(initialState: 0)
+        let settings = AppSettings(arguments: [], probeACPHandshake: { configuration in
+            let launch = probeCount.withLock { count in count += 1; return count }
+            let result = RuntimeConnectionCheckResult(runtimeID: configuration.runtimeID, executablePath: configuration.executable.path,
+                                                       protocolVersion: .compatible(1), cleanupUnconfirmed: launch == 1)
+            guard launch == 1 else { return (result, nil) }
+            return (result, ACPProbeCleanupPending(directory: receipt) {
+                if !canConfirm.withLock({ $0 }) { throw RuntimeFailure(.supervision, "Waiting for cleanup") }
+            })
+        })
+        let id = "acp:pending-handshake"
+        let profile = RuntimeAgentProfile(id: id, name: "Fixture", executablePath: "/usr/bin/false")
+        settings.acpAgents = [profile]
+        let first = try XCTUnwrap(settings.checkACPConnection(for: profile))
+        await first.value
+        XCTAssertEqual(settings.acpCheckResult(for: id)?.cleanupUnconfirmed, true)
+
+        let blocked = try XCTUnwrap(settings.checkACPConnection(for: profile))
+        await blocked.value
+        XCTAssertEqual(probeCount.withLock { $0 }, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: receipt.path))
+
+        canConfirm.withLock { $0 = true }
+        let retry = try XCTUnwrap(settings.checkACPConnection(for: profile))
+        await retry.value
+        XCTAssertEqual(probeCount.withLock { $0 }, 2)
+        XCTAssertEqual(settings.acpCheckResult(for: id)?.isReady, true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: receipt.path))
+    }
+
+    func testDefaultModelCannotBeHiddenAndHiddenModelCannotBecomeDefault() async {
+        let workspace = WorkspaceController(store: MemoryWorkspaceStore()) { _, _ in FakeRuntime() }
+        await workspace.start()
+        let agent = RuntimeAgentProfile.antigravityPreset()
+        workspace.setACPAgents([agent])
+        let model = RuntimeModel(provider: "fixture", modelID: "main", name: "Fixture")
+        let setDefault = await workspace.setDefaultModel(model, forRuntime: agent.id)
+        let hiddenDefault = await workspace.setModelVisible(model, isVisible: false, forRuntime: agent.id)
+        XCTAssertTrue(setDefault)
+        XCTAssertFalse(hiddenDefault)
+        XCTAssertEqual(workspace.modelPreferences(forRuntime: agent.id).defaultModel, model)
+
+        let cleared = await workspace.setDefaultModel(nil, forRuntime: agent.id)
+        let hidden = await workspace.setModelVisible(model, isVisible: false, forRuntime: agent.id)
+        let hiddenAsDefault = await workspace.setDefaultModel(model, forRuntime: agent.id)
+        XCTAssertTrue(cleared && hidden)
+        XCTAssertFalse(hiddenAsDefault)
+        XCTAssertTrue(workspace.modelPreferences(forRuntime: agent.id).hiddenModelIDs.contains(model.id))
+    }
 
     func testRuntimeEnvironmentsPersistIndependentlyAndRemovalIsAtomic() async throws {
         let store = MemoryWorkspaceStore()
@@ -948,78 +1285,140 @@ private final class WorkspaceTestRuntime: AgentRuntime, @unchecked Sendable {
         XCTAssertEqual(workspace.viewed?.controller.draft, "kept after closing the tab")
     }
 
-    func testRenamedAppOpensLegacyWorkspaceStoreWithSessionDraft() async throws {
+    func testDefaultWorkspaceInitializesNewZivviStore() async throws {
         let support = try directory()
         defer { try? FileManager.default.removeItem(at: support) }
-        let legacy = support.appendingPathComponent("Pikachu/Workspace/workspace.store")
-        let defaultBeforeUpgrade = AppSettings.workspaceStoreURL(stateDirectory: nil, applicationSupport: support)
-        XCTAssertEqual(defaultBeforeUpgrade, support.appendingPathComponent("Zivvi/Workspace/workspace.store"))
-        try FileManager.default.createDirectory(at: legacy.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-        // Mirror the store configuration shipped before the rename.
-        let schema = Schema(versionedSchema: WorkspaceSchemaV1.self)
-        let config = ModelConfiguration("Pikachu", schema: schema, url: legacy, cloudKitDatabase: .none)
-        let container = try ModelContainer(for: schema, configurations: [config])
-        let context = ModelContext(container)
-        let project = ProjectRecord(id: UUID(), path: support.path)
+        let url = AppSettings.workspaceStoreURL(stateDirectory: nil, applicationSupport: support)
+        XCTAssertEqual(url, support.appendingPathComponent("Zivvi/Workspace/workspace.store"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        let store = try SwiftDataWorkspaceStore(url: url)
+        let snapshot = try await store.load()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertTrue(snapshot.projects.isEmpty)
+        XCTAssertTrue(snapshot.sessions.isEmpty)
+        XCTAssertNil(snapshot.selectedSessionID)
+    }
+
+    func testDefaultWorkspaceIgnoresLegacyStoreAndReopensZivviData() async throws {
+        let support = try directory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let legacyURL = support.appendingPathComponent("Pikachu/Workspace/workspace.store")
+        let currentURL = support.appendingPathComponent("Zivvi/Workspace/workspace.store")
+        let legacyStore = try SwiftDataWorkspaceStore(url: legacyURL)
+        let legacyProject = ProjectRecord(path: support.appendingPathComponent("legacy-project").path)
+        var legacySession = SessionReference(projectID: legacyProject.id, runtimeID: RuntimeAgentProfile.antigravityRuntimeID)
+        legacySession.draft = "legacy draft"
+        var legacySnapshot = WorkspaceSnapshot()
+        legacySnapshot.revision = 7
+        legacySnapshot.projects = [legacyProject]
+        legacySnapshot.sessions = [legacySession]
+        try await legacyStore.save(legacySnapshot)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: currentURL.path))
+        let resolvedURL = AppSettings.workspaceStoreURL(stateDirectory: nil, applicationSupport: support)
+        XCTAssertEqual(resolvedURL, currentURL)
+        XCTAssertEqual(AppSettings.defaultPastedImagesDirectory(stateDirectory: nil, applicationSupport: support),
+                       support.appendingPathComponent("Zivvi/Pasted Images", isDirectory: true))
+        let currentStore = try SwiftDataWorkspaceStore(url: resolvedURL)
+        let initial = try await currentStore.load()
+        XCTAssertTrue(initial.projects.isEmpty)
+        XCTAssertTrue(initial.sessions.isEmpty)
+
+        let project = ProjectRecord(path: support.appendingPathComponent("current-project").path)
         var session = SessionReference(projectID: project.id, runtimeID: RuntimeAgentProfile.antigravityRuntimeID)
-        session.draft = "legacy draft"
-        session.runtimeSessionID = "legacy-agent-session"
+        session.draft = "Zivvi draft"
+        session.runtimeSessionID = "agent-session"
         var snapshot = WorkspaceSnapshot()
         snapshot.revision = 3
         snapshot.projects = [project]
         snapshot.sessions = [session]
         snapshot.selectedSessionID = session.id
-        context.insert(WorkspaceSchemaV1.Library(revision: snapshot.revision, payload: try JSONEncoder().encode(snapshot)))
-        try context.save()
+        try await currentStore.save(snapshot)
 
-        let actual = AppSettings.workspaceStoreURL(stateDirectory: nil, applicationSupport: support)
-        XCTAssertEqual(actual, legacy)
-        XCTAssertEqual(AppSettings.defaultPastedImagesDirectory(stateDirectory: nil, applicationSupport: support),
-                       support.appendingPathComponent("Pikachu/Pasted Images", isDirectory: true))
-        let store = try SwiftDataWorkspaceStore(url: actual)
-        let loaded = try await store.load()
-        XCTAssertEqual(loaded.projects.map(\.id), [project.id])
-        XCTAssertEqual(loaded.sessions, [session])
-        XCTAssertEqual(loaded.selectedSessionID, session.id)
-        XCTAssertEqual(loaded.revision, 3)
-        let isolated = support.appendingPathComponent("isolated", isDirectory: true)
-        XCTAssertEqual(AppSettings.workspaceStoreURL(stateDirectory: isolated, applicationSupport: support),
-                       isolated.appendingPathComponent("workspace.store"))
+        let reopenedURL = AppSettings.workspaceStoreURL(stateDirectory: nil, applicationSupport: support)
+        XCTAssertEqual(reopenedURL, currentURL)
+        let reopened = try SwiftDataWorkspaceStore(url: reopenedURL)
+        let restored = try await reopened.load()
+        XCTAssertEqual(restored.projects, [project])
+        XCTAssertEqual(restored.sessions, [session])
+        XCTAssertEqual(restored.selectedSessionID, session.id)
+        XCTAssertEqual(restored.revision, snapshot.revision)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacyURL.path))
     }
 
-    func testLegacyPreferencesImportOnceWithoutOverwritingNewSettings() throws {
-        let source = "test.pikachu.\(UUID())"
-        let destination = "test.zivvi.\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: destination))
+    func testStateDirectoryArgumentIsolatesWorkspaceAndPastedImages() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let support = root.appendingPathComponent("Application Support", isDirectory: true)
+        let isolated = root.appendingPathComponent("isolated", isDirectory: true).standardizedFileURL
+        let suite = "WorkspaceTests.\(UUID())"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: preferences, arguments: ["Zivvi", "--state-dir", isolated.path],
+                                   applicationSupport: support)
+
+        XCTAssertEqual(settings.stateURL, isolated.appendingPathComponent("workspace.store"))
+        XCTAssertEqual(settings.pastedImagesDirectory, isolated.appendingPathComponent("Pasted Images", isDirectory: true))
+        let store = try SwiftDataWorkspaceStore(url: settings.stateURL)
+        let snapshot = try await store.load()
+        XCTAssertTrue(snapshot.sessions.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: settings.stateURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: support.path))
+    }
+
+    func testAppSettingsUsesCurrentPreferencesWhileLegacyDomainExists() throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let legacySuite = "test.pikachu.\(UUID())"
+        let currentSuite = "test.zivvi.\(UUID())"
+        let legacy = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+        let current = try XCTUnwrap(IsolatedWorkspaceDefaults(suiteName: currentSuite))
         defer {
-            defaults.removePersistentDomain(forName: source)
-            defaults.removePersistentDomain(forName: destination)
+            legacy.removePersistentDomain(forName: legacySuite)
+            current.removePersistentDomain(forName: currentSuite)
         }
-        defaults.setPersistentDomain([
-            InterfaceLanguage.preference: "en", "AppleLanguages": ["en"],
-            ComposerSendShortcut.preference: "returnKey", InterfaceFontSize.preferenceKey: "old-font",
-            FileOpenConfiguration.preferenceKey: "custom", FileOpenConfiguration.commandKey: "code {path}",
-            "unrelated-legacy-value": true,
-        ], forName: source)
-        defaults.setPersistentDomain([
-            InterfaceLanguage.preference: "system", InterfaceFontSize.preferenceKey: "new-font",
-        ], forName: destination)
+        let legacyValues: [String: Any] = [
+            InterfaceLanguage.preference: InterfaceLanguage.english.rawValue,
+            "AppleLanguages": ["en"],
+            ComposerSendShortcut.preference: ComposerSendShortcut.returnKey.rawValue,
+            InterfaceFontSize.preferenceKey: InterfaceFontSize.extraLarge.rawValue,
+            FileOpenConfiguration.preferenceKey: FileOpenPreference.custom.rawValue,
+            FileOpenConfiguration.commandKey: "legacy {path}",
+            TaskNotifications.preference: true,
+        ]
+        legacy.setPersistentDomain(legacyValues, forName: legacySuite)
 
-        AppSettings.migrateLegacyPreferences(in: defaults, from: source, to: destination)
-        var imported = try XCTUnwrap(defaults.persistentDomain(forName: destination))
-        XCTAssertEqual(imported[InterfaceLanguage.preference] as? String, "system")
-        XCTAssertNil(imported["AppleLanguages"])
-        XCTAssertEqual(imported[ComposerSendShortcut.preference] as? String, "returnKey")
-        XCTAssertEqual(imported[InterfaceFontSize.preferenceKey] as? String, "new-font")
-        XCTAssertEqual(imported[FileOpenConfiguration.preferenceKey] as? String, "custom")
-        XCTAssertEqual(imported[FileOpenConfiguration.commandKey] as? String, "code {path}")
-        XCTAssertNil(imported["unrelated-legacy-value"])
+        let initial = AppSettings(defaults: current, arguments: [], applicationSupport: root)
+        XCTAssertEqual(initial.interfaceLanguage, .system)
+        XCTAssertEqual(initial.composerSendShortcut, .commandReturn)
+        XCTAssertEqual(initial.interfaceFontSize, .standard)
+        XCTAssertEqual(initial.fileOpen, .init())
+        XCTAssertFalse(initial.notifications.enabled)
+        XCTAssertTrue(current.persistentDomain(forName: currentSuite)?.isEmpty ?? true)
 
-        imported.removeValue(forKey: FileOpenConfiguration.commandKey)
-        defaults.setPersistentDomain(imported, forName: destination)
-        AppSettings.migrateLegacyPreferences(in: defaults, from: source, to: destination)
-        XCTAssertNil(defaults.persistentDomain(forName: destination)?[FileOpenConfiguration.commandKey])
+        initial.interfaceLanguage = .simplifiedChinese
+        initial.composerSendShortcut = .returnKey
+        initial.interfaceFontSize = .compact
+        let fileOpen = FileOpenConfiguration(preference: .custom, customCommand: "code {path}")
+        initial.fileOpen = fileOpen
+        current.set(true, forKey: TaskNotifications.preference)
+
+        let restored = AppSettings(defaults: current, arguments: [], applicationSupport: root)
+        XCTAssertEqual(restored.interfaceLanguage, .simplifiedChinese)
+        XCTAssertEqual(restored.composerSendShortcut, .returnKey)
+        XCTAssertEqual(restored.interfaceFontSize, .compact)
+        XCTAssertEqual(restored.fileOpen, fileOpen)
+        XCTAssertTrue(restored.notifications.enabled)
+        XCTAssertEqual(current.persistentDomain(forName: currentSuite)?["AppleLanguages"] as? [String], ["zh-Hans"])
+
+        restored.interfaceLanguage = .system
+        restored.notifications.setEnabled(false)
+        XCTAssertNil(current.persistentDomain(forName: currentSuite)?["AppleLanguages"])
+        let updated = AppSettings(defaults: current, arguments: [], applicationSupport: root)
+        XCTAssertEqual(updated.interfaceLanguage, .system)
+        XCTAssertFalse(updated.notifications.enabled)
+        XCTAssertEqual(legacy.persistentDomain(forName: legacySuite) as NSDictionary?, legacyValues as NSDictionary)
     }
     func testSameDirectorySessionsKeepPendingRequestsAndStopsIndependent() async throws {
         let root = try directory()

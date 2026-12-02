@@ -7,10 +7,11 @@ enum WorkbenchModal: Identifiable {
     case interaction(RuntimeInteraction, SessionController, String, projectDirectory: String?)
     case toolFailures([TranscriptItem])
     case taskPlan(SessionController)
-    case settings(SettingsSection)
-    case chooseSessionProject
+    case settings(SettingsSection, preferredProjectID: UUID? = nil)
+    case chooseSessionProject(fromWorkspaceHome: Bool)
     case importACPHistory(UUID, String)
     case confirmation(ConfirmationRequest)
+    case deleteACPHistory(id: UUID, target: RemoteHistoryDeletionTarget, revision: Int, title: String)
     var id: String {
         switch self {
         case .interaction(let request, _, _, _): request.id
@@ -20,6 +21,7 @@ enum WorkbenchModal: Identifiable {
         case .chooseSessionProject: "choose-session-project"
         case .importACPHistory: "import-acp-history"
         case .confirmation(let request): request.id.uuidString
+        case .deleteACPHistory(let id, _, _, _): id.uuidString
         }
     }
 }
@@ -205,7 +207,7 @@ struct InteractionView: View {
             switch request.kind {
             case .select:
                 InteractionChoices(options: request.authenticationMethods.isEmpty ? request.options : request.authenticationMethods.map { method in
-                    method.kind == .terminal ? String(localized: "\(method.name)（终端）") : method.name
+                    method.displayName(in: request.authenticationMethods)
                 }, selection: $selection)
             case .input:
                 TextField(request.placeholder.isEmpty ? String(localized: "回复内容") : request.placeholder, text: $text)
@@ -715,7 +717,17 @@ struct ToolFailureDetailsSheet: View {
 
 struct TaskPlanDetailsSheet: View {
     let controller: SessionController
+    let canOpenFile: (URL) -> Bool
+    let openFile: (URL) -> Void
     let close: () -> Void
+
+    init(controller: SessionController, canOpenFile: @escaping (URL) -> Bool = { _ in false },
+         openFile: @escaping (URL) -> Void = { _ in }, close: @escaping () -> Void) {
+        self.controller = controller
+        self.canOpenFile = canOpenFile
+        self.openFile = openFile
+        self.close = close
+    }
 
     var body: some View {
         let entries = controller.plan
@@ -734,7 +746,7 @@ struct TaskPlanDetailsSheet: View {
                     }
                 }
                 ZivviDivider().padding(.vertical, ZivviSpacing.dialogItemGap)
-                if entries.isEmpty {
+                if !controller.hasTaskPlans {
                     Text("当前暂无任务计划。")
                         .zivviFont(.callout)
                         .foregroundStyle(.secondary)
@@ -743,24 +755,20 @@ struct TaskPlanDetailsSheet: View {
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
-                            ForEach(entries) { entry in
-                                HStack(alignment: .top, spacing: 10) {
-                                    LightningIconView(systemName: statusIcon(for: entry.status), size: 15)
-                                        .foregroundStyle(statusColor(for: entry.status))
-                                        .frame(width: 16, height: 18)
-                                        .accessibilityHidden(true)
-                                    Text(verbatim: entry.content)
-                                        .zivviFont(.callout)
-                                        .textSelection(.enabled)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    Text(statusLabel(for: entry.status))
-                                        .zivviFont(.caption)
-                                        .foregroundStyle(statusColor(for: entry.status))
-                                        .fixedSize()
+                            planEntries(entries)
+                            ForEach(controller.identifiedPlans) { plan in
+                                if plan.id != controller.identifiedPlans.first?.id || !entries.isEmpty {
+                                    ZivviDivider()
                                 }
-                                .padding(ZivviSpacing.contentInset)
-                                .flatSurface(ZivviTheme.mutedSurface, radius: 9)
+                                switch plan.content {
+                                case .items(let entries):
+                                    planEntries(entries)
+                                case .markdown(let content, let path):
+                                    MarkdownContent(text: content, streaming: false, width: 690)
+                                    if let file = path.map({ URL(fileURLWithPath: $0) }), canOpenFile(file) {
+                                        Button("打开计划文件") { openFile(file) }
+                                    }
+                                }
                             }
                         }
                         .padding(1)
@@ -782,6 +790,28 @@ struct TaskPlanDetailsSheet: View {
         }
         .frame(width: 740)
         .accessibilityIdentifier("composer-task-plan-details")
+    }
+
+    private func planEntries(_ entries: [RuntimePlanEntry]) -> some View {
+        ForEach(entries) { entry in
+            HStack(alignment: .top, spacing: 10) {
+                LightningIconView(systemName: statusIcon(for: entry.status), size: 15)
+                    .foregroundStyle(statusColor(for: entry.status))
+                    .frame(width: 16, height: 18)
+                    .accessibilityHidden(true)
+                Text(verbatim: entry.content)
+                    .zivviFont(.callout)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(statusLabel(for: entry.status))
+                    .zivviFont(.caption)
+                    .foregroundStyle(statusColor(for: entry.status))
+                    .fixedSize()
+            }
+            .padding(ZivviSpacing.contentInset)
+            .flatSurface(ZivviTheme.mutedSurface, radius: 9)
+        }
     }
 
     private func statusIcon(for status: RuntimePlanEntry.Status) -> String {
@@ -1189,12 +1219,12 @@ struct ToolApprovalFooter: View {
     }
 
     private var permissionChoices: some View {
-        let cancelOptionID = options.first(where: \.isReject)?.id
+        let cancelOptionID = options.first(where: \.isReject)?.idBytes
         return PermissionOptionFlowLayout(spacing: 8) {
-            ForEach(options) { option in
+            ForEach(options, id: \.idBytes) { option in
                 Button { reply(.permissionOption(option.id)) } label: { Text(verbatim: option.name) }
                     .buttonStyle(FlatControlButtonStyle(treatment: option.kind == .allowOnce ? .prominent : .outlined))
-                    .keyboardShortcut(option.id == cancelOptionID ? .cancelAction : nil)
+                    .keyboardShortcut(option.idBytes == cancelOptionID ? .cancelAction : nil)
                     .accessibilityIdentifier("permission-option-\(option.id)")
                     .disabled(awaitingToolDetails && !option.isReject)
             }
@@ -2031,5 +2061,270 @@ private struct PermissionOptionFlowLayout: Layout {
         }
         if !current.items.isEmpty { rows.append(current) }
         return rows
+    }
+}
+
+struct SessionDirectedMessageView: View {
+    let message: RuntimeSessionMessage
+    let width: CGFloat
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ZivviSpacing.dialogLabelGap) {
+            if let sender = message.sender, let recipient = message.recipient {
+                Text("会话消息 · \(sender) → \(recipient)")
+            } else if let sender = message.sender {
+                Text("来自会话 \(sender)")
+            } else if let recipient = message.recipient {
+                Text("发往会话 \(recipient)")
+            } else {
+                Text("会话消息")
+            }
+            if !message.text.isEmpty {
+                MarkdownContent(text: message.text, streaming: false, width: width)
+            }
+        }
+        .zivviFont(.caption)
+    }
+}
+
+struct SubagentPanel: View {
+    let controller: SessionController
+    @State private var expanded = false
+    @State private var selected: Data?
+    @State private var contentWidth: CGFloat = 320
+
+    var body: some View {
+        let available = controller.subagents
+        let nodes = Dictionary(grouping: available, by: { Data($0.parentID.utf8) })
+        let ids = Set(available.map(\.id))
+        let roots = available.filter { !ids.contains(Data($0.parentID.utf8)) }
+        DisclosureGroup(isExpanded: $expanded) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
+                    ForEach(roots) { child in
+                        SubagentBranch(child: child, children: nodes, selected: $selected)
+                    }
+                    if let selected, let session = available.first(where: { $0.id == selected }) {
+                        ZivviDivider()
+                        SubagentDetails(session: session, controller: controller, width: contentWidth, selected: $selected)
+                            .id(session.id)
+                    }
+                }
+                .padding(.vertical, ZivviSpacing.dialogItemGap)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(maxHeight: 300)
+        } label: {
+            Text("子会话").zivviFont(.caption, weight: .semibold)
+        }
+        .disclosureGroupStyle(FlatDisclosureStyle())
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            contentWidth = max(1, width - ZivviSpacing.contentInset * 2)
+        }
+    }
+}
+
+private struct SubagentBranch: View {
+    let child: RuntimeSubagent
+    let children: [Data: [RuntimeSubagent]]
+    @Binding var selected: Data?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ZivviSpacing.dialogLabelGap) {
+            Button {
+                selected = child.id
+            } label: {
+                HStack {
+                    Text(verbatim: child.title ?? child.sessionID).lineLimit(1)
+                    Spacer()
+                    Text(status).foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(FlatControlButtonStyle())
+            .accessibilityAddTraits(selected == child.id ? .isSelected : [])
+            if let nested = children[child.id] {
+                ForEach(nested) { node in
+                    SubagentBranch(child: node, children: children, selected: $selected)
+                }
+                .padding(.leading, ZivviSpacing.contentInset)
+            }
+        }
+        .zivviFont(.caption)
+    }
+
+    private var status: LocalizedStringResource {
+        switch (child.state, child.stopReason) {
+        case ("running", _): "进行中"
+        case ("requires_action", _): "等待操作"
+        case ("idle", "cancelled"): "已停止"
+        case ("idle", "error"): "子会话出错"
+        case ("idle", _): "空闲"
+        default: "状态未确认"
+        }
+    }
+}
+
+private struct SubagentDetails: View {
+    let session: RuntimeSubagent
+    let controller: SessionController
+    let width: CGFloat
+    @Binding var selected: Data?
+    @State private var requestingStop = false
+    @State private var stopError: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
+            HStack {
+                Text(verbatim: session.title ?? session.sessionID)
+                    .zivviFont(.callout, weight: .semibold)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                if session.canCancel, session.state != "idle" {
+                    Button(requestingStop ? "正在停止子会话" : "停止子会话") {
+                        requestingStop = true
+                        stopError = nil
+                        Task {
+                            do { try await controller.stopSubagent(session.sessionID) }
+                            catch {
+                                stopError = (error as? RuntimeFailure)?.detail ?? error.localizedDescription
+                                requestingStop = false
+                            }
+                        }
+                    }
+                    .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
+                    .disabled(requestingStop || controller.connection != .connected)
+                }
+            }
+            if let stopError { Text(verbatim: stopError).foregroundStyle(ZivviTheme.errorText) }
+            if let error = session.error, session.state == "idle" {
+                Text(verbatim: error).foregroundStyle(ZivviTheme.errorText)
+            }
+            if let detail = session.detail { Text(verbatim: detail) }
+            if let cwd = session.workingDirectory {
+                Text(verbatim: cwd).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            if let context = session.usage?.context, let tokens = context.tokens {
+                if let window = context.window {
+                    Text("上下文用量 \(tokens)/\(window)")
+                } else {
+                    Text("上下文用量 \(tokens)")
+                }
+            }
+            if let cost = session.reportedCost {
+                Text("费用 \(cost.amount.formatted()) \(cost.currency)")
+            }
+            if let thought = session.thought, session.state == "running" || session.state == "requires_action" {
+                DisclosureGroup("思考") {
+                    MarkdownContent(text: thought, streaming: false, width: width)
+                }
+            }
+            ForEach(session.selectOptions, id: \.identity) { option in
+                LabeledContent(option.name, value: option.value)
+            }
+            ForEach(session.booleanOptions, id: \.identity) { option in
+                Toggle(isOn: .constant(option.value)) { Text(verbatim: option.name) }
+                    .toggleStyle(.switch)
+                    .disabled(true)
+            }
+            childPlanEntries(session.legacyPlan)
+            ForEach(session.plans) { plan in
+                switch plan.content {
+                case .items(let entries):
+                    childPlanEntries(entries)
+                case .markdown(let text, _):
+                    MarkdownContent(text: text, streaming: false, width: width)
+                }
+            }
+            ForEach(session.history) { item in
+                if let message = item.sessionMessage {
+                    SessionDirectedMessageView(message: message, width: width)
+                    images(message.images)
+                    if let audio = message.audio { ProtocolTranscriptAudio(content: audio) }
+                } else if let tool = item.tool {
+                    childTool(tool)
+                } else if let compaction = item.compaction {
+                    DisclosureGroup("上下文压缩") {
+                        MarkdownContent(text: compaction.summary, streaming: false, width: width)
+                        if let error = compaction.error { Text(verbatim: error) }
+                        images(compaction.images)
+                        if let audio = compaction.audio { ProtocolTranscriptAudio(content: audio) }
+                    }
+                } else {
+                    MarkdownContent(text: item.text, streaming: false, width: width)
+                    images(item.images ?? [])
+                    if let audio = item.audio { ProtocolTranscriptAudio(content: audio) }
+                    if let links = item.resources, !links.isEmpty { ProtocolResourceLinks(links: links) }
+                }
+            }
+        }
+        .zivviFont(.caption)
+        .onChange(of: session.stopReason) { _, _ in requestingStop = false }
+        .onChange(of: session.state) { _, state in
+            if state == nil || state == "unknown" || state == "idle" { requestingStop = false }
+        }
+        .onChange(of: session.canCancel) { _, canCancel in
+            if !canCancel { requestingStop = false }
+        }
+    }
+
+    @ViewBuilder private func images(_ images: [Data]) -> some View {
+        if !images.isEmpty {
+            ProtocolTranscriptImages(data: images, width: width,
+                                    thumbnailSize: 110, onPreviewImage: nil, contentChanged: {})
+        }
+    }
+
+    private func childPlanEntries(_ entries: [RuntimePlanEntry]) -> some View {
+        ForEach(entries) { entry in
+            Label(entry.content, systemImage: entry.status == .completed ? "checkmark.circle" : "circle")
+        }
+    }
+
+    private func childTool(_ tool: RuntimeTool) -> some View {
+        DisclosureGroup {
+            if let programName = tool.programName {
+                ToolProgramName(name: tool.name, programName: programName)
+            }
+            if let preview = tool.editPreview {
+                ToolEditFileList(preview: preview) { edit in
+                    childToolEdit(edit, completed: tool.state == .completed)
+                }
+            } else if let edit = tool.editArguments, edit.replacementCount > 0 {
+                childToolEdit(edit, completed: tool.state == .completed)
+            }
+            if !tool.arguments.isEmpty { Text(verbatim: tool.arguments).textSelection(.enabled) }
+            if !tool.output.isEmpty { Text(verbatim: tool.output).textSelection(.enabled) }
+            ToolOutputMedia(tool: tool, name: tool.summary ?? tool.name)
+            let references = (tool.sessionReferences ?? []).map { Data($0.utf8) }
+            ForEach(controller.subagents.filter { references.contains($0.id) }) { child in
+                Button { selected = child.id } label: {
+                    Text(verbatim: child.title ?? child.sessionID)
+                }
+            }
+        } label: {
+            let status: LocalizedStringResource = switch tool.state {
+            case .running: session.state == "running" || session.state == "requires_action" ? "进行中" : "状态未确认"
+            case .completed: "已完成"
+            case .failed: "执行失败"
+            case .interrupted: "已停止"
+            }
+            HStack {
+                Text(verbatim: tool.summary ?? tool.name)
+                Spacer()
+                Text(status).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func childToolEdit(_ edit: RuntimeTool.EditArguments, completed: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: edit.path)
+                .zivviFont(.caption, design: .monospaced)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .help(edit.path)
+            ToolEditDetails(edit: edit, completed: completed).equatable()
+        }
     }
 }

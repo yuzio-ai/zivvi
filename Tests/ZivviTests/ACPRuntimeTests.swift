@@ -95,6 +95,161 @@ final class ACPRuntimeTests: XCTestCase {
         )
     }
 
+    func testDisabledSharedAgentKeepsBoundSessionUntilItCloses() async throws {
+        let root = try makeTempDir(prefix: "zivvi-disabled-acp")
+        let pool = ACPConnectionPool()
+        addTeardownBlock {
+            _ = await pool.shutdown(force: true)
+            try FileManager.default.removeItem(at: root)
+        }
+        try Data("fixture".utf8).write(to: root.appendingPathComponent("fixture.txt"))
+        let permissionStore = ACPClientPermissionStore()
+        var agent = RuntimeAgentProfile(id: "acp:fake", name: "Fake", executablePath: "/usr/bin/python3",
+                                        clientPermissions: [.readFiles])
+        permissionStore.update([agent])
+        var config = fakeConfig(workspace: root, extraArgs: ["--v1-extended"])
+        config.clientPermissions = [.readFiles]
+        config.permissionStore = permissionStore
+        let receipts = root.appendingPathComponent("receipts")
+        await pool.configure([config], receipts: receipts, sequence: 1)
+        let first = ACPRuntime(configuration: config, pool: pool)
+        let events = ACPEventRecorder(runtime: first)
+        defer { events.cancel() }
+        _ = try await first.connect()
+        let originalConnection = await first.sharedConnectionImpact()?.connectionID
+        let connectionID = try XCTUnwrap(originalConnection)
+        let reportedVersion = await pool.reportedAgentVersion(for: config, status: .ready(connectionID))
+        XCTAssertEqual(reportedVersion, "1.0.0")
+        var otherConfiguration = config
+        otherConfiguration.arguments.append("--changed")
+        let otherVersion = await pool.reportedAgentVersion(for: otherConfiguration, status: .ready(connectionID))
+        XCTAssertNil(otherVersion)
+        agent.enabled = false
+        permissionStore.update([agent])
+        await pool.configure([], receipts: receipts, sequence: 2, disabledAgents: [config.runtimeID])
+        let retiredVersion = await pool.reportedAgentVersion(for: config, status: .ready(connectionID))
+        XCTAssertNil(retiredVersion)
+        let unopened = ACPRuntime(configuration: config, pool: pool)
+        do {
+            _ = try await unopened.connect()
+            XCTFail("Disabled profile opened a new connection")
+        } catch is CancellationError {}
+        _ = try await first.send(.init(text: "verify-client-read-only"))
+        let finished = await events.waitUntil { events in
+            events.contains { if case .settled(aborted: false) = $0 { return true }; return false }
+        }
+        XCTAssertTrue(finished)
+        XCTAssertFalse(events.events.contains { if case .failure = $0 { return true }; return false })
+        let retainedConnection = await first.sharedConnectionImpact()?.connectionID
+        XCTAssertEqual(retainedConnection, originalConnection)
+        try await first.close(force: false)
+        let cleaned = await pool.shutdown()
+        XCTAssertTrue(cleaned)
+    }
+
+    func testDedicatedAgentRetainsVersionFromInitialization() async throws {
+        let root = try makeTempDir(prefix: "zivvi-dedicated-version")
+        let pool = ACPConnectionPool()
+        addTeardownBlock {
+            _ = await pool.shutdown(force: true)
+            try FileManager.default.removeItem(at: root)
+        }
+        let config = fakeConfig(workspace: root)
+        let receipts = root.appendingPathComponent("receipts")
+        await pool.configure([config], receipts: receipts, sequence: 1)
+        let host = try await pool.connection(for: config)
+        XCTAssertNil(host)
+        let version = await pool.reportedAgentVersion(for: config, status: .dedicated(.missingSessionClose))
+        XCTAssertEqual(version, "1.0.0")
+    }
+
+    func testChangedAgentExecutableBlocksNewLaunchButKeepsAuthorizedTerminals() async throws {
+        let root = try makeTempDir(prefix: "zivvi-executable-approval")
+        let wrapper = root.appendingPathComponent("fake-agent")
+        try Data("#!/bin/sh\nexec /usr/bin/python3 \"$@\"\n".utf8).write(to: wrapper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: wrapper.path)
+        var config = fakeConfig(workspace: root, extraArgs: ["--v1-extended"])
+        config.executable = wrapper
+        config.executableApproval = RuntimeACPExecutableApproval.capture(wrapper)
+        config.clientPermissions = [.terminals]
+        let existing = ACPRuntime(configuration: config)
+        addTeardownBlock {
+            try await existing.close(force: true)
+            try FileManager.default.removeItem(at: root)
+        }
+        let events = ACPEventRecorder(runtime: existing)
+        defer { events.cancel() }
+        _ = try await existing.connect()
+
+        let file = try FileHandle(forWritingTo: wrapper)
+        try file.seekToEnd()
+        try file.write(contentsOf: Data("# Synthetic upgrade\n".utf8))
+        try file.close()
+
+        let check = await ACPRuntime.verifyHandshake(config)
+        XCTAssertEqual(check.dependencyFailure, .executable)
+        let unopened = ACPRuntime(configuration: config)
+        do {
+            _ = try await unopened.connect()
+            XCTFail("An unapproved executable was launched")
+        } catch let failure as RuntimeFailure {
+            XCTAssertEqual(failure.kind, .setup)
+        }
+
+        _ = try await existing.send(.init(text: "verify-client-terminal-only"))
+        let finished = await events.waitUntil { events in
+            events.contains { if case .settled(aborted: false) = $0 { return true }; return false }
+        }
+        XCTAssertTrue(finished)
+        XCTAssertFalse(events.events.contains { if case .failure = $0 { return true }; return false })
+        try await existing.close(force: false)
+    }
+
+    func testHandshakeVerificationDoesNotCreateASession() async throws {
+        let directory = try makeTempDir(prefix: "zivvi-handshake-acp")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let receipts = directory.appendingPathComponent("fixture.jsonl")
+        let config = fakeConfig(workspace: directory, extraArgs: [
+            "--receipt-path", receipts.path, "--require-auth", "--v1-extended"
+        ])
+        let result = await ACPRuntime.verifyHandshake(config)
+        XCTAssertTrue(result.isReady)
+        XCTAssertFalse(result.authRequired)
+        XCTAssertEqual(result.protocolVersion, .compatible(1))
+        XCTAssertFalse(result.cleanupUnconfirmed)
+        let log = try String(contentsOf: receipts, encoding: .utf8)
+        XCTAssertTrue(log.contains("initialize"))
+        XCTAssertFalse(log.contains("session/new"))
+        XCTAssertFalse(log.contains("session/prompt"))
+    }
+
+    func testModelProbeAuthenticationAndCancellationDuringInitialization() async throws {
+        let root = try makeTempDir(prefix: "zivvi-cancel-model-probe")
+        defer { try? FileManager.default.removeItem(at: root) }
+        do {
+            _ = try await ACPRuntime.inspectModels(fakeConfig(workspace: root, extraArgs: ["--require-auth"]))
+            XCTFail("Expected the probe session to require authentication")
+        } catch let failure as RuntimeFailure {
+            XCTAssertEqual(failure.kind, .authentication)
+        }
+
+        let log = root.appendingPathComponent("receipt.jsonl")
+        let gate = root.appendingPathComponent("unreleased-initialize")
+        let config = fakeConfig(workspace: root, extraArgs: ["--receipt-path", log.path, "--initialize-gate", gate.path])
+        let probe = Task { try await ACPRuntime.inspectModels(config) }
+        defer { probe.cancel() }
+        try await Self.waitForWireEvent("initialize", at: log)
+        let cancellationTime = ContinuousClock.now
+        probe.cancel()
+        do {
+            _ = try await probe.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertLessThan(cancellationTime.duration(to: .now), .seconds(5))
+        let contents = try String(contentsOf: log, encoding: .utf8)
+        XCTAssertFalse(contents.contains("session/new"))
+    }
+
     func testSharedConnectionRoutesWorktreesHistoryAndIndependentClose() async throws {
         let root = try makeTempDir()
         let pool = ACPConnectionPool()
@@ -173,6 +328,51 @@ final class ACPRuntimeTests: XCTestCase {
         XCTAssertEqual(lines.filter { $0.contains(#""initialize""#) }.count, 1)
         let clean = await pool.shutdown()
         XCTAssertTrue(clean)
+    }
+
+    func testRemoteListFiltersOtherWorkspacesAndRepeatedDeleteSucceeds() async throws {
+        let root = try makeTempDir()
+        let pool = ACPConnectionPool()
+        addTeardownBlock {
+            _ = await pool.shutdown(force: true)
+            try FileManager.default.removeItem(at: root)
+        }
+        let directoryA = root.appendingPathComponent("worktree-a")
+        let directoryB = root.appendingPathComponent("worktree-b")
+        for directory in [directoryA, directoryB] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let configA = fakeConfig(workspace: directoryA, extraArgs: ["--v1-extended", "--ignore-session-list-cwd"])
+        var configB = configA
+        configB.workspace = directoryB
+        await pool.configure([configA], receipts: root.appendingPathComponent("receipts"), sequence: 1)
+        let first = ACPRuntime(configuration: configA, pool: pool)
+        let remote = ACPRuntime(configuration: configB, pool: pool)
+        let last = ACPRuntime(configuration: configA, pool: pool)
+        let firstSession = try await first.connect()
+        _ = try await remote.connect()
+        let lastSession = try await last.connect()
+        let control = try await ACPAgentConnection.open(configA, pool: pool)
+
+        let page = try await control.list(cursor: nil)
+        XCTAssertEqual(page.sessions.map(\.id), [firstSession.id])
+        let filtered = try await control.list(cursor: XCTUnwrap(page.nextCursor))
+        XCTAssertTrue(filtered.sessions.isEmpty)
+        let final = try await control.list(cursor: XCTUnwrap(filtered.nextCursor))
+        XCTAssertEqual(final.sessions.map(\.id), [lastSession.id])
+        XCTAssertNil(final.nextCursor)
+
+        try await first.close(force: false)
+        try await control.delete(sessionID: firstSession.id)
+        try await control.delete(sessionID: firstSession.id)
+        let afterDeletion = try await control.list(cursor: nil)
+        XCTAssertTrue(afterDeletion.sessions.isEmpty)
+        let remaining = try await control.list(cursor: XCTUnwrap(afterDeletion.nextCursor))
+        XCTAssertEqual(remaining.sessions.map(\.id), [lastSession.id])
+        XCTAssertNil(remaining.nextCursor)
+        try await control.close()
+        try await last.close(force: false)
+        try await remote.close(force: false)
     }
 
     func testMissingAndRejectedSessionCloseUseDedicatedCompatibilityPath() async throws {
@@ -280,6 +480,51 @@ final class ACPRuntimeTests: XCTestCase {
         XCTAssertEqual(peer?.runtimeIDs, [a.instanceID, b.instanceID])
         try await a.close(force: true)
         try await b.close(force: false)
+    }
+
+    func testFailedSharedCloseQuarantinesChildServicesAndKeepsPeer() async throws {
+        for ignoreResponse in [false, true] {
+            let root = try makeTempDir()
+            let pool = ACPConnectionPool()
+            addTeardownBlock {
+                _ = await pool.shutdown(force: true)
+                try FileManager.default.removeItem(at: root)
+            }
+            let gate = root.appendingPathComponent("after-close")
+            let receipt = root.appendingPathComponent("wire.jsonl")
+            try Data("Synthetic note".utf8).write(to: root.appendingPathComponent("fixture.txt"))
+            var config = fakeConfig(workspace: root, extraArgs: [
+                "--v1-extended", "--child-close-probe-gate", gate.path, "--receipt-path", receipt.path,
+            ] + (ignoreResponse ? ["--ignore-session-close"] : []))
+            config.clientPermissions = [.readFiles]
+            await pool.configure([config], receipts: root.appendingPathComponent("receipts"), sequence: 1)
+            let closing = ACPRuntime(configuration: config, pool: pool)
+            let peer = ACPRuntime(configuration: config, pool: pool)
+            let observer = ACPEventRecorder(runtime: closing)
+            let peerObserver = ACPEventRecorder(runtime: peer)
+            defer { observer.cancel(); peerObserver.cancel() }
+            _ = try await closing.connect()
+            _ = try await peer.connect()
+            _ = try await closing.send(.init(text: "register close probe"))
+            let ready = await observer.waitUntil { events in
+                events.contains { if case .subagentUpdated = $0 { return true }; return false } &&
+                events.contains { if case .settled = $0 { return true }; return false }
+            }
+            XCTAssertTrue(ready)
+            do {
+                try await closing.close(force: false)
+                XCTFail("Expected an unconfirmed shared close")
+            } catch {}
+            try Data().write(to: gate)
+            try await Self.waitForWireEvent("child close probe", at: receipt)
+            let wire = try String(contentsOf: receipt, encoding: .utf8)
+            XCTAssertTrue(wire.contains(#""rejected": true"#))
+            _ = try await peer.send(.init(text: "Peer remains available"))
+            let settled = await peerObserver.waitUntil { events in
+                events.contains { if case .settled(aborted: false) = $0 { return true }; return false }
+            }
+            XCTAssertTrue(settled)
+        }
     }
 
     func testSharedLoginReplacementDoesNotAttachAfterRuntimeClose() async throws {
@@ -400,7 +645,7 @@ final class ACPRuntimeTests: XCTestCase {
         let events = ACPEventRecorder(runtime: runtime)
         defer { events.cancel() }
         _ = try await runtime.connect()
-        let terminal = receipt.directory.appendingPathComponent("pikachu-terminal-injected")
+        let terminal = receipt.directory.appendingPathComponent("zivvi-terminal-injected")
         try FileManager.default.createDirectory(at: terminal, withIntermediateDirectories: false)
         let initial = await runtime.sharedConnectionImpact()
         let impact = try XCTUnwrap(initial)
@@ -412,7 +657,7 @@ final class ACPRuntimeTests: XCTestCase {
         XCTAssertEqual(pending, impact)
         let unconfirmed = await events.waitUntil { $0.contains { if case .disconnected(cleanupConfirmed: false) = $0 { true } else { false } } }
         XCTAssertTrue(unconfirmed)
-        try Data(#"{"supervisionID":"pikachu-terminal-injected","state":"clean","remaining":0}"#.utf8)
+        try Data(#"{"supervisionID":"zivvi-terminal-injected","state":"clean","remaining":0}"#.utf8)
             .write(to: terminal.appendingPathComponent("status.json"))
         let retried = try await runtime.forceEndSharedConnection(matching: impact)
         XCTAssertTrue(retried)
@@ -421,8 +666,26 @@ final class ACPRuntimeTests: XCTestCase {
         try await runtime.close(force: false)
     }
 
+    func testHandoffCleanupRejectsLegacyTerminalReceipt() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        let receipt = ACPHandoffCleanup(root: root, id: id)
+        try FileManager.default.createDirectory(at: receipt.directory, withIntermediateDirectories: false)
+        try Data("""
+        {"supervisionID":"\(id.uuidString)","state":"clean","remaining":0}
+        """.utf8).write(to: receipt.directory.appendingPathComponent("status.json"))
+        XCTAssertTrue(receipt.isConfirmed)
+
+        let legacy = receipt.directory.appendingPathComponent("pikachu-terminal-injected", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: false)
+        try Data(#"{"supervisionID":"pikachu-terminal-injected","state":"clean","remaining":0}"#.utf8)
+            .write(to: legacy.appendingPathComponent("status.json"))
+        XCTAssertFalse(receipt.isConfirmed)
+    }
+
     func testSharedCloseAndDeleteRequireValidACPResponses() async throws {
-        for shape in ["null", "array", "number-meta", "null-meta"] {
+        for shape in ["null", "array", "number-meta", "null-meta", "extra"] {
             let root = try makeTempDir()
             let pool = ACPConnectionPool()
             addTeardownBlock {
@@ -434,7 +697,7 @@ final class ACPRuntimeTests: XCTestCase {
             let runtime = ACPRuntime(configuration: config, pool: pool)
             let session = try await runtime.connect()
             let control = try await ACPAgentConnection.open(config, pool: pool)
-            if shape == "null-meta" {
+            if ["number-meta", "null-meta", "extra"].contains(shape) {
                 try await runtime.close(force: false)
                 try await control.delete(sessionID: session.id)
             } else {
@@ -720,6 +983,17 @@ final class ACPRuntimeTests: XCTestCase {
         XCTAssertFalse(settings.hasHistoryControls)
         guard case .failure = await list.result else { return XCTFail("Old dedicated query finished during shutdown") }
         try await Self.waitForExit(supervisor)
+    }
+
+    @MainActor
+    func testHistoryPagesRetainCanonicallyEquivalentSessionIDsWithDifferentBytes() {
+        let composed = RuntimeRemoteSession(id: "caf\u{e9}", directory: "/work", title: nil)
+        let decomposed = RuntimeRemoteSession(id: "cafe\u{301}", directory: "/work", title: nil)
+        let empty = RuntimeRemoteSession(id: "", directory: "/work", title: nil)
+        XCTAssertNotEqual(composed, decomposed)
+        let first = ACPHistoryImportView.appendingHistoryPage([composed, composed], to: [])
+        let second = ACPHistoryImportView.appendingHistoryPage([decomposed, composed, empty, empty], to: first)
+        XCTAssertEqual(second.map(\.idBytes), [composed.idBytes, decomposed.idBytes, empty.idBytes])
     }
 
     @MainActor
@@ -1153,6 +1427,58 @@ final class ACPRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testDraftAgentProbeDetectsAuthenticationAndRevalidatesAfterLogin() async throws {
+        let directory = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let settings = AppSettings(arguments: ["zivvi-test", "--proxy", ""])
+        let executable = URL(fileURLWithPath: "/usr/bin/python3")
+        let signedIn = directory.appendingPathComponent("signed-in")
+        let receipt = directory.appendingPathComponent("wire.jsonl")
+        let profile = RuntimeAgentProfile.customACP(
+            name: "Synthetic ACP", executablePath: executable.path,
+            arguments: ["-u", fakeACPURL.path, "--require-auth", "--auth-state", signedIn.path, "--receipt-path", receipt.path, "--v1-extended"]
+        )
+        let handshake = await settings.verifyNewACPAgent(profile)
+        let initialWire = (try? String(contentsOf: receipt, encoding: .utf8)) ?? "No receipt."
+        XCTAssertTrue(handshake.result.isReady, "\(handshake.result.managementDiagnosticSummary) \(handshake.result.detail ?? "") \(initialWire)")
+        XCTAssertFalse(handshake.result.authRequired)
+        XCTAssertFalse(handshake.result.sessionUseVerified)
+
+        let checked = await settings.verifyNewACPAgent(profile, inspectAvailability: true)
+        XCTAssertTrue(checked.result.authRequired, "\(checked.result.managementDiagnosticSummary) \(checked.result.detail ?? "")")
+        XCTAssertTrue(checked.result.hasLoginMethods)
+        let unapproved = ACPNewAgentVerification(profile: profile, result: checked.result, executableIdentity: nil)
+        do {
+            _ = try await settings.openNewACPAuthenticationControl(unapproved)
+            XCTFail("An unapproved onboarding target opened an authentication control")
+        } catch let failure as RuntimeFailure {
+            XCTAssertEqual(failure.kind, .setup)
+        }
+        XCTAssertFalse(settings.hasAuthenticationControl)
+
+        let control = try await settings.openNewACPAuthenticationControl(checked)
+        do {
+            _ = try await settings.openNewACPAuthenticationControl(checked)
+            XCTFail("A second presentation replaced the active authentication control")
+        } catch let failure as RuntimeFailure {
+            XCTAssertEqual(failure.kind, .connection)
+        }
+        let authentication = await control.authentication
+        let method = try XCTUnwrap(authentication.methods.first { $0.id == "oauth-browser" })
+        try await control.authenticate(methodID: method.id)
+        try await settings.closeACPAuthenticationControl(control)
+        XCTAssertFalse(settings.hasAuthenticationControl)
+        XCTAssertTrue(settings.acpAgents.isEmpty)
+
+        let verified = await settings.verifyNewACPAgent(profile, approvedIdentity: checked.executableIdentity, inspectAvailability: true)
+        XCTAssertTrue(verified.result.isReady)
+        XCTAssertTrue(verified.result.sessionUseVerified)
+        let wire = try String(contentsOf: receipt, encoding: .utf8)
+        XCTAssertTrue(wire.contains("session/close"))
+        XCTAssertFalse(wire.contains("session/prompt"))
+    }
+
+    @MainActor
     func testSettingsControlClosesWhenAppQuitIsAbortedAndCanBeReopened() async throws {
         let settings = AppSettings()
         let profile = RuntimeAgentProfile.customACP(
@@ -1308,6 +1634,51 @@ final class ACPRuntimeTests: XCTestCase {
         try await control.close()
     }
 
+    func testControlSelectsByteDistinctAgentAndTerminalAuthenticationMethods() async throws {
+        let dir = try makeTempDir()
+        addTeardownBlock { try FileManager.default.removeItem(at: dir) }
+        let marker = dir.appendingPathComponent("signed-in")
+        let receipt = dir.appendingPathComponent("wire.jsonl")
+        let config = fakeConfig(workspace: dir, extraArgs: [
+            "--require-auth", "--unicode-auth-methods", "--terminal-auth-state", marker.path,
+            "--receipt-path", receipt.path,
+        ])
+        let control = try await ACPAgentConnection.open(config) { launch in
+            XCTAssertEqual(launch.appendedArguments, ["--terminal-login"])
+            try Data().write(to: marker)
+        }
+        addTeardownBlock { try await control.close() }
+
+        let agentID = "caf\u{e9}"
+        let terminalID = "cafe\u{301}"
+        let methods = await control.authentication.methods
+        XCTAssertEqual(methods.map(\.identity), [Data(agentID.utf8), Data(terminalID.utf8)])
+        XCTAssertEqual(methods.map(\.kind), [.agent, .terminal])
+        let first = try XCTUnwrap(methods.first)
+        let last = try XCTUnwrap(methods.last)
+        XCTAssertNotEqual(first.displayName(in: methods), last.displayName(in: methods))
+        let sameKind = [first, RuntimeAgentAuthentication.Method(id: terminalID, name: first.name)]
+        let agentNamedLikeTerminal = RuntimeAgentAuthentication.Method(id: agentID, name: last.displayName(in: [last]))
+        let agentNamedLikeDisambiguatedLabel = RuntimeAgentAuthentication.Method(
+            id: "other", name: first.displayName(in: sameKind))
+        for collision in [sameKind, [agentNamedLikeTerminal, last], sameKind + [agentNamedLikeDisambiguatedLabel]] {
+            let labels = collision.map { $0.displayName(in: collision) }
+            XCTAssertEqual(labels.count, Set(labels).count)
+        }
+        try await control.authenticate(methodID: agentID)
+        try await control.authenticate(methodID: terminalID)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+
+        let wire = try String(contentsOf: receipt, encoding: .utf8)
+        let sentIDs = try wire.split(separator: "\n").compactMap { line -> Data? in
+            let record = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(line.utf8)) as? Record)
+            guard record["event"] as? String == "authenticate" else { return nil }
+            let methodID = try XCTUnwrap((record["detail"] as? Record)?["methodId"] as? String)
+            return Data(methodID.utf8)
+        }
+        XCTAssertEqual(sentIDs, [Data(agentID.utf8)])
+    }
+
     // MARK: - ACPConfiguration Tests
 
     func testConfigurationEnvironmentOverlayProxyAndSearchPaths() throws {
@@ -1389,7 +1760,7 @@ final class ACPRuntimeTests: XCTestCase {
 
     // MARK: - ACPProtocol Parsing Tests
 
-    func testInitializeAndMetadataParsingSupportsConfigOptionsAndLegacyFallback() {
+    func testInitializeAndSessionMetadataReadConfigOptions() {
         let initRecord: Record = [
             "protocolVersion": 1,
             "agentInfo": ["name": "antigravity", "title": "Antigravity CLI", "version": "2.0.0"],
@@ -1460,8 +1831,8 @@ final class ACPRuntimeTests: XCTestCase {
         let legacyMeta = ACPSessionMetadata.parse(legacyRecord)
         XCTAssertEqual(legacyMeta.currentModeID(), "default")
         XCTAssertEqual(legacyMeta.availableModesList().map(\.id), ["default", "plan"])
-        XCTAssertEqual(legacyMeta.currentModelID(), "gemini-2.5-pro")
-        XCTAssertEqual(legacyMeta.availableRuntimeModels(defaultProvider: "agy").first?.name, "Gemini 2.5 Pro")
+        XCTAssertNil(legacyMeta.currentModelID())
+        XCTAssertTrue(legacyMeta.availableRuntimeModels(defaultProvider: "agy").isEmpty)
     }
 
     // MARK: - ACPEventMapper Tests
@@ -1472,7 +1843,8 @@ final class ACPRuntimeTests: XCTestCase {
         // Thought chunk must not mix into assistant body text.
         let thought = mapper.mapSessionUpdate([
             "sessionUpdate": "agent_thought_chunk",
-            "content": ["type": "text", "text": "Internal reasoning step"]
+            "messageId": false, "_meta": 7,
+            "content": ["type": "text", "text": "Internal reasoning step", "annotations": "invalid"]
         ])
         XCTAssertEqual(thought.events.count, 1)
         if case .thought(let value) = thought.events[0] {
@@ -1495,7 +1867,8 @@ final class ACPRuntimeTests: XCTestCase {
 
         let chunk2 = mapper.mapSessionUpdate([
             "sessionUpdate": "agent_message_chunk",
-            "content": ["type": "text", "text": "world"]
+            "messageId": false, "_meta": [],
+            "content": ["type": "text", "text": "world", "_meta": false]
         ])
         XCTAssertEqual(chunk2.events.count, 1)
         if case .textDelta(let id, 0, "world") = chunk2.events[0] {
@@ -1527,7 +1900,7 @@ final class ACPRuntimeTests: XCTestCase {
             "status": "completed",
             "content": [
                 ["type": "content", "content": ["type": "text", "text": "Edited file"]],
-                ["type": "diff", "path": "Sources/Demo.swift", "oldText": "let a = 1\n", "newText": "let a = 2\n"]
+                ["type": "diff", "path": "/repo/Sources/Demo.swift", "oldText": "let a = 1\n", "newText": "let a = 2\n"]
             ]
         ])
         guard case .tool(let tool) = try XCTUnwrap(toolUpdate.events.first) else {
@@ -1536,7 +1909,7 @@ final class ACPRuntimeTests: XCTestCase {
         XCTAssertEqual(tool.name, "edit")
         XCTAssertEqual(tool.state, .completed)
         XCTAssertEqual(tool.output, "Edited file")
-        XCTAssertEqual(tool.editArguments?.path, "Sources/Demo.swift")
+        XCTAssertEqual(tool.editArguments?.path, "/repo/Sources/Demo.swift")
         XCTAssertEqual(tool.editArguments?.edits.first?.oldText, "let a = 1\n")
         XCTAssertEqual(tool.editArguments?.edits.first?.newText, "let a = 2\n")
 
@@ -1544,24 +1917,32 @@ final class ACPRuntimeTests: XCTestCase {
         let plan = mapper.mapSessionUpdate([
             "sessionUpdate": "plan",
             "entries": [
-                ["content": "Inspect", "status": "completed"],
-                ["content": "Patch", "status": "in_progress"]
+                ["content": "Inspect", "status": "completed", "priority": "high"],
+                ["content": "Patch", "status": "in_progress", "priority": "medium"],
+                ["content": "", "status": "pending", "priority": "low"]
             ]
         ])
         if case .plan(let entries) = plan.events.first {
-            XCTAssertEqual(entries.map(\.content), ["Inspect", "Patch"])
-            XCTAssertEqual(entries.map(\.status), [.completed, .inProgress])
+            XCTAssertEqual(entries.map(\.content), ["Inspect", "Patch", ""])
+            XCTAssertEqual(entries.map(\.status), [.completed, .inProgress, .pending])
         } else {
             XCTFail("Expected plan event")
         }
 
-        // Mode update populates metadata without polluting extensionStatus
-        let modeUpdate = mapper.mapSessionUpdate([
-            "sessionUpdate": "current_mode_update",
-            "currentModeId": "auto"
+        let option: Record = [
+            "id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "auto",
+            "options": [["value": "auto", "name": "Auto"]]
+        ]
+        let configUpdate = mapper.mapSessionUpdate([
+            "sessionUpdate": "config_option_update",
+            "configOptions": [option]
         ])
-        XCTAssertEqual(modeUpdate.metadata.currentModeID, "auto")
-        XCTAssertTrue(modeUpdate.events.isEmpty)
+        if case .select(let option)? = configUpdate.metadata.configOptions?.first {
+            XCTAssertEqual(option.currentValue, "auto")
+        } else {
+            XCTFail("Expected the Select configuration update")
+        }
+        XCTAssertTrue(configUpdate.events.isEmpty)
 
         // Usage update preserves nil fields and does not fabricate zero
         let usageUpdate = mapper.mapSessionUpdate([
@@ -1589,6 +1970,66 @@ final class ACPRuntimeTests: XCTestCase {
         let settled = mapper.finishTurn(stopReason: .endTurn)
         XCTAssertTrue(settled.contains { if case .thought(nil) = $0 { return true }; return false })
         XCTAssertTrue(settled.contains { if case .settled(aborted: false) = $0 { return true }; return false })
+    }
+
+    func testIdentifiedMessagesRemainAtTheirFirstPositionAcrossToolsAndOtherMessages() throws {
+        var live = ACPEventMapper()
+        var replay = ACPEventMapper()
+        replay.beginHistoryReplay()
+        func chunk(_ tag: String, _ id: String, _ text: String) -> Record {
+            ["sessionUpdate": tag, "messageId": id, "content": ["type": "text", "text": text]]
+        }
+        let frames: [Record] = [
+            chunk("user_message_chunk", "same", "User"),
+            chunk("agent_message_chunk", "same", ""),
+            ["sessionUpdate": "tool_call", "toolCallId": "t", "title": "Inspect"],
+            chunk("agent_message_chunk", "second", "Second"),
+            chunk("agent_thought_chunk", "same", "Think"),
+            chunk("agent_thought_chunk", "second", "Other"),
+            chunk("agent_thought_chunk", "same", " more"),
+            chunk("agent_message_chunk", "same", "First continued"),
+            chunk("agent_message_chunk", "empty-only", ""),
+            chunk("user_message_chunk", "same", " reply"),
+        ]
+        var events: [AgentEvent] = []
+        for frame in frames {
+            events += live.mapSessionUpdate(frame).events
+            XCTAssertTrue(replay.mapSessionUpdate(frame).events.isEmpty)
+        }
+        events += live.finishTurn(stopReason: .endTurn)
+        let completed = events.compactMap { event -> String? in
+            if case .assistantCompleted(_, let text) = event { return text }
+            return nil
+        }
+        XCTAssertEqual(completed, ["First continued", "Second", ""])
+        let thoughts = events.compactMap { event -> String? in
+            if case .thought(let text) = event { return text }
+            return nil
+        }
+        XCTAssertEqual(thoughts, ["Think", "Other", "Think more"])
+        let replayed = replay.finishHistoryReplay()
+        XCTAssertEqual(replayed.map(\.kind), [.user, .assistant, .tool, .assistant])
+        XCTAssertEqual(replayed.map(\.text), ["User reply", "First continued", "", "Second"])
+    }
+
+    func testTypedToolProjectionRestrictsReferencesAndPreservesUnknownStatus() throws {
+        var mapper = ACPEventMapper()
+        _ = mapper.mapSessionUpdate([
+            "sessionUpdate": "tool_call", "toolCallId": "tool", "title": "Inspect", "status": "completed",
+        ])
+        let update = mapper.mapSessionUpdate([
+            "sessionUpdate": "tool_call_update", "toolCallId": "tool", "status": "future",
+            "content": [
+                ["type": "terminal", "terminalId": "owned"],
+                ["type": "terminal", "terminalId": "foreign"],
+                ["type": "session", "sessionId": "known"],
+                ["type": "session", "sessionId": "unknown"],
+            ],
+        ], ownsTerminal: { $0 == "owned" }, knowsSession: { $0 == "known" })
+        guard case .tool(let tool) = try XCTUnwrap(update.events.first) else { return XCTFail("Expected tool") }
+        XCTAssertEqual(tool.state, .completed)
+        XCTAssertEqual(tool.output, "[terminal: owned]")
+        XCTAssertEqual(tool.sessionReferences, ["known"])
     }
 
     func testEventMapperReplayModeIsolatesHistoryAndBoundsToolPayloads() {
@@ -1638,10 +2079,10 @@ final class ACPRuntimeTests: XCTestCase {
         let image = Data([1, 2, 3])
         var mapper = ACPEventMapper()
         mapper.beginHistoryReplay()
-        let chunks: [(String, Record)] = [
+        let chunks: [(Any, Record)] = [
             ("first", ["type": "text", "text": "First"]),
             ("first", ["type": "image", "mimeType": "image/png", "data": image.base64EncodedString()]),
-            ("second", ["type": "text", "text": "Second"]),
+            (false, ["type": "text", "text": "Second", "annotations": 1]),
         ]
         for (id, content) in chunks {
             let update = mapper.mapSessionUpdate(["sessionUpdate": "user_message_chunk", "messageId": id, "content": content])
@@ -1661,7 +2102,7 @@ final class ACPRuntimeTests: XCTestCase {
         let previousContent: [Record] = [
             ["type": "content", "content": ["type": "text", "text": String(repeating: "x", count: ACPEventMapper.maximumOutputLength + 1)]],
             ["type": "content", "content": ["type": "image", "mimeType": "image/png", "data": image.base64EncodedString()]],
-            ["type": "diff", "path": "Sources/Example.swift", "oldText": "old", "newText": "new"],
+            ["type": "diff", "path": "/repo/Sources/Example.swift", "oldText": "old", "newText": "new"],
         ]
 
         func tool(from events: [AgentEvent]) throws -> RuntimeTool {
@@ -1778,7 +2219,7 @@ final class ACPRuntimeTests: XCTestCase {
         mapper.beginHistoryReplay()
         _ = mapper.mapSessionUpdate(["sessionUpdate": "tool_call", "toolCallId": "edit", "kind": "edit", "status": "completed",
                                      "rawInput": ["path": "input.swift", "oldText": "before", "newText": "after"],
-                                     "content": [["type": "diff", "path": "output.swift", "newText": "result"]]])
+                                     "content": [["type": "diff", "path": "/repo/output.swift", "newText": "result"]]])
         _ = mapper.mapSessionUpdate(["sessionUpdate": "tool_call_update", "toolCallId": "edit", "content": [Record]()])
         let items = mapper.finishHistoryReplay()
         XCTAssertEqual(items.count, 1)
@@ -1793,7 +2234,7 @@ final class ACPRuntimeTests: XCTestCase {
         _ = mapper.mapSessionUpdate(["sessionUpdate": "tool_call", "toolCallId": "edit", "kind": "edit", "status": "completed",
                                      "rawInput": ["path": "old-input.swift", "oldText": "before", "newText": "after"]])
         _ = mapper.mapSessionUpdate(["sessionUpdate": "tool_call_update", "toolCallId": "edit", "rawInput": Record(),
-                                     "content": [["type": "diff", "path": "output.swift", "newText": "result"]]])
+                                     "content": [["type": "diff", "path": "/repo/output.swift", "newText": "result"]]])
         _ = mapper.mapSessionUpdate(["sessionUpdate": "tool_call_update", "toolCallId": "edit", "content": [Record]()])
         let tool = try XCTUnwrap(mapper.finishHistoryReplay().first?.tool)
         XCTAssertNil(tool.editArguments)
@@ -1812,9 +2253,13 @@ final class ACPRuntimeTests: XCTestCase {
         let refusal = mapper.finishTurn(stopReason: .refusal)
         XCTAssertTrue(refusal.contains { if case .failure(let f) = $0 { return f.kind == .model }; return false })
 
-        let authErr = ACPEventMapper.failure(from: ACPJSONRPCError(code: -32000, message: "401 Bearer sk-secret-token"))
+        let authErr = ACPEventMapper.failure(from: JSONRPCError(code: -32000, message: "401 Bearer sk-secret-token"))
         XCTAssertEqual(authErr.kind, .authentication)
         XCTAssertFalse(authErr.detail.contains("secret"))
+
+        let providerError = JSONRPCError(code: -32603, message: "Provider returned HTTP 401",
+                                         dataJSON: Data(#"{"code":"auth_required"}"#.utf8))
+        XCTAssertEqual(ACPEventMapper.failure(from: providerError).kind, .connection)
     }
 
     func testEventMapperOnlySettlesFailuresWithConfirmedOutcomes() {
@@ -1849,8 +2294,8 @@ final class ACPRuntimeTests: XCTestCase {
             "toolCallId": "edit-1",
             "title": "Edit main.swift",
             "kind": "edit",
-            "locations": [["path": "Sources/main.swift"]],
-            "content": [["type": "diff", "path": "Sources/main.swift", "oldText": "a", "newText": "b"]]
+            "locations": [["path": "/repo/Sources/main.swift"]],
+            "content": [["type": "diff", "path": "/repo/Sources/main.swift", "oldText": "a", "newText": "b"]]
         ]
 
         let now = Date(timeIntervalSince1970: 1_700_000_000)
@@ -1864,8 +2309,8 @@ final class ACPRuntimeTests: XCTestCase {
             return nil
         }
         XCTAssertEqual(emittedInteractions.count, 2)
-        XCTAssertEqual(emittedInteractions[0].permissionContext?.fileDiffs.first?.path, "Sources/main.swift")
-        XCTAssertEqual(emittedInteractions[0].permissionContext?.paths, ["Sources/main.swift"])
+        XCTAssertEqual(emittedInteractions[0].permissionContext?.fileDiffs.first?.path, "/repo/Sources/main.swift")
+        XCTAssertEqual(emittedInteractions[0].permissionContext?.paths, ["/repo/Sources/main.swift"])
 
         // Answer integer ID with allow_once; second reply must be rejected without writing again.
         try broker.respond(emittedInteractions[0], .permissionOption("allow_once"), now: now.addingTimeInterval(1))
@@ -2018,6 +2463,34 @@ final class ACPRuntimeTests: XCTestCase {
         XCTAssertEqual((replies.value.first?.1["outcome"] as? Record)?["outcome"] as? String, "cancelled")
         XCTAssertThrowsError(try broker.respond(ready, .permissionOption("a"), now: now))
         XCTAssertEqual(replies.value.count, 1)
+    }
+
+    func testPermissionOptionsRetainExactIDsWhenChoosingReject() throws {
+        let events = LockedBox<[AgentEvent]>([])
+        let replies = LockedBox<[Record]>([])
+        let broker = ACPInteractionBroker(
+            instanceID: UUID(),
+            sendResponse: { _, response in replies.withValue { $0.append(response) } },
+            emit: { event in events.withValue { $0.append(event) } }
+        )
+        let allowID = "caf\u{00E9}"
+        let rejectID = "cafe\u{0301}"
+        let request = try JSONRPCRequest(
+            id: .int(1), method: "session/request_permission", params: [
+                "sessionId": "", "toolCall": ["toolCallId": "", "kind": "execute"],
+                "options": [["optionId": allowID, "kind": "allow_once", "name": "Allow"],
+                            ["optionId": rejectID, "kind": "reject_once", "name": "Reject"]]
+            ]
+        )
+        try broker.accept(request)
+        guard case .interaction(let interaction)? = events.value.first else { return XCTFail("Missing approval") }
+        XCTAssertEqual(interaction.permissionOptions.map { Data($0.id.utf8) },
+                       [Data(allowID.utf8), Data(rejectID.utf8)])
+        XCTAssertEqual(interaction.permissionContext?.awaitingToolDetails, true)
+        XCTAssertThrowsError(try broker.respond(interaction, .permissionOption(allowID)))
+        try broker.respond(interaction, .permissionOption(rejectID))
+        let selected = try XCTUnwrap((replies.value.first?["outcome"] as? Record)?["optionId"] as? String)
+        XCTAssertEqual(Data(selected.utf8), Data(rejectID.utf8))
     }
 
     func testClearingToolContentRevokesApprovalForThePreviousDiff() throws {
@@ -2450,18 +2923,22 @@ final class ACPRuntimeTests: XCTestCase {
         let prompt = UserPrompt(text: "Inspect these", files: [imageURL, noteURL])
 
         let withImageSupport = ACPConnection.buildPromptBlocks(prompt: prompt, supportsImage: true)
-        XCTAssertEqual(withImageSupport.count, 2)
+        XCTAssertEqual(withImageSupport.count, 3)
         XCTAssertEqual(withImageSupport[0]["type"] as? String, "text")
         XCTAssertTrue((withImageSupport[0]["text"] as? String)?.contains(noteURL.path) == true)
         XCTAssertEqual(withImageSupport[1]["type"] as? String, "image")
         XCTAssertEqual(withImageSupport[1]["mimeType"] as? String, "image/png")
         XCTAssertEqual(withImageSupport[1]["data"] as? String, pngBytes.base64EncodedString())
+        XCTAssertEqual(withImageSupport[2]["type"] as? String, "resource_link")
+        XCTAssertEqual(withImageSupport[2]["uri"] as? String, noteURL.absoluteString)
 
         let withoutImageSupport = ACPConnection.buildPromptBlocks(prompt: prompt, supportsImage: false)
-        XCTAssertEqual(withoutImageSupport.count, 1)
+        XCTAssertEqual(withoutImageSupport.count, 3)
         XCTAssertEqual(withoutImageSupport[0]["type"] as? String, "text")
         XCTAssertTrue((withoutImageSupport[0]["text"] as? String)?.contains(imageURL.path) == true)
         XCTAssertTrue((withoutImageSupport[0]["text"] as? String)?.contains(noteURL.path) == true)
+        XCTAssertEqual(withoutImageSupport.dropFirst().compactMap { $0["uri"] as? String },
+                       [imageURL.absoluteString, noteURL.absoluteString])
     }
 
     // MARK: - End-to-End ACPRuntime + fake-acp.py Contract Tests
@@ -2490,6 +2967,17 @@ final class ACPRuntimeTests: XCTestCase {
         XCTAssertTrue(authRequired.authRequired)
         XCTAssertFalse(authRequired.cleanupUnconfirmed)
 
+        for result in ["nonstandard-auth-error", "missing-id"] {
+            let failedSession = await ACPRuntime.checkConnection(
+                fakeConfig(workspace: dir, extraArgs: ["--session-new-result", result])
+            )
+            XCTAssertEqual(failedSession.protocolVersion, .compatible(1), result)
+            XCTAssertFalse(failedSession.isReady, result)
+            XCTAssertFalse(failedSession.authRequired, result)
+            XCTAssertFalse(failedSession.cleanupUnconfirmed, result)
+            XCTAssertNotNil(failedSession.detail, result)
+        }
+
         let missing = await ACPRuntime.checkConnection(ACPConfiguration(
             executable: dir.appendingPathComponent("missing-agent"),
             workspace: dir
@@ -2499,6 +2987,18 @@ final class ACPRuntimeTests: XCTestCase {
         let inspected = try await ACPRuntime.inspectModels(fakeConfig(workspace: dir), model: nil)
         XCTAssertEqual(inspected.models.map(\.modelID), ["fake/model-alpha", "fake/model-beta"])
         XCTAssertEqual(inspected.thinkingLevels, ["low", "medium", "high"])
+
+        let selected = try XCTUnwrap(inspected.models.last)
+        let modelOptions = try await ACPRuntime.inspectModels(fakeConfig(workspace: dir), model: selected)
+        XCTAssertEqual(modelOptions.thinkingLevels, ["low", "medium", "high"])
+        for arguments in [["--missing-config-response"], ["--empty-config-options", "set-response"]] {
+            do {
+                _ = try await ACPRuntime.inspectModels(fakeConfig(workspace: dir, extraArgs: arguments), model: selected)
+                XCTFail("An unconfirmed model must not report thinking levels")
+            } catch let failure as RuntimeFailure {
+                XCTAssertEqual(failure.kind, .protocolError)
+            }
+        }
     }
 
     func testOrdinaryPromptConfirmationUsesAgentEvidence() async throws {
@@ -2536,6 +3036,57 @@ final class ACPRuntimeTests: XCTestCase {
             }
             XCTAssertEqual(rejected, input == "reject-length-fixture")
             try await runtime.close(force: true)
+        }
+    }
+
+    @MainActor
+    func testProviderTLSFailureAllowsNextDraftOnSameSession() async throws {
+        for shared in [false, true] {
+            let root = try makeTempDir()
+            let config = fakeConfig(workspace: root, extraArgs: ["--v1-extended"])
+            let pool = shared ? ACPConnectionPool() : nil
+            addTeardownBlock {
+                _ = await pool?.shutdown(force: true)
+                try FileManager.default.removeItem(at: root)
+            }
+            await pool?.configure([config], receipts: root.appendingPathComponent("receipts"), sequence: 1)
+            let runtime = ACPRuntime(configuration: config, pool: pool)
+            addTeardownBlock { try await runtime.close(force: pool == nil) }
+            let controller = SessionController()
+            var turnStatuses: [TurnStatus] = []
+            controller.onTurnFinished = { turnStatuses.append($0.status) }
+            await controller.connect(runtime)
+            let sessionID = try XCTUnwrap(controller.session?.id)
+            let impact = await controller.sharedConnectionImpact()
+            XCTAssertEqual(impact != nil, shared)
+
+            let failedPrompt = UserPrompt(text: "provider-tls-fixture")
+            await controller.sendDraft(failedPrompt)
+            controller.draft = "Send a new message"
+
+            let failureDeadline = ContinuousClock.now + .seconds(5)
+            while controller.phase.isActive, .now < failureDeadline {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            XCTAssertEqual(controller.connection, .connected)
+            XCTAssertEqual(controller.phase, .idle)
+            XCTAssertEqual(controller.failure?.kind, .model)
+            XCTAssertTrue(controller.failure?.rawDetail?.contains("EPROTO: The TLS handshake failed") == true)
+            XCTAssertEqual(turnStatuses, [.failed])
+            XCTAssertTrue(controller.transcript.contains { $0.tool?.state == .completed })
+            XCTAssertEqual(controller.retryableModelPrompt?.id, failedPrompt.id)
+            XCTAssertTrue(controller.canSend)
+
+            await controller.sendDraft()
+            let nextDeadline = ContinuousClock.now + .seconds(5)
+            while controller.phase.isActive, .now < nextDeadline {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            let submissions = controller.transcript.filter { $0.kind == .user }
+            XCTAssertEqual(submissions.map(\.editableText), [failedPrompt.text, "Send a new message"])
+            XCTAssertEqual(turnStatuses, [.failed, .completed])
+            XCTAssertEqual(controller.session?.id, sessionID)
+            XCTAssertEqual(controller.connection, .connected)
         }
     }
 
@@ -2617,10 +3168,12 @@ final class ACPRuntimeTests: XCTestCase {
             ("reject-length-text-fixture", .rejected, .model),
             ("unknown-length-text-fixture", .unknown, .outcomeUnknown),
             ("reject-length-echo-fixture", .rejected, .model),
-            ("reject-auth-text-fixture", .rejected, .authentication),
-            ("reject-auth-code-fixture", .rejected, .authentication),
-            ("reject-auth-echo-fixture", .rejected, .authentication),
-            ("unknown-auth-echo-fixture", .unknown, .authentication)
+            ("reject-auth-text-fixture", .rejected, .connection),
+            ("reject-nonlength-echo-fixture", .rejected, .connection),
+            ("unknown-nonlength-echo-fixture", .unknown, .connection),
+            ("provider-tls-fixture", .unknown, .model),
+            ("provider-error-with-tls-echo-fixture", .unknown, .connection),
+            ("auth-required-fixture", .unknown, .authentication)
         ]
         for (text, acceptance, kind) in cases {
             let runtime = ACPRuntime(configuration: fakeConfig(workspace: directory))
@@ -2638,6 +3191,9 @@ final class ACPRuntimeTests: XCTestCase {
                 return receivedAcceptance && events.contains { event in
                     guard case .failure(let failure) = event, failure.kind == kind,
                           !failure.detail.contains("fixture-secret") else { return false }
+                    if text == "provider-tls-fixture" {
+                        return failure.rawDetail?.contains("EPROTO: The TLS handshake failed") == true
+                    }
                     return kind != .model || failure == lengthFailure
                 }
             }
@@ -2706,7 +3262,592 @@ final class ACPRuntimeTests: XCTestCase {
 
         try await runtime.close(force: false)
         let wire = try String(contentsOf: receipt, encoding: .utf8)
-        XCTAssertFalse(wire.contains(#""event": "client response""#))
+        XCTAssertEqual(wire.split(separator: "\n").filter { $0.contains(#""event": "client response""#) }.count, 1)
+    }
+
+    func testExtensionFallbackAndRequestCancellationInDedicatedAndSharedConnections() async throws {
+        for shared in [false, true] {
+            let directory = try makeTempDir()
+            let receipt = directory.appendingPathComponent("wire.jsonl")
+            let pool = ACPConnectionPool()
+            var config = fakeConfig(workspace: directory, extraArgs: ["--v1-extended", "--receipt-path", receipt.path])
+            config.clientPermissions = [.writeFiles, .terminals]
+            if shared {
+                await pool.configure([config], receipts: directory.appendingPathComponent("receipts"), sequence: 1)
+            }
+            let runtime = ACPRuntime(configuration: config, pool: shared ? pool : nil)
+            let recorder = ACPEventRecorder(runtime: runtime)
+            addTeardownBlock {
+                recorder.cancel()
+                try? await runtime.close(force: true)
+                _ = await pool.shutdown(force: true)
+                try FileManager.default.removeItem(at: directory)
+            }
+
+            _ = try await runtime.connect()
+            let impact = await runtime.sharedConnectionImpact()
+            XCTAssertEqual(impact != nil, shared)
+            _ = try await runtime.send(.init(text: "verify extension and cancellation fixture"))
+            let requestedWrite = await recorder.waitUntil { events in
+                events.contains { if case .interaction = $0 { return true }; return false }
+            }
+            XCTAssertTrue(requestedWrite)
+            await runtime.cancelInteractions()
+            let settled = await recorder.waitUntil { events in
+                events.contains { if case .settled(aborted: false) = $0 { return true }; return false }
+            }
+            XCTAssertTrue(settled)
+            let terminalTool = recorder.events.compactMap { event -> RuntimeTool? in
+                if case .tool(let tool) = event, tool.id == "terminal-tool" { return tool }
+                return nil
+            }.last
+            XCTAssertEqual(terminalTool?.state, .completed)
+            XCTAssertTrue(terminalTool?.output.hasPrefix("[terminal: ") == true)
+            try await runtime.close(force: false)
+
+            let lines = try String(contentsOf: receipt, encoding: .utf8).split(separator: "\n")
+            let events = try lines.map { line in
+                let entry = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(line.utf8)) as? Record)
+                return try XCTUnwrap(entry["event"] as? String)
+            }
+            XCTAssertTrue(events.contains("extension and cancellation verified"))
+            XCTAssertEqual(events.filter { $0 == "client response" }.count, 7)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("AGENTS.md").path))
+        }
+    }
+
+    func testOptionalHistoryFieldsDecodeExistingSnapshots() throws {
+        let legacy = Data(#"{"id":"legacy","kind":"notice","text":"Existing history"}"#.utf8)
+        let history = try JSONDecoder().decode(HistoryItem.self, from: legacy)
+        let cached = try JSONDecoder().decode(CachedTranscriptItem.self, from: legacy)
+        XCTAssertEqual(history.text, cached.asHistoryItem.text)
+        XCTAssertNil(history.compaction)
+        XCTAssertNil(cached.sessionMessage)
+        let compact = RuntimeCompaction(id: "c", status: "completed", summary: "# Summary", error: nil)
+        let new = CachedTranscriptItem(id: "c", kind: .notice, compaction: compact)
+        XCTAssertEqual(try JSONDecoder().decode(CachedTranscriptItem.self, from: JSONEncoder().encode(new)), new)
+    }
+
+    func testWorkspaceRootSymlinkRetargetingRejectsLaterFileAndTerminalAccess() throws {
+        let directory = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let allowed = directory.appendingPathComponent("allowed")
+        let outside = directory.appendingPathComponent("outside")
+        let alias = directory.appendingPathComponent("workspace")
+        for folder in [allowed, outside] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            try Data(folder.lastPathComponent.utf8).write(to: folder.appendingPathComponent("file"))
+        }
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: allowed)
+        let scope = ACPProjectFiles(workspace: alias)
+        XCTAssertEqual(try scope.read(alias.appendingPathComponent("file").path, line: nil, limit: nil), "allowed")
+        try FileManager.default.removeItem(at: alias)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: outside)
+        XCTAssertThrowsError(try scope.read(alias.appendingPathComponent("file").path, line: nil, limit: nil))
+        XCTAssertThrowsError(try scope.workingDirectory(nil))
+    }
+
+    func testRestoredChildWaitsForBothLiveDirectoryDeclarations() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let narrow = root.appendingPathComponent("narrow")
+        let receipt = root.appendingPathComponent("wire.jsonl")
+        try FileManager.default.createDirectory(at: narrow, withIntermediateDirectories: false)
+        try Data("Outside the child scope".utf8).write(to: root.appendingPathComponent("fixture.txt"))
+        try Data("Scoped note".utf8).write(to: narrow.appendingPathComponent("inside.txt"))
+        var configuration = fakeConfig(workspace: root, extraArgs: [
+            "--child-directory-probe", "--receipt-path", receipt.path
+        ], expectedSessionID: "replay-fixture")
+        configuration.clientPermissions = [.readFiles]
+        let runtime = ACPRuntime(configuration: configuration)
+        _ = try await runtime.connectForHistory()
+        try await Self.waitForWireEvent("restored child directory probe", at: receipt)
+        let wire = try String(contentsOf: receipt, encoding: .utf8)
+        for check in ["before", "stateOnly", "incomplete", "outside"] {
+            XCTAssertTrue(wire.contains("\"\(check)\": -32001"), check)
+        }
+        XCTAssertTrue(wire.contains(#""inside": true"#))
+        try await runtime.close(force: true)
+    }
+
+    func testProtectedWriteRequiresApprovalThroughOverlappingDirectoryAlias() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scripts = root.appendingPathComponent("scripts")
+        let alias = root.appendingPathComponent("auxiliary")
+        let note = scripts.appendingPathComponent("note.txt")
+        let receipt = root.appendingPathComponent("wire.jsonl")
+        try FileManager.default.createDirectory(at: scripts, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: scripts)
+        try Data("Original note".utf8).write(to: note)
+        var configuration = fakeConfig(workspace: root, extraArgs: [
+            "--v1-extended", "--optional-session-capabilities", "--child-directory-probe", "--receipt-path", receipt.path
+        ])
+        configuration.clientPermissions = [.writeFiles]
+        configuration.sessionSetup = .init(additionalDirectories: [alias.path])
+        let runtime = ACPRuntime(configuration: configuration)
+        let observer = ACPEventRecorder(runtime: runtime)
+        defer { observer.cancel() }
+        _ = try await runtime.connect()
+        _ = try await runtime.send(.init(text: "write scoped fixture"))
+        let presented = await observer.waitUntil { events in
+            events.contains { if case .interaction = $0 { return true }; return false }
+        }
+        XCTAssertTrue(presented)
+        XCTAssertEqual(try String(contentsOf: note, encoding: .utf8), "Original note")
+        let request = try XCTUnwrap(observer.events.compactMap { event -> RuntimeInteraction? in
+            if case .interaction(let request) = event { return request }
+            return nil
+        }.first)
+        try await runtime.respond(to: request, with: .permissionOption("write"))
+        try await Self.waitForWireEvent("scoped write probe", at: receipt)
+        XCTAssertEqual(try String(contentsOf: note, encoding: .utf8), "Updated note")
+        try await runtime.close(force: true)
+    }
+
+    func testAncestorDirectoryChangeCancelsNestedPendingApproval() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gate = root.appendingPathComponent("change-scope")
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("narrow"), withIntermediateDirectories: false)
+        let configuration = fakeConfig(workspace: root, extraArgs: ["--child-scope-change-gate", gate.path])
+        let runtime = ACPRuntime(configuration: configuration)
+        let observer = ACPEventRecorder(runtime: runtime)
+        defer { observer.cancel() }
+        let session = try await runtime.connect()
+        _ = try await runtime.send(.init(text: "change inherited scope"))
+        let nested = session.id + "/scope-nested"
+        let presented = await observer.waitUntil { events in
+            events.contains { if case .interaction(let request) = $0 { return request.subagentID == nested }; return false }
+        }
+        XCTAssertTrue(presented)
+        let request = try XCTUnwrap(observer.events.compactMap { event -> RuntimeInteraction? in
+            if case .interaction(let request) = event, request.subagentID == nested { return request }
+            return nil
+        }.first)
+        try Data().write(to: gate)
+        let cancelled = await observer.waitUntil { events in
+            events.contains { if case .interactionEnded(request.id, .cancelled) = $0 { return true }; return false }
+        }
+        XCTAssertTrue(cancelled)
+        do {
+            try await runtime.respond(to: request, with: .permissionOption("allow"))
+            XCTFail("Approval should be invalid after the inherited directory changes")
+        } catch let failure as RuntimeFailure {
+            XCTAssertEqual(failure.kind, .unsupportedInteraction)
+        }
+        try await runtime.close(force: true)
+    }
+
+    func testClientTerminalUsesCheckedDirectoryIdentityAtLaunch() throws {
+        let temp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let initial = temp.appendingPathComponent("initial")
+        let retained = temp.appendingPathComponent("retained")
+        try FileManager.default.createDirectory(at: initial, withIntermediateDirectories: false)
+        let files = ACPProjectFiles(workspace: temp)
+        try files.withWorkingDirectory(initial.path) { descriptor, _ in
+            try FileManager.default.moveItem(at: initial, to: retained)
+            try FileManager.default.createDirectory(at: initial, withIntermediateDirectories: false)
+            let terminal = try ACPClientTerminal(
+                command: "/bin/pwd", args: [], directory: descriptor,
+                environment: ProcessInfo.processInfo.environment, limit: 4096)
+            defer { terminal.terminate() }
+            let deadline = Date().addingTimeInterval(5)
+            _ = try terminal.wait { Date() >= deadline }
+            let output = try XCTUnwrap(terminal.snapshot()["output"] as? String)
+            XCTAssertTrue(output.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("/retained"))
+            XCTAssertTrue(terminal.didConfirmCleanup)
+        }
+    }
+
+    func testApprovedDirectoriesAreResentOnSharedRestoreAndRequireCurrentCapability() async throws {
+        let root = try makeTempDir()
+        let pool = ACPConnectionPool()
+        addTeardownBlock {
+            _ = await pool.shutdown(force: true)
+            try FileManager.default.removeItem(at: root)
+        }
+        let workspace = root.appendingPathComponent("Workspace")
+        let first = root.appendingPathComponent("Aux")
+        let second = root.appendingPathComponent("Aux2")
+        let state = root.appendingPathComponent("state.json")
+        let receipt = root.appendingPathComponent("wire.jsonl")
+        for directory in [workspace, first, second] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        }
+        let verifiedWorkspace = await WorkspaceController.reviewableACPDirectories([workspace.path])
+        let verifiedDirectories = await WorkspaceController.reviewableACPDirectories([first.path, second.path])
+        let physicalWorkspace = try XCTUnwrap(verifiedWorkspace?.first)
+        let approved = try XCTUnwrap(verifiedDirectories)
+        let configuration = fakeConfig(workspace: URL(fileURLWithPath: physicalWorkspace), extraArgs: [
+            "--v1-extended", "--optional-session-capabilities", "--state-file", state.path, "--receipt-path", receipt.path,
+        ])
+        await pool.configure([configuration], receipts: root.appendingPathComponent("receipts"), sequence: 1)
+        let runtime = ACPRuntime(configuration: configuration, pool: pool)
+        let initial = try await runtime.connect()
+        try await runtime.close(force: false)
+
+        var restore = configuration
+        restore.expectedSessionID = initial.id
+        restore.setApprovedAdditionalDirectories(approved)
+        for _ in 0..<2 {
+            let restored = ACPRuntime(configuration: restore, pool: pool)
+            _ = try await restored.connectForHistory()
+            try await restored.close(force: false)
+        }
+        let records = try String(contentsOf: receipt, encoding: .utf8).split(separator: "\n").map {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        }
+        let loads = records.compactMap { frame -> [String: Any]? in
+            guard frame["event"] as? String == "optional setup", let setup = frame["detail"] as? [String: Any],
+                  setup["method"] as? String == "session/load" else { return nil }
+            return setup
+        }
+        XCTAssertEqual(loads.count, 2)
+        XCTAssertTrue(loads.allSatisfy { $0["rootsMatch"] as? Bool == true })
+
+        restore.arguments.removeAll { $0 == "--optional-session-capabilities" }
+        let unsupported = ACPRuntime(configuration: restore)
+        do {
+            _ = try await unsupported.connectForHistory()
+            XCTFail("Restore should fail before sending unsupported additional directories")
+        } catch let failure as RuntimeFailure {
+            XCTAssertEqual(failure.kind, .setup)
+            XCTAssertTrue(failure.rawDetail?.contains("additionalDirectories") == true)
+        }
+    }
+
+    func testRootAdditionalSelectOptionsPreserveOrderAndUseConfirmedValues() async throws {
+        let workspace = try makeTempDir()
+        let runtime = ACPRuntime(configuration: fakeConfig(workspace: workspace, extraArgs: [
+            "--optional-session-capabilities", "--additional-select-config",
+        ]))
+        addTeardownBlock {
+            try await runtime.close(force: true)
+            try FileManager.default.removeItem(at: workspace)
+        }
+        let state = try await runtime.connect()
+        let options = state.additionalConfigurationOptions
+        XCTAssertEqual(options.map(\.id), ["context_size", "fast", "secondary_model"].map { Data($0.utf8) })
+        guard case .select(let context) = try XCTUnwrap(options.first) else {
+            return XCTFail("Expected a generic Select")
+        }
+        XCTAssertEqual(context.description, "Context window size")
+        XCTAssertEqual(context.groups?.map(\.name), ["Recent", "Extended"])
+        XCTAssertEqual(context.selectedChoice?.description, "Small context window")
+        let result = try await runtime.setSelectOption("context_size", value: "200k")
+        guard case .select(let updated) = try XCTUnwrap(result.additionalConfigurationOptions.first) else {
+            return XCTFail("Expected the updated Select")
+        }
+        XCTAssertEqual(updated.selectedChoice?.name, "200K")
+        XCTAssertGreaterThan(result.configurationRevision, state.configurationRevision)
+
+        do {
+            _ = try await runtime.setSelectOption("context_size", value: "no-longer-available")
+            XCTFail("A choice outside the advertised list must be rejected")
+        } catch let error as RuntimeFailure {
+            XCTAssertEqual(error.kind, .setup)
+        }
+    }
+
+    func testRootSelectSetterRequiresConfirmationFromAuthoritativeConfiguration() async throws {
+        for receipt in ["removed", "boolean", "withdrawn", "dedicated"] {
+            let workspace = try makeTempDir()
+            let runtime = ACPRuntime(configuration: fakeConfig(workspace: workspace, extraArgs: [
+                "--optional-session-capabilities", "--additional-select-config", "--additional-select-receipt", receipt,
+            ]))
+            let observer = ACPEventRecorder(runtime: runtime)
+            defer { observer.cancel() }
+            addTeardownBlock {
+                try await runtime.close(force: true)
+                try FileManager.default.removeItem(at: workspace)
+            }
+            let initial = try await runtime.connect()
+            let optionID = Data("context_size".utf8)
+            XCTAssertTrue(initial.additionalConfigurationOptions.contains { $0.id == optionID })
+
+            do {
+                let updated = try await runtime.setSelectOption("context_size", value: "200k")
+                XCTAssertEqual(receipt, "dedicated")
+                XCTAssertEqual(updated.modelID, "200k")
+                XCTAssertFalse(updated.additionalConfigurationOptions.contains { $0.id == optionID })
+            } catch let failure as RuntimeFailure {
+                XCTAssertNotEqual(receipt, "dedicated")
+                XCTAssertEqual(failure.kind, .setup)
+            }
+
+            let actual = try await runtime.currentSession()
+            XCTAssertGreaterThan(actual.configurationRevision, initial.configurationRevision)
+            let visible = await observer.waitUntil { events in
+                events.contains { event in
+                    if case .sessionUpdated(let update) = event { return update == actual }
+                    return false
+                }
+            }
+            XCTAssertTrue(visible, "The Agent's full replacement must remain visible after " + receipt)
+            let updated = actual.additionalConfigurationOptions.first { $0.id == optionID }
+            switch receipt {
+            case "boolean":
+                guard case .boolean(let option)? = updated else { return XCTFail("Expected a Boolean replacement") }
+                XCTAssertTrue(option.value)
+            case "withdrawn":
+                guard case .select(let option)? = updated else { return XCTFail("Expected a Select replacement") }
+                XCTAssertEqual(option.choices.map(\.value), ["100k"])
+            default:
+                XCTAssertNil(updated)
+            }
+            try await runtime.close(force: true)
+        }
+    }
+
+    func testOptionalCapabilitiesThroughSharedSessionAndDedicatedResume() async throws {
+        let directory = try makeTempDir(prefix: "zivvi-acp-optional")
+        let workspace = directory.appendingPathComponent("Workspace")
+        let aux = directory.appendingPathComponent("Aux")
+        let aux2 = directory.appendingPathComponent("Aux2")
+        let outside = directory.appendingPathComponent("Outside")
+        let receipt = directory.appendingPathComponent("wire.jsonl")
+        let state = directory.appendingPathComponent("state.json")
+        for folder in [workspace, aux, aux2, outside] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        }
+        try Data("allowed".utf8).write(to: aux.appendingPathComponent("allowed.txt"))
+        try Data("private".utf8).write(to: outside.appendingPathComponent("hidden.txt"))
+        let pool = ACPConnectionPool()
+        addTeardownBlock {
+            _ = await pool.shutdown(force: true)
+            try FileManager.default.removeItem(at: directory)
+        }
+
+        let arguments = ["--v1-extended", "--optional-session-capabilities",
+                         "--receipt-path", receipt.path, "--state-file", state.path]
+        var profile = fakeConfig(workspace: workspace, extraArgs: arguments)
+        profile.clientPermissions = [.readFiles]
+        await pool.configure([profile], receipts: directory.appendingPathComponent("receipts"), sequence: 1)
+        var configured = profile
+        configured.sessionSetup = .init(additionalDirectories: [aux.path, aux2.path],
+                                        systemPrompt: .init(mode: "override", textBlocks: ["Synthetic system instruction"]))
+        let runtime = ACPRuntime(configuration: configured, pool: pool)
+        let observer = ACPEventRecorder(runtime: runtime)
+        defer { observer.cancel() }
+
+        let session = try await runtime.connect()
+        XCTAssertEqual(session.booleanOptions.first?.value, false)
+        let changed = try await runtime.setBooleanOption("fast", value: true)
+        XCTAssertEqual(changed.booleanOptions.first?.value, true)
+        let workerID = session.id + "/worker"
+        let nestedID = session.id + "/nested"
+
+        _ = try await runtime.send(.init(text: "optional fixture"))
+        let presented = await observer.waitUntil { events in
+            events.contains { if case .interaction(let request) = $0 { return request.subagentID == workerID }; return false }
+        }
+        XCTAssertTrue(presented)
+        let events = observer.events
+        let settled = try XCTUnwrap(events.firstIndex { if case .settled(aborted: false) = $0 { return true }; return false })
+        let approval = try XCTUnwrap(events.firstIndex {
+            if case .interaction(let request) = $0 { return request.subagentID == workerID }
+            return false
+        })
+        XCTAssertLessThan(settled, approval)
+        let background = try XCTUnwrap(events.firstIndex { event in
+            guard case .backgroundOutput(let updates) = event else { return false }
+            return updates.contains {
+                if case .textDelta(_, _, let text) = $0 { return text == "Background parent message" }
+                return false
+            }
+        })
+        XCTAssertLessThan(settled, background)
+        XCTAssertTrue(events.contains {
+            if case .identifiedPlan(let plan) = $0, case .markdown("# Full replacement", _) = plan.content { return true }
+            return false
+        })
+        XCTAssertTrue(events.contains {
+            if case .contextCompaction(let compact) = $0 { return compact.summary == "Summary retained" }
+            return false
+        })
+        XCTAssertTrue(events.contains {
+            if case .liveNotice(let notice) = $0 { return notice.severity == "_future" }
+            return false
+        })
+        XCTAssertTrue(events.contains {
+            if case .subagentUpdated(let child) = $0, child.sessionID == nestedID {
+                return child.parentID == workerID && child.history.contains { $0.tool?.id == "same" }
+            }
+            return false
+        })
+        let nestedTitles: [String?] = events.compactMap {
+            guard case .subagentUpdated(let child) = $0, child.sessionID == nestedID else { return nil }
+            return .some(child.title)
+        }
+        XCTAssertEqual(Array(nestedTitles.prefix(5)), [nil, "Nested", "Nested", "Nested", nil])
+        XCTAssertTrue(events.contains {
+            if case .subagentUpdated(let child) = $0, child.sessionID == workerID {
+                return child.history.contains { $0.sessionMessage?.text == "Investigate fixture" }
+                    && child.history.contains { $0.tool?.id == "same" }
+            }
+            return false
+        })
+
+        try await runtime.stopSubagent(workerID)
+        let cancelled = await observer.waitUntil { events in
+            events.contains {
+                if case .subagentUpdated(let child) = $0 {
+                    return child.sessionID == workerID && child.stopReason == "cancelled"
+                        && child.history.contains { $0.tool?.state == .interrupted }
+                }
+                return false
+            }
+        }
+        XCTAssertTrue(cancelled)
+        XCTAssertFalse(observer.events.contains { event in
+            guard case .subagentUpdated(let child) = event, child.sessionID == workerID else { return false }
+            return child.state == "running" && child.history.contains { $0.tool?.state == .interrupted }
+        })
+        XCTAssertFalse(observer.events.contains { event in
+            guard case .interaction(let request) = event else { return false }
+            return request.permissionContext?.toolCallID == "late-after-stop"
+        })
+        try await runtime.stop()
+        try await runtime.close(force: false)
+
+        configured.expectedSessionID = session.id
+        for _ in 0..<2 {
+            let reloading = ACPRuntime(configuration: configured, pool: pool)
+            let replayObserver = ACPEventRecorder(runtime: reloading)
+            defer { replayObserver.cancel() }
+            _ = try await reloading.connectForHistory()
+            let history = await reloading.loadedSessionHistory()
+            XCTAssertEqual(history?.compactMap(\.compaction).map(\.summary), ["Summary retained"])
+            let gotLive = await replayObserver.waitUntil { events in
+                events.contains {
+                    if case .subagentUpdated(let child) = $0 { return child.sessionID == workerID && child.state == "unknown" }
+                    return false
+                }
+            }
+            XCTAssertTrue(gotLive)
+            var replayIndex: Int?
+            var liveIndex: Int?
+            for (index, event) in replayObserver.events.enumerated() {
+                if case .historyReplayed = event { replayIndex = index }
+                if case .liveNotice(let notice) = event {
+                    XCTAssertNotEqual(notice.title, "Ignore replay notice")
+                    if notice.title == "After load" { liveIndex = index }
+                }
+                if case .subagentUpdated(let child) = event {
+                    XCTAssertFalse(child.canCancel, "Replay could not activate historical cancellation")
+                    XCTAssertNotEqual(child.state, "running")
+                }
+            }
+            XCTAssertLessThan(try XCTUnwrap(replayIndex), try XCTUnwrap(liveIndex))
+            try await reloading.close(force: false)
+        }
+
+        configured.arguments += ["--no-load-session"]
+        let resumed = ACPRuntime(configuration: configured)
+        let resumedObserver = ACPEventRecorder(runtime: resumed)
+        defer { resumedObserver.cancel() }
+        let resumedSession = try await resumed.connect()
+        XCTAssertFalse(resumedSession.replaysHistory)
+        let armed = await resumedObserver.waitUntil { events in
+            events.contains {
+                if case .subagentUpdated(let child) = $0 { return child.sessionID == workerID && child.canCancel }
+                return false
+            }
+        }
+        XCTAssertTrue(armed)
+        try await resumed.stopSubagent(workerID)
+        let resumedCancelled = await resumedObserver.waitUntil { events in
+            events.contains { event in
+                guard case .subagentUpdated(let child) = event else { return false }
+                return child.sessionID == workerID && child.stopReason == "cancelled"
+            }
+        }
+        XCTAssertTrue(resumedCancelled)
+        XCTAssertFalse(resumedObserver.events.contains { event in
+            guard case .interaction(let request) = event else { return false }
+            return request.permissionContext?.toolCallID == "late-after-stop"
+        })
+        try await resumed.close(force: false)
+
+        configured.arguments.removeLast()
+        configured.arguments += ["--optional-load-failure"]
+        let rejected = ACPRuntime(configuration: configured)
+        let rejectedObserver = ACPEventRecorder(runtime: rejected)
+        defer { rejectedObserver.cancel() }
+        do {
+            _ = try await rejected.connectForHistory()
+            XCTFail("Expected failed load to discard replay state")
+        } catch {
+            XCTAssertFalse(rejectedObserver.events.contains {
+                switch $0 {
+                case .historyReplayed, .subagentUpdated: true
+                default: false
+                }
+            })
+        }
+
+        let lines = try String(contentsOf: receipt, encoding: .utf8).split(separator: "\n")
+        let records = try lines.map {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        }
+        XCTAssertTrue(records.contains {
+            $0["event"] as? String == "session/cancel"
+                && ($0["detail"] as? Record)?["sessionId"] as? String == session.id
+        })
+        let setups = records.filter { $0["event"] as? String == "optional setup" }
+            .compactMap { $0["detail"] as? [String: Any] }
+        XCTAssertEqual(Set(setups.compactMap { $0["method"] as? String }), ["session/new", "session/load", "session/resume"])
+        XCTAssertTrue(setups.allSatisfy { $0["rootsMatch"] as? Bool == true && $0["promptMatches"] as? Bool == true })
+        XCTAssertTrue(records.contains {
+            guard $0["event"] as? String == "optional child services", let detail = $0["detail"] as? [String: Any] else {
+                return false
+            }
+            return detail["allowed"] as? Bool == true && detail["denied"] as? Bool == true
+        })
+    }
+
+    func testEmptyACPPlanEntriesStillUseTheDisplayBudget() throws {
+        var mapper = ACPEventMapper()
+        let limit = ACPEventMapper.maximumPlanLength
+        let update = mapper.mapSessionUpdate([
+            "sessionUpdate": "plan",
+            "entries": Array(repeating: ["content": "", "status": "pending", "priority": "low"], count: limit + 1),
+        ])
+        guard case .plan(let entries) = try XCTUnwrap(update.events.first) else {
+            return XCTFail("Expected a plan")
+        }
+        XCTAssertEqual(entries.first?.content, "")
+        XCTAssertEqual(entries.count, limit)
+    }
+
+    func testEmptySessionIDCanBeCreatedPromptedAndRestored() async throws {
+        let directory = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let arguments = [
+            "--session-new-result", "empty-id", "--state-file", directory.appendingPathComponent("agent.json").path,
+        ]
+        for expectedID in [nil, ""] as [String?] {
+            let runtime = ACPRuntime(configuration: fakeConfig(
+                workspace: directory, extraArgs: arguments, expectedSessionID: expectedID))
+            let recorder = ACPEventRecorder(runtime: runtime)
+            defer { recorder.cancel() }
+            do {
+                let session = try await runtime.connect()
+                XCTAssertEqual(session.id, "")
+                let disposition = try await runtime.send(UserPrompt(text: "Empty identifier round trip"))
+                XCTAssertEqual(disposition, .started)
+                let settled = await recorder.waitUntil(timeout: 5) { events in
+                    events.contains { if case .settled(aborted: false) = $0 { return true }; return false }
+                }
+                XCTAssertTrue(settled)
+                try await runtime.close(force: false)
+            } catch {
+                try? await runtime.close(force: true)
+                throw error
+            }
+        }
     }
 
     func testRuntimeStreamingPermissionCancelAndReplayAgainstFakeACP() async throws {
@@ -2729,7 +3870,9 @@ final class ACPRuntimeTests: XCTestCase {
         }
         XCTAssertTrue(settled1)
         XCTAssertTrue(recorder.events.contains {
-            if case .tool(let tool) = $0 { return tool.name == "edit" && tool.editArguments?.path == "Sources/Demo.swift" }
+            if case .tool(let tool) = $0 {
+                return tool.name == "edit" && tool.editArguments?.path == dir.appendingPathComponent("Sources/Demo.swift").path
+            }
             return false
         })
 
@@ -2801,11 +3944,68 @@ final class ACPRuntimeTests: XCTestCase {
         try? await noResume.close(force: true)
     }
 
-    func testRuntimeConfigurationDualPathAndLegacyFallback() async throws {
+    func testLateStopResponseRestoresApprovalForTheNextPrompt() async throws {
+        for (shared, rpcError) in [(false, false), (true, true)] {
+            let directory = try makeTempDir(prefix: "zivvi-acp-late-stop")
+            let pool = shared ? ACPConnectionPool() : nil
+            let configuration = fakeConfig(workspace: directory, extraArgs: ["--v1-extended"], cancelTimeoutSeconds: 0.1)
+            if let pool {
+                await pool.configure([configuration], receipts: directory.appendingPathComponent("receipts"), sequence: 1)
+            }
+            let runtime = ACPRuntime(configuration: configuration, pool: pool)
+            let recorder = ACPEventRecorder(runtime: runtime)
+            defer { recorder.cancel() }
+            addTeardownBlock {
+                try? await runtime.close(force: true)
+                _ = await pool?.shutdown(force: true)
+                try FileManager.default.removeItem(at: directory)
+            }
+            _ = try await runtime.connect()
+            _ = try await runtime.send(.init(text: rpcError ? "wait-for-late-cancel-error" : "wait-for-late-cancel"))
+            let began = await recorder.waitUntil { events in
+                events.contains { if case .textDelta = $0 { return true }; return false }
+            }
+            XCTAssertTrue(began)
+
+            do {
+                try await runtime.stop()
+                XCTFail("Expected the local stop wait to expire")
+            } catch let failure as RuntimeFailure {
+                XCTAssertEqual(failure.kind, .outcomeUnknown)
+            }
+            try Data().write(to: directory.appendingPathComponent("release-stop-response"))
+            let settled = await recorder.waitUntil { events in
+                events.contains {
+                    if case .settled(let aborted) = $0 { return aborted != rpcError }
+                    return false
+                }
+            }
+            XCTAssertTrue(settled)
+
+            let offset = recorder.events.count
+            _ = try await runtime.send(.init(text: "Trigger approval id-only"))
+            let approval = await recorder.waitUntil(timeout: 5) { events in
+                events.dropFirst(offset).contains { if case .interaction = $0 { return true }; return false }
+            }
+            XCTAssertTrue(approval)
+            let request = try XCTUnwrap(recorder.events.dropFirst(offset).compactMap { event -> RuntimeInteraction? in
+                if case .interaction(let request) = event { return request }
+                return nil
+            }.first)
+            try await runtime.respond(to: request, with: .permissionOption("allow_once"))
+            let completed = await recorder.waitUntil { events in
+                events.dropFirst(offset).contains { if case .settled(aborted: false) = $0 { return true }; return false }
+            }
+            XCTAssertTrue(completed)
+            try await runtime.close(force: false)
+        }
+    }
+
+    func testRuntimeUpdatesConfigurationAndRequiresCompleteResponse() async throws {
         let dir = try makeTempDir(prefix: "zivvi-acp-cfg")
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let modern = ACPRuntime(configuration: fakeConfig(workspace: dir, extraArgs: ["--config-options-only"]))
+        let modern = ACPRuntime(configuration: fakeConfig(workspace: dir))
         let s1 = try await modern.connect()
         let updated1 = try await modern.applyConfiguration(RuntimeSelection(provider: s1.provider ?? "fake-acp", modelID: "fake/model-beta", thinking: "high"))
         XCTAssertEqual(updated1.modelID, "fake/model-beta")
@@ -2814,13 +4014,490 @@ final class ACPRuntimeTests: XCTestCase {
         XCTAssertEqual(mode1.modeID, "plan")
         try await modern.close(force: false)
 
-        let legacy = ACPRuntime(configuration: fakeConfig(workspace: dir, extraArgs: ["--legacy-models"]))
-        let s2 = try await legacy.connect()
-        let updated2 = try await legacy.applyConfiguration(RuntimeSelection(provider: s2.provider ?? "fake-acp", modelID: "fake/model-beta", thinking: nil))
-        XCTAssertEqual(updated2.modelID, "fake/model-beta")
-        let mode2 = try await legacy.setMode("accept-edits")
-        XCTAssertEqual(mode2.modeID, "accept-edits")
-        try await legacy.close(force: false)
+        let incomplete = ACPRuntime(configuration: fakeConfig(workspace: dir, extraArgs: ["--missing-config-response"]))
+        addTeardownBlock { try? await incomplete.close(force: true) }
+        let before = try await incomplete.connect()
+        do {
+            _ = try await incomplete.setMode("plan")
+            XCTFail("A config response without configOptions must fail")
+        } catch let failure as RuntimeFailure {
+            XCTAssertEqual(failure.kind, .protocolError)
+        }
+        let after = try await incomplete.currentSession()
+        XCTAssertEqual(after.modeID, before.modeID)
+        XCTAssertEqual(after.configurationRevision, before.configurationRevision)
+        try await incomplete.close(force: false)
+    }
+
+    func testRuntimeSelectsByteDistinctUnicodeModelIDsInMixedConfiguration() async throws {
+        let dir = try makeTempDir(prefix: "zivvi-acp-unicode-config")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let runtime = ACPRuntime(configuration: fakeConfig(
+            workspace: dir, extraArgs: ["--unicode-model-ids", "--optional-session-capabilities"]))
+        addTeardownBlock { try? await runtime.close(force: true) }
+
+        let initial = try await runtime.connect()
+        let provider = try XCTUnwrap(initial.provider)
+        let composed = "fake/\u{e9}"
+        let decomposed = "fake/e\u{301}"
+        let first = try await runtime.applyConfiguration(.init(provider: provider, modelID: composed))
+        let second = try await runtime.applyConfiguration(.init(provider: provider, modelID: decomposed))
+
+        XCTAssertEqual(Data(try XCTUnwrap(first.modelID).utf8), Data(composed.utf8))
+        XCTAssertEqual(Data(try XCTUnwrap(second.modelID).utf8), Data(decomposed.utf8))
+        XCTAssertEqual(first.model, "Composed")
+        XCTAssertEqual(second.model, "Decomposed")
+        XCTAssertGreaterThan(second.configurationRevision, first.configurationRevision)
+        XCTAssertEqual(second.booleanOptions.first?.value, false)
+        try await runtime.close(force: false)
+    }
+
+    func testLegacyModesAndConfigOptionsUseOrderedAuthoritativeState() async throws {
+        let dir = try makeTempDir()
+        addTeardownBlock { try FileManager.default.removeItem(at: dir) }
+        for variant in ["legacy", "mixed", "model-only", "empty"] {
+            let runtime = ACPRuntime(configuration: fakeConfig(workspace: dir, extraArgs: ["--session-controls", variant]))
+            let recorder = ACPEventRecorder(runtime: runtime)
+            defer { recorder.cancel() }
+            addTeardownBlock { try? await runtime.close(force: true) }
+            let initial = try await runtime.connect()
+            if variant == "legacy" || variant == "mixed" {
+                XCTAssertEqual(initial.modeID, "default", variant)
+                XCTAssertFalse(initial.availableModes.contains { $0.id == "legacy" }, variant)
+                let plan = try await runtime.setMode("plan")
+                XCTAssertEqual(plan.modeID, "plan", variant)
+                if variant == "legacy" {
+                    do {
+                        _ = try await runtime.setMode("accept-edits")
+                        XCTFail("Expected legacy RPC error")
+                    } catch is RuntimeFailure {}
+                    let retained = try await runtime.currentSession()
+                    XCTAssertEqual(retained.modeID, "plan")
+                    let offset = recorder.events.count
+                    _ = try await runtime.setMode("default")
+                    let updated = await recorder.waitUntil { events in
+                        events.dropFirst(offset).contains { if case .sessionUpdated(let s) = $0 { return s.modeID == "auto" }; return false }
+                    }
+                    XCTAssertTrue(updated)
+                    let current = try await runtime.currentSession()
+                    XCTAssertEqual(current.modeID, "auto")
+                }
+            } else {
+                XCTAssertNil(initial.modeID, variant)
+                XCTAssertTrue(initial.availableModes.isEmpty, variant)
+            }
+            try await runtime.close(force: false)
+        }
+    }
+
+    func testSharedCommandsAndURLCompletionStayWithTheirOwningSession() async throws {
+        let dir = try makeTempDir()
+        let pool = ACPConnectionPool()
+        addTeardownBlock {
+            _ = await pool.shutdown(force: true)
+            try FileManager.default.removeItem(at: dir)
+        }
+        let receipt = dir.appendingPathComponent("wire.ndjson")
+        let config = fakeConfig(workspace: dir, extraArgs: ["--session-controls", "legacy", "--v1-extended",
+                                                            "--receipt-path", receipt.path])
+        await pool.configure([config], receipts: dir.appendingPathComponent("receipts"), sequence: 1)
+        let first = ACPRuntime(configuration: config, pool: pool)
+        let second = ACPRuntime(configuration: config, pool: pool)
+        let firstEvents = ACPEventRecorder(runtime: first)
+        let secondEvents = ACPEventRecorder(runtime: second)
+        defer { firstEvents.cancel(); secondEvents.cancel() }
+        let a = try await first.connect()
+        let b = try await second.connect()
+        let firstHost = await first.sharedConnectionImpact()?.connectionID
+        let secondHost = await second.sharedConnectionImpact()?.connectionID
+        XCTAssertNotNil(firstHost)
+        XCTAssertEqual(firstHost, secondHost)
+
+        @Sendable func commands(_ events: [AgentEvent]) -> [[String]] {
+            events.compactMap { if case .availableCommandsUpdated(let list) = $0 { list.map(\.name) } else { nil } }
+        }
+        @Sendable func elicitations(_ events: [AgentEvent]) -> [RuntimeInteraction] {
+            events.compactMap { if case .interaction(let item) = $0, item.elicitation != nil { item } else { nil } }
+        }
+        @Sendable func completionCount(_ events: [AgentEvent]) -> Int {
+            events.count {
+                switch $0 {
+                case .notice, .subagentElicitationCompleted: true
+                default: false
+                }
+            }
+        }
+        @Sendable func settled(_ events: [AgentEvent]) -> Bool {
+            events.contains { if case .settled = $0 { return true }; return false }
+        }
+
+        _ = try await first.send(.init(text: "verify deferred root elicitation"))
+        let sawRoot = await firstEvents.waitUntil { !elicitations($0).isEmpty }
+        XCTAssertTrue(sawRoot)
+        let rootRequest = try XCTUnwrap(elicitations(firstEvents.events).first)
+        XCTAssertNil(rootRequest.subagentID)
+        XCTAssertTrue(rootRequest.title.contains("Fake ACP v1 Agent"))
+
+        _ = try await second.send(.init(text: "verify child elicitation"))
+        let sawChild = await secondEvents.waitUntil { !elicitations($0).isEmpty }
+        XCTAssertTrue(sawChild)
+        let childRequest = try XCTUnwrap(elicitations(secondEvents.events).first)
+        XCTAssertEqual(childRequest.subagentID, b.id + "/elicitation-child")
+        XCTAssertEqual(completionCount(firstEvents.events), 0)
+        XCTAssertEqual(completionCount(secondEvents.events), 0)
+        try await second.respond(to: childRequest, with: .confirmed(true))
+        let secondCompleted = await secondEvents.waitUntil { completionCount($0) == 1 && settled($0) }
+        XCTAssertTrue(secondCompleted)
+        XCTAssertTrue(secondEvents.events.contains {
+            if case .subagentElicitationCompleted(let id) = $0 { return id == childRequest.subagentID }
+            return false
+        })
+        XCTAssertEqual(completionCount(firstEvents.events), 0)
+        try await first.respond(to: rootRequest, with: .confirmed(true))
+        let firstSettled = await firstEvents.waitUntil { settled($0) }
+        XCTAssertTrue(firstSettled)
+        XCTAssertEqual(completionCount(firstEvents.events), 0)
+        _ = try await first.send(.init(text: "complete deferred elicitation"))
+        let firstCompleted = await firstEvents.waitUntil { completionCount($0) == 1 }
+        XCTAssertTrue(firstCompleted)
+        XCTAssertEqual(completionCount(secondEvents.events), 1)
+        let responses = try String(contentsOf: receipt, encoding: .utf8).split(separator: "\n").compactMap {
+            (try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        }.filter { $0["event"] as? String == "session elicitation" }.compactMap { $0["detail"] as? [String: Any] }
+        XCTAssertEqual(responses.count, 2)
+        XCTAssertTrue(responses.allSatisfy { $0["accepted"] as? Bool == true && $0["invalid"] as? Int == -32602 })
+        XCTAssertEqual(responses.first?["duplicate"] as? Bool, true)
+
+        try await first.close(force: false)
+        let controlOffset = secondEvents.events.count
+        _ = try await second.send(.init(text: "verify session controls"))
+        let sawClear = await secondEvents.waitUntil { commands($0).last == [] && settled(Array($0.dropFirst(controlOffset))) }
+        XCTAssertTrue(sawClear)
+        XCTAssertEqual(commands(firstEvents.events), [["opened-" + a.id]])
+        XCTAssertEqual(commands(secondEvents.events), [["opened-" + b.id], ["replace"], []])
+        XCTAssertTrue(secondEvents.events.contains {
+            if case .sessionUpdated(let snapshot) = $0 { return snapshot.modeID == "plan" }
+            return false
+        })
+        let controlledChild = b.id + "/command-child"
+        try await second.stopSubagent(controlledChild)
+        let acknowledgedWithoutConfirmation = await secondEvents.waitUntil { events in
+            events.contains {
+                if case .subagentUpdated(let child) = $0, child.sessionID == controlledChild {
+                    return child.state == "running"
+                        && child.history.contains { $0.text == "Cancellation requested" }
+                        && child.history.contains { $0.tool?.state == .running }
+                }
+                return false
+            }
+        }
+        XCTAssertTrue(acknowledgedWithoutConfirmation)
+        _ = try await second.send(.init(text: "confirm child cancellation"))
+        let confirmed = await secondEvents.waitUntil { events in
+            events.contains {
+                if case .subagentUpdated(let child) = $0, child.sessionID == controlledChild {
+                    return child.state == "idle" && child.stopReason == "cancelled"
+                        && child.history.contains { $0.tool?.state == .interrupted }
+                }
+                return false
+            }
+        }
+        XCTAssertTrue(confirmed)
+        try await second.close(force: false)
+    }
+
+    func testFinalBufferedChildHistoryAndOutcomeSurviveTransportEOF() async throws {
+        let dir = try makeTempDir()
+        let runtime = ACPRuntime(configuration: fakeConfig(workspace: dir, extraArgs: ["--session-controls", "legacy"]))
+        addTeardownBlock {
+            try? await runtime.close(force: true)
+            try FileManager.default.removeItem(at: dir)
+        }
+        let recorder = ACPEventRecorder(runtime: runtime)
+        defer { recorder.cancel() }
+        let root = try await runtime.connect()
+        _ = try await runtime.send(.init(text: "verify child EOF"))
+        let disconnected = await recorder.waitUntil { events in
+            events.contains { if case .disconnected = $0 { return true }; return false }
+        }
+        XCTAssertTrue(disconnected)
+        let snapshots = recorder.events.compactMap { event -> RuntimeSubagent? in
+            if case .subagentUpdated(let child) = event, child.sessionID == root.id + "/eof-child" { return child }
+            return nil
+        }
+        let last = try XCTUnwrap(snapshots.last)
+        XCTAssertEqual(last.state, "idle")
+        XCTAssertEqual(last.stopReason, "completed")
+        XCTAssertTrue(last.history.contains { $0.text == "Last child output" })
+    }
+
+    func testNewConnectionPublishesOnlyItsRecoveryCommandList() async throws {
+        let dir = try makeTempDir()
+        addTeardownBlock { try FileManager.default.removeItem(at: dir) }
+        for (flags, name) in [([], "loaded"), (["--no-load-session", "--v1-extended"], "resumed")] {
+            let args = ["--session-controls", "legacy", "--state-file", dir.appendingPathComponent(name + ".json").path] + flags
+            let original = ACPRuntime(configuration: fakeConfig(workspace: dir, extraArgs: args))
+            addTeardownBlock { try? await original.close(force: true) }
+            let initial = try await original.connect()
+            try await original.close(force: false)
+            let config = fakeConfig(workspace: dir, extraArgs: args, expectedSessionID: initial.id)
+            let runtime = ACPRuntime(configuration: config)
+            let recorder = ACPEventRecorder(runtime: runtime)
+            defer { recorder.cancel() }
+            addTeardownBlock { try? await runtime.close(force: true) }
+            let snapshot = try await runtime.connect()
+            XCTAssertEqual(snapshot.id, initial.id)
+            XCTAssertEqual(snapshot.availableModes.first?.id, "default")
+            let published = await recorder.waitUntil { events in
+                events.contains { if case .availableCommandsUpdated(let commands) = $0 { return commands.map(\.name) == [name] }; return false }
+            }
+            XCTAssertTrue(published, name)
+            try await runtime.close(force: false)
+        }
+        let failing = ACPRuntime(configuration: fakeConfig(workspace: dir,
+            extraArgs: ["--session-controls", "legacy", "--optional-load-failure"], expectedSessionID: "replay-fixture"))
+        let failureEvents = ACPEventRecorder(runtime: failing)
+        defer { failureEvents.cancel() }
+        addTeardownBlock { try? await failing.close(force: true) }
+        do {
+            _ = try await failing.connect()
+            XCTFail("Expected the fixture load to fail")
+        } catch is RuntimeFailure {}
+        XCTAssertFalse(failureEvents.events.contains {
+            if case .availableCommandsUpdated(let commands) = $0 { return !commands.isEmpty }
+            return false
+        })
+    }
+
+    func testElicitationPreservesTypedZeroFalseAndEmptyValues() throws {
+        let form = try XCTUnwrap(ACPElicitation([
+            "mode": "form",
+            "requestedSchema": ["type": "object", "properties": [
+                "number": ["type": "integer", "minimum": 0, "maximum": 0, "default": 0],
+                "wide": ["type": "integer", "maximum": 9_007_199_254_740_992],
+                "confirmed": ["type": "boolean", "default": false],
+                "text": ["type": "string", "enum": NSNull(), "oneOf": [["const": "", "title": "Empty"]], "default": ""],
+                "items": ["type": "array", "items": ["enum": NSNull(), "anyOf": [["const": "a\nb", "title": "A and B"]]], "default": []],
+                "omitted": ["type": "string"],
+            ] as [String: Any]],
+        ]))
+        guard case .form(let fields) = form.display else { return XCTFail("Expected form") }
+        let defaults = Dictionary(uniqueKeysWithValues: fields.compactMap { field in field.defaultValue.map { (field.name, $0) } })
+        XCTAssertEqual(defaults, ["number": .integer(0), "confirmed": .boolean(false), "text": .string(""), "items": .array([])])
+        let result = try form.response(.value(#"{"number":0,"confirmed":false,"text":"","items":[]}"#))
+        let content = try XCTUnwrap(result["content"] as? [String: Any])
+        XCTAssertEqual(result["action"] as? String, "accept")
+        XCTAssertEqual(content["items"] as? [String], [])
+        XCTAssertNil(content["omitted"])
+        XCTAssertThrowsError(try form.response(.value(#"{"number":true}"#)))
+        XCTAssertThrowsError(try form.response(.value(#"{"number":1}"#)))
+        XCTAssertNoThrow(try form.response(.value(#"{"wide":9007199254740992}"#)))
+        XCTAssertThrowsError(try form.response(.value(#"{"wide":9007199254740993}"#)))
+        XCTAssertNil(try ACPElicitation(["mode": "form", "requestedSchema": [
+            "type": "object", "properties": ["apiKey": ["type": "string"]],
+        ]]))
+    }
+
+
+    func testElicitationValidatesAndEncodesRequiredFieldsByExactKey() throws {
+        func makeForm(_ json: String) throws -> ACPElicitation? {
+            let schema = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? JSONRecord)
+            return try ACPElicitation(["mode": "form", "requestedSchema": schema])
+        }
+
+        let form = try XCTUnwrap(makeForm(#"""
+            {
+              "type":false,
+              "properties":{
+                "caf\u00e9":{"type":"integer","title":7,"default":7},
+                "cafe\u0301":{"type":"string","title":"Café","default":"text"}
+              },
+              "required":["caf\u00e9","cafe\u0301"]
+            }
+            """#))
+        guard case .form(let fields) = form.display else { return XCTFail("Expected form") }
+        let composed = "caf\u{e9}"
+        let decomposed = "cafe\u{301}"
+        let composedID = Data(composed.utf8)
+        let decomposedID = Data(decomposed.utf8)
+        let defaults = Dictionary(uniqueKeysWithValues: fields.compactMap { field in
+            field.defaultValue.map { (field.id, $0) }
+        })
+        XCTAssertEqual(defaults, [composedID: .integer(7), decomposedID: .string("text")])
+        XCTAssertEqual(fields.filter(\.required).count, 2)
+        XCTAssertEqual(Data(try XCTUnwrap(fields.first { $0.id == composedID }?.title).utf8), composedID)
+        XCTAssertEqual(fields.first { $0.id == decomposedID }?.title, "Café")
+
+        XCTAssertThrowsError(try form.response(.value(#"{"caf\u00e9":7}"#)))
+        XCTAssertThrowsError(try form.response(.value(#"{"cafe\u0301":"text"}"#)))
+        XCTAssertThrowsError(try form.response(.value(#"{"caf\u00e9":"text","cafe\u0301":7}"#)))
+
+        let reply = try form.response(.value(#"{"caf\u00e9":7,"cafe\u0301":"text"}"#))
+        XCTAssertEqual(reply["action"] as? String, "accept")
+        let encoded = try JSONSerialization.data(withJSONObject: reply, options: .sortedKeys)
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? JSONRecord)
+        let content = try XCTUnwrap(decoded["content"] as? NSDictionary)
+        XCTAssertEqual(content.count, 2)
+        XCTAssertEqual(content.object(forKey: composed as NSString) as? Int, 7)
+        XCTAssertEqual(content.object(forKey: decomposed as NSString) as? String, "text")
+
+        let optional = try XCTUnwrap(makeForm(#"{"properties":{"caf\u00e9":{"type":"integer"}}}"#))
+        XCTAssertThrowsError(try optional.response(.value(#"{"cafe\u0301":7}"#)))
+        XCTAssertNil(try makeForm(#"{"properties":{"caf\u00e9":{"type":"integer"}},"required":["cafe\u0301"]}"#))
+    }
+
+    func testElicitationProjectsTolerantDefaultsAndRetainsConstraints() throws {
+        let form = try XCTUnwrap(ACPElicitation([
+            "mode": "form", "requestedSchema": [
+                "type": "array",
+                "properties": [
+                    "selection": [
+                        "type": "array", "items": ["type": "string", "enum": ["a", "b"]],
+                        "default": ["b", false, "a", NSNull()] as [Any], "minItems": 2,
+                    ],
+                    "confirm": ["type": "boolean", "default": 7, "description": false],
+                ],
+                "required": ["selection"],
+            ],
+        ]))
+        guard case .form(let fields) = form.display else { return XCTFail("Expected form") }
+        let selection = try XCTUnwrap(fields.first { $0.name == "selection" })
+        XCTAssertEqual(selection.defaultValue, .array(["b", "a"]))
+        XCTAssertNil(fields.first { $0.name == "confirm" }?.defaultValue)
+        XCTAssertThrowsError(try form.response(.value(#"{"selection":["a"]}"#)))
+        XCTAssertEqual(
+            try form.response(.value(#"{"selection":["b","a"]}"#))["action"] as? String,
+            "accept")
+    }
+
+    func testNoticeProjectsValidTitleWhenOptionalFieldsAreMalformed() throws {
+        var mapper = ACPEventMapper()
+        let projected = mapper.mapSessionUpdate([
+            "sessionUpdate": "notice", "severity": "warning", "title": "Keep visible",
+            "description": 17, "_meta": false,
+        ])
+        guard case .liveNotice(let notice) = try XCTUnwrap(projected.events.first) else {
+            return XCTFail("Expected notice")
+        }
+        XCTAssertEqual(notice.title, "Keep visible")
+        XCTAssertNil(notice.detail)
+    }
+
+    func testElicitationPreservesAndEnforcesUnsignedCountBounds() throws {
+        let form = try XCTUnwrap(ACPElicitation([
+            "mode": "form",
+            "requestedSchema": ["type": "object", "properties": [
+                "minimum": [
+                    "type": "array", "items": ["type": "string", "enum": ["x"]],
+                    "minItems": UInt64(Int.max) + 1, "maxItems": UInt64.max,
+                ],
+                "maximum": [
+                    "type": "array", "items": ["type": "string", "enum": ["x"]],
+                    "maxItems": UInt64.max,
+                ],
+            ] as [String: Any]],
+        ]))
+        guard case .form(let fields) = form.display else { return XCTFail("Expected form") }
+        let minimum = try XCTUnwrap(fields.first(where: { $0.name == "minimum" }))
+        let maximum = try XCTUnwrap(fields.first(where: { $0.name == "maximum" }))
+        XCTAssertEqual(minimum.minimumCount, UInt64(Int.max) + 1)
+        XCTAssertEqual(maximum.maximumCount, UInt64.max)
+        XCTAssertThrowsError(try form.response(.value(#"{"minimum":["x"]}"#)))
+        XCTAssertNoThrow(try form.response(.value(#"{"maximum":["x"]}"#)))
+    }
+
+    func testUsageUpdateKeepsExactCountsAndPreviousSnapshotOnInvalidUpdate() {
+        var mapper = ACPEventMapper()
+        let valid = mapper.mapSessionUpdate([
+            "sessionUpdate": "usage_update",
+            "used": UInt64(Int.max) + 1,
+            "size": UInt64.max,
+            "cost": ["amount": 7],
+        ])
+        let invalid = mapper.mapSessionUpdate([
+            "sessionUpdate": "usage_update", "used": -1, "size": 100,
+        ])
+
+        XCTAssertNotNil(valid.metadata.usage)
+        XCTAssertNil(invalid.metadata.usage)
+        XCTAssertEqual(mapper.latestUsage, valid.metadata.usage)
+        let usage = ACPEventMapper.runtimeUsage(sessionID: "synthetic", snapshot: mapper.latestUsage, promptUsage: nil)
+        XCTAssertEqual(usage.context?.tokens, UInt64(Int.max) + 1)
+        XCTAssertEqual(usage.context?.window, UInt64.max)
+        XCTAssertNil(usage.estimatedCostUSD)
+    }
+
+    func testElicitationProjectsKnownFieldsAlongsideExtensionItems() throws {
+        let properties: [String: [String: Any]] = [
+            "confirmed": ["type": "boolean", "default": false],
+            "items": ["type": "array", "items": ["type": "string", "enum": ["x"]]],
+            "custom": ["type": "array", "items": ["type": "_custom", "enum": ["y"]], "default": ["y"]],
+        ]
+        func params(required: [String]) -> [String: Any] {
+            ["mode": "form", "requestedSchema": ["properties": properties, "required": required]]
+        }
+        let form = try XCTUnwrap(ACPElicitation(params(required: ["confirmed"])))
+        guard case .form(let fields) = form.display else { return XCTFail("Expected form") }
+        XCTAssertEqual(fields.map(\.name), ["confirmed", "items"])
+        XCTAssertEqual(fields.first?.defaultValue, .boolean(false))
+        XCTAssertEqual(fields.last?.choices.map(\.value), ["x"])
+
+        let reply = try form.response(.value(#"{"confirmed":false,"items":["x"]}"#))
+        let content = try XCTUnwrap(reply["content"] as? [String: Any])
+        XCTAssertEqual(reply["action"] as? String, "accept")
+        XCTAssertEqual(content["items"] as? [String], ["x"])
+        XCTAssertNil(content["custom"])
+        XCTAssertThrowsError(try form.response(.value(#"{"confirmed":false,"custom":["y"]}"#)))
+        XCTAssertThrowsError(try ACPElicitation(params(required: ["confirmed", "custom"]))) { error in
+            guard case ACPElicitation.PresentationError.unsupportedRequiredField = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
+    func testRuntimeRequiresSelectedModelBeforeSettingThinking() async throws {
+        let dir = try makeTempDir(prefix: "zivvi-acp-unconfirmed-model")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let runtime = ACPRuntime(configuration: fakeConfig(workspace: dir, extraArgs: ["--keep-current-model"]))
+        addTeardownBlock { try? await runtime.close(force: true) }
+        let before = try await runtime.connect()
+        let provider = try XCTUnwrap(before.provider)
+        XCTAssertEqual(before.modelID, "fake/model-alpha")
+        XCTAssertNotEqual(before.thinking, "high")
+
+        for thinking in [nil, "high"] as [String?] {
+            do {
+                _ = try await runtime.applyConfiguration(.init(provider: provider, modelID: "fake/model-beta", thinking: thinking))
+                XCTFail("The Agent did not confirm the requested model")
+            } catch let failure as RuntimeFailure {
+                XCTAssertEqual(failure.kind, .protocolError)
+            }
+            let after = try await runtime.currentSession()
+            XCTAssertEqual(after.modelID, before.modelID)
+            XCTAssertEqual(after.thinking, before.thinking)
+        }
+        try await runtime.close(force: false)
+    }
+
+    func testRuntimeRequiresAgentToConfirmAvailableMode() async throws {
+        let dir = try makeTempDir(prefix: "zivvi-acp-unconfirmed-mode")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let runtime = ACPRuntime(configuration: fakeConfig(workspace: dir, extraArgs: ["--keep-current-mode"]))
+        addTeardownBlock { try? await runtime.close(force: true) }
+        let before = try await runtime.connect()
+        XCTAssertNotEqual(before.modeID, "plan")
+        XCTAssertTrue(before.availableModes.contains { $0.id == "plan" })
+
+        do {
+            _ = try await runtime.setMode("plan")
+            XCTFail("The Agent still offers the requested mode but has not switched to it")
+        } catch let failure as RuntimeFailure {
+            XCTAssertEqual(failure.kind, .protocolError)
+        }
+        let after = try await runtime.currentSession()
+        XCTAssertEqual(after.modeID, before.modeID)
+        XCTAssertEqual(after.availableModes, before.availableModes)
+        try await runtime.close(force: false)
     }
 
     @MainActor
@@ -2870,7 +4547,6 @@ final class ACPRuntimeTests: XCTestCase {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         for source in ["prompt", "set-response", "load-response", "set-after", "load-after"] {
-            // The fixture advertises modern configOptions alongside legacy modes and models.
             let isLoad = source.hasPrefix("load-")
             let config = fakeConfig(workspace: dir, extraArgs: ["--empty-config-options", source],
                                     expectedSessionID: isLoad ? "replay-fixture" : nil)
@@ -2911,7 +4587,7 @@ final class ACPRuntimeTests: XCTestCase {
             XCTAssertGreaterThan(current.configurationRevision, 0, source)
             do {
                 _ = try await runtime.setMode("default")
-                XCTFail("Cleared modern mode choices must not fall back to legacy choices: \(source)")
+                XCTFail("Cleared mode choices must be unavailable: \(source)")
             } catch let failure as RuntimeFailure {
                 XCTAssertEqual(failure.kind, .setup)
             }

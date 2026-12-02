@@ -474,6 +474,7 @@ if suite == "fake" {
             throw error
         }
         return ["fileRange": true, "blockedSymlink": true, "fileApproval": true, "terminalLifecycle": true,
+                "terminalOutputCapBytes": 512 * 1024,
                 "permissionRevocation": true, "sessionTerminalCleanup": true]
     }
 
@@ -534,7 +535,9 @@ if suite == "fake" {
             return false
         }
         let hasNativeDiff = captured.contains {
-            if case .tool(let tool) = $0 { return tool.name == "edit" && tool.editArguments?.path == "Sources/Demo.swift" }
+            if case .tool(let tool) = $0 {
+                return tool.name == "edit" && tool.editArguments?.path == cwd.appendingPathComponent("Sources/Demo.swift").path
+            }
             return false
         }
         let hasPlan = captured.contains {
@@ -666,26 +669,17 @@ if suite == "fake" {
         return ["replayedItems": replayedCount, "liveTurnLeaked": false, "unsupportedLoadRejected": rejected]
     }
 
-    await runCase("acp-compat/fake/config-and-legacy-fallback") {
+    await runCase("acp-compat/fake/config-options") {
         let cwd = try makeSubdir("fake-config")
-        // 1. configOptions path
-        let modern = ACPRuntime(configuration: fakeConfiguration(workspace: cwd, extraArgs: ["--config-options-only"]))
-        let s1 = try await modern.connect()
-        let updated1 = try await modern.applyConfiguration(RuntimeSelection(provider: s1.provider ?? "fake-acp", modelID: "fake/model-beta", thinking: "high"))
-        let modeUpdated1 = try await modern.setMode("plan")
-        try require(updated1.modelID == "fake/model-beta" && updated1.thinking == "high", "configOptions update mismatch")
-        try require(modeUpdated1.modeID == "plan", "configOptions mode update mismatch")
-        try await modern.close(force: false)
-
-        // 2. legacy models/modes path
-        let legacy = ACPRuntime(configuration: fakeConfiguration(workspace: cwd, extraArgs: ["--legacy-models"]))
-        let s2 = try await legacy.connect()
-        let updated2 = try await legacy.applyConfiguration(RuntimeSelection(provider: s2.provider ?? "fake-acp", modelID: "fake/model-beta", thinking: nil))
-        let modeUpdated2 = try await legacy.setMode("accept-edits")
-        try require(updated2.modelID == "fake/model-beta" && modeUpdated2.modeID == "accept-edits", "legacy set_model/set_mode mismatch")
-        try await legacy.close(force: false)
-
-        return ["configOptionsVerified": true, "legacyFallbackVerified": true]
+        let runtime = ACPRuntime(configuration: fakeConfiguration(workspace: cwd))
+        let session = try await runtime.connect()
+        let selection = RuntimeSelection(provider: session.provider ?? "fake-acp", modelID: "fake/model-beta", thinking: "high")
+        let updated = try await runtime.applyConfiguration(selection)
+        let modeUpdated = try await runtime.setMode("plan")
+        try require(updated.modelID == "fake/model-beta" && updated.thinking == "high", "configOptions update mismatch")
+        try require(modeUpdated.modeID == "plan", "configOptions mode update mismatch")
+        try await runtime.close(force: false)
+        return ["configOptionsVerified": true]
     }
 
     await runCase("acp-compat/fake/supervision-crash-cleanup") {
@@ -775,18 +769,20 @@ if suite == "local" {
         if let rpcError = sessionResp.error {
             let errorSummary: Record = [
                 "errorCode": rpcError.code,
-                "authRequired": ACPJSONRPCError(rpcError: rpcError).isAuthRequired
+                "authRequired": rpcError.code == ACPProtocol.ErrorCode.authRequired
             ]
             observed["sessionNew"] = errorSummary
         } else if let sessionRecord = sessionResp.resultRecord {
-            let meta = ACPSessionMetadata.parse(sessionRecord)
+            let options = ACPConfigOption.parseList(sessionRecord["configOptions"]) ?? []
+            let mode = options.first { $0.category == "mode" }
+            let model = options.first { $0.category == "model" }
             let sessionSummary: Record = [
-                "hasSessionId": (sessionRecord["sessionId"] as? String)?.isEmpty == false,
-                "hasCurrentMode": meta.currentModeID() != nil,
-                "modeCount": meta.availableModesList().count,
-                "hasCurrentModel": meta.currentModelID() != nil,
-                "modelCount": meta.availableModelsList().count,
-                "configOptionCount": meta.configOptions.count
+                "hasSessionId": sessionRecord["sessionId"] is String,
+                "hasCurrentMode": mode?.currentValue.isEmpty == false,
+                "modeCount": mode?.options.count ?? 0,
+                "hasCurrentModel": model?.currentValue.isEmpty == false,
+                "modelCount": model?.options.count ?? 0,
+                "configOptionCount": options.count
             ]
             observed["sessionNew"] = sessionSummary
         }

@@ -10,19 +10,21 @@ final class ACPClientTerminal: @unchecked Sendable {
     private let outputLimit: Int
     private var output = Data()
     private var truncated = false
+    private var outputRevision: UInt64 = 0
+    private var decodedOutput: (text: String, truncated: Bool)?
     private var result: Record?
     private var terminationRequested = false
     private var cleanupConfirmed = false
     private var startupFailure: String?
 
-    init(command: String, args: [String], cwd: URL, environment: [String: String], limit: Int,
+    init(command: String, args: [String], directory: Int32, environment: [String: String], limit: Int,
          supervisionRoot: URL? = nil) throws {
         outputLimit = min(limit, Self.maximumOutputBytes)
         let manager = FileManager.default
         let helper = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
             .deletingLastPathComponent().appendingPathComponent("zivvi-supervisor")
         guard manager.isExecutableFile(atPath: helper.path),
-              let executable = Self.executable(command, cwd: cwd, path: environment["PATH"] ?? "")
+              let executable = Self.executable(command, directory: directory, path: environment["PATH"] ?? "")
         else { throw ProbeError.failure("Terminal executable or process supervisor unavailable") }
         statusDirectory = (supervisionRoot ?? manager.temporaryDirectory)
             .appendingPathComponent("zivvi-terminal-\(UUID().uuidString)")
@@ -32,9 +34,10 @@ final class ACPClientTerminal: @unchecked Sendable {
         let pipe = Pipe()
         process.executableURL = helper
         process.arguments = [status.path, UUID().uuidString, String(getpid()), "--terminal", executable] + args
-        process.currentDirectoryURL = cwd
         process.environment = environment
-        process.standardInput = FileHandle.nullDevice
+        // Pass the opened directory as the helper's stdin. The supervisor uses
+        // it for fchdir and replaces stdin with /dev/null before launching the command.
+        process.standardInput = FileHandle(fileDescriptor: directory, closeOnDealloc: false)
         process.standardOutput = pipe
         process.standardError = pipe
         do {
@@ -47,6 +50,8 @@ final class ACPClientTerminal: @unchecked Sendable {
         Thread.detachNewThread { [self] in
             let reader = pipe.fileHandleForReading
             var buffer = [UInt8](repeating: 0, count: 16_384)
+            // Keep enough leading context to decode a scalar crossing the output boundary.
+            let retainedByteLimit = outputLimit + 3
             while true {
                 let count = buffer.withUnsafeMutableBytes {
                     Darwin.read(reader.fileDescriptor, $0.baseAddress, $0.count)
@@ -55,10 +60,10 @@ final class ACPClientTerminal: @unchecked Sendable {
                 guard count > 0 else { break }
                 condition.withLock {
                     output.append(contentsOf: buffer.prefix(count))
-                    if output.count > outputLimit {
-                        var start = output.count - outputLimit
-                        while start < output.count, output[start] & 0xc0 == 0x80 { start += 1 }
-                        output = Data(output.dropFirst(start))
+                    outputRevision &+= 1
+                    decodedOutput = nil
+                    if output.count > retainedByteLimit {
+                        output = Data(output.suffix(retainedByteLimit))
                         truncated = true
                     }
                 }
@@ -105,9 +110,38 @@ final class ACPClientTerminal: @unchecked Sendable {
 
     func snapshot() -> Record {
         condition.withLock {
-            ["output": String(decoding: output, as: UTF8.self),
-             "truncated": truncated, "exitStatus": result.map { $0 as Any } ?? NSNull()]
+            let output = decodeOutput()
+            return ["output": output.text, "truncated": output.truncated, "exitStatus": result.map { $0 as Any } ?? NSNull()]
         }
+    }
+
+    func embeddedOutput() -> (text: String, truncated: Bool, revision: UInt64, finished: Bool) {
+        condition.withLock {
+            let output = decodeOutput()
+            return (output.text, output.truncated, outputRevision, result != nil)
+        }
+    }
+
+    // The reader and the projection share the repaired snapshot until the next output change.
+    private func decodeOutput() -> (text: String, truncated: Bool) {
+        if let decodedOutput { return decodedOutput }
+        let repaired = String(decoding: output, as: UTF8.self)
+        let utf8 = repaired.utf8
+        let excess = utf8.count - outputLimit
+        let text: String
+        if excess > 0 {
+            // Replacement characters can expand invalid input. Trim the repaired bytes at a scalar boundary.
+            var start = utf8.index(utf8.startIndex, offsetBy: excess)
+            while start != utf8.endIndex, utf8[start] & 0xc0 == 0x80 {
+                utf8.formIndex(after: &start)
+            }
+            text = String(decoding: utf8[start...], as: UTF8.self)
+        } else {
+            text = repaired
+        }
+        let decoded = (text, truncated || excess > 0)
+        decodedOutput = decoded
+        return decoded
     }
 
     func wait(cancelled: () -> Bool) throws -> Record {
@@ -133,14 +167,14 @@ final class ACPClientTerminal: @unchecked Sendable {
         if first, process.isRunning { process.terminate() }
     }
 
-    private static func executable(_ command: String, cwd: URL, path: String) -> String? {
+    private static func executable(_ command: String, directory: Int32, path: String) -> String? {
         guard !command.isEmpty, !command.utf8.contains(0) else { return nil }
-        let candidates = command.contains("/") ? [URL(fileURLWithPath: command, relativeTo: cwd).standardizedFileURL.path]
+        let candidates = command.contains("/") ? [command]
             : path.split(separator: ":").map { String($0) + "/" + command }
         return candidates.first { candidate in
-            var isDirectory: ObjCBool = false
-            return FileManager.default.fileExists(atPath: candidate, isDirectory: &isDirectory)
-                && !isDirectory.boolValue && FileManager.default.isExecutableFile(atPath: candidate)
+            var info = stat()
+            return fstatat(directory, candidate, &info, 0) == 0 && info.st_mode & S_IFMT != S_IFDIR
+                && faccessat(directory, candidate, X_OK, 0) == 0
         }
     }
 

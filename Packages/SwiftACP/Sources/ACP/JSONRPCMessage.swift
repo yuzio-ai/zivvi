@@ -7,7 +7,9 @@ public enum JSONRPCConnectionError: Error, CustomStringConvertible {
     case failure(String)
 
     public var description: String {
-        switch self { case .failure(let message): message }
+        switch self {
+        case .failure(let message): message
+        }
     }
 }
 
@@ -15,11 +17,13 @@ public enum JSONRPCConnectionError: Error, CustomStringConvertible {
 public enum JSONRPCID: Hashable, Sendable, Codable, CustomStringConvertible {
     case int(Int)
     case string(String)
+    case null
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
         switch (lhs, rhs) {
         case (.int(let left), .int(let right)): left == right
         case (.string(let left), .string(let right)): left.utf8.elementsEqual(right.utf8)
+        case (.null, .null): true
         default: false
         }
     }
@@ -27,17 +31,23 @@ public enum JSONRPCID: Hashable, Sendable, Codable, CustomStringConvertible {
     public func hash(into hasher: inout Hasher) {
         switch self {
         case .int(let value):
-            hasher.combine(false)
+            hasher.combine(0)
             hasher.combine(value)
         case .string(let value):
-            hasher.combine(true)
+            hasher.combine(1)
             hasher.combine(value.utf8.count)
             for byte in value.utf8 { hasher.combine(byte) }
+        case .null:
+            hasher.combine(2)
         }
     }
 
     public init?(jsonValue: Any?) {
-        guard let value = jsonValue, !(value is NSNull) else { return nil }
+        guard let value = jsonValue else { return nil }
+        if value is NSNull {
+            self = .null
+            return
+        }
         if let string = value as? String {
             self = .string(string)
             return
@@ -53,6 +63,7 @@ public enum JSONRPCID: Hashable, Sendable, Codable, CustomStringConvertible {
         switch self {
         case .int(let value): return value
         case .string(let value): return value
+        case .null: return NSNull()
         }
     }
 
@@ -60,11 +71,16 @@ public enum JSONRPCID: Hashable, Sendable, Codable, CustomStringConvertible {
         switch self {
         case .int(let value): return String(value)
         case .string(let value): return value
+        case .null: return "null"
         }
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+            return
+        }
         if let intValue = try? container.decode(Int.self) {
             self = .int(intValue)
             return
@@ -75,7 +91,8 @@ public enum JSONRPCID: Hashable, Sendable, Codable, CustomStringConvertible {
         }
         throw DecodingError.typeMismatch(
             JSONRPCID.self,
-            DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "JSON-RPC ID must be an integer or string")
+            DecodingError.Context(
+                codingPath: decoder.codingPath, debugDescription: "JSON-RPC ID must be an integer, string, or null")
         )
     }
 
@@ -84,6 +101,7 @@ public enum JSONRPCID: Hashable, Sendable, Codable, CustomStringConvertible {
         switch self {
         case .int(let value): try container.encode(value)
         case .string(let value): try container.encode(value)
+        case .null: try container.encodeNil()
         }
     }
 }
@@ -137,8 +155,29 @@ public struct JSONRPCResponse: @unchecked Sendable {
     }
 }
 
+/// Observes one opted-in response at its exact position in the inbound stream.
+/// Reading the boundary does not claim the request's response waiter.
+public final class JSONRPCResponseBoundary: @unchecked Sendable {
+    private let lock = NSLock()
+    private var response: JSONRPCResponse?
+
+    public init() {}
+
+    public var observedResponse: JSONRPCResponse? { lock.withLock { response } }
+
+    func record(_ response: JSONRPCResponse) {
+        lock.withLock {
+            if self.response == nil { self.response = response }
+        }
+    }
+}
+
 /// Inbound JSON-RPC 2.0 request initiated by the agent (both `id` and `method` present).
 public struct JSONRPCRequest: @unchecked Sendable {
+    public internal(set) var receiveOrder = 0
+    var elicitationPreflightError: JSONRPCError?
+    /// Present when the ACP client opted into managed reverse requests.
+    public internal(set) var managed: ACPIncomingRequest?
     public let id: JSONRPCID
     public let method: String
     public let params: JSONRecord
@@ -170,6 +209,10 @@ public struct JSONRPCRequest: @unchecked Sendable {
     }
 }
 
+enum ACPSubagentProjection {
+    case unprocessed, historical, projected
+}
+
 /// Inbound JSON-RPC 2.0 notification (no `id`, has `method`).
 public struct JSONRPCNotification: @unchecked Sendable {
     public let method: String
@@ -177,6 +220,9 @@ public struct JSONRPCNotification: @unchecked Sendable {
     public let paramsJSON: Data?
     public let raw: JSONRecord
     public internal(set) var receiveOrder = 0
+    /// Local endpoint identity for a completion matched to a host-associated request-scoped URL.
+    public internal(set) var requestScopedElicitationOwner: UUID?
+    var subagentProjection = ACPSubagentProjection.unprocessed
 
     fileprivate init(method: String, params: JSONRecord, paramsJSON: Data?, raw: JSONRecord) {
         self.method = method
@@ -197,6 +243,13 @@ public struct JSONRPCNotification: @unchecked Sendable {
 public enum JSONRPCInboundMessage: Sendable {
     case request(JSONRPCRequest)
     case notification(JSONRPCNotification)
+
+    public var receiveOrder: Int {
+        switch self {
+        case .request(let request): request.receiveOrder
+        case .notification(let notification): notification.receiveOrder
+        }
+    }
 }
 
 /// Classification of any decoded JSON-RPC 2.0 wire object.
@@ -208,12 +261,10 @@ public enum JSONRPCWireFrame: Sendable {
 
 extension JSONRPCWireFrame {
     static func parseJSONInt(_ value: Any?) -> Int? {
-        guard let number = value as? NSNumber else { return nil }
-        if CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
-        if !CFNumberIsFloatType(number as CFNumber) {
-            return Int(number.stringValue)
-        }
-        return Int(exactly: number.doubleValue)
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+            !CFNumberIsFloatType(number as CFNumber)
+        else { return nil }
+        return Int(number.stringValue)
     }
 
     public static func classify(_ record: JSONRecord) throws -> JSONRPCWireFrame {
@@ -225,27 +276,36 @@ extension JSONRPCWireFrame {
     }
 
     static func decodeRecord(_ frame: Data) throws -> JSONRecord {
-        let json: Any
-        do { json = try JSONSerialization.jsonObject(with: frame) }
-        catch { throw JSONRPCConnectionError.failure("Malformed protocol record") }
+        let json = try decodeJSON(frame)
         guard let record = json as? JSONRecord else {
             throw JSONRPCConnectionError.failure("Protocol record is not an object")
         }
         return record
     }
 
+    static func decodeJSON(_ frame: Data) throws -> Any {
+        guard !frame.contains(0), String(data: frame, encoding: .utf8) != nil else {
+            throw JSONRPCConnectionError.failure("Malformed protocol record")
+        }
+        do { return try JSONSerialization.jsonObject(with: frame, options: [.fragmentsAllowed]) } catch {
+            throw JSONRPCConnectionError.failure("Malformed protocol record")
+        }
+    }
+
     static func classifyDecoded(_ record: JSONRecord) throws -> JSONRPCWireFrame {
-        if let version = record["jsonrpc"], version as? String != "2.0" {
+        guard record["jsonrpc"] as? String == "2.0" else {
             throw JSONRPCConnectionError.failure("Unsupported JSON-RPC version")
         }
 
+        let hasResult = record.keys.contains("result")
+        let hasError = record.keys.contains("error")
         if record.keys.contains("method") {
-            guard let method = record["method"] as? String, !method.isEmpty else {
-                throw JSONRPCConnectionError.failure("Malformed JSON-RPC method")
+            guard let method = record["method"] as? String, !method.isEmpty, !hasResult, !hasError else {
+                throw JSONRPCConnectionError.failure("Malformed JSON-RPC request or notification")
             }
             let params: JSONRecord
             let paramsJSON: Data?
-            if let rawParams = record["params"], !(rawParams is NSNull) {
+            if let rawParams = record["params"] {
                 if let dict = rawParams as? JSONRecord {
                     params = dict
                     paramsJSON = try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys])
@@ -261,7 +321,8 @@ extension JSONRPCWireFrame {
             }
 
             if !record.keys.contains("id") {
-                return .notification(JSONRPCNotification(method: method, params: params, paramsJSON: paramsJSON, raw: record))
+                return .notification(
+                    JSONRPCNotification(method: method, params: params, paramsJSON: paramsJSON, raw: record))
             }
             guard let id = JSONRPCID(jsonValue: record["id"]) else {
                 throw JSONRPCConnectionError.failure("Malformed JSON-RPC request ID")
@@ -269,19 +330,23 @@ extension JSONRPCWireFrame {
             return .request(JSONRPCRequest(id: id, method: method, params: params, paramsJSON: paramsJSON, raw: record))
         }
 
-        if let rawError = record["error"], !(rawError is NSNull) {
-            guard let errorDict = rawError as? JSONRecord,
-                  let code = parseJSONInt(errorDict["code"]),
-                  let message = errorDict["message"] as? String else {
+        guard hasResult != hasError else {
+            throw JSONRPCConnectionError.failure("JSON-RPC response must contain exactly one of result or error")
+        }
+        if hasError {
+            guard let errorDict = record["error"] as? JSONRecord,
+                let code = parseJSONInt(errorDict["code"]),
+                let message = errorDict["message"] as? String
+            else {
                 throw JSONRPCConnectionError.failure("Malformed JSON-RPC error object")
             }
             let dataJSON: Data?
-            if let rawData = errorDict["data"], !(rawData is NSNull) {
-                dataJSON = try? JSONSerialization.data(withJSONObject: rawData, options: [.fragmentsAllowed])
+            if let rawData = errorDict["data"] {
+                dataJSON = try JSONSerialization.data(withJSONObject: rawData, options: [.fragmentsAllowed])
             } else {
                 dataJSON = nil
             }
-            if record["id"] == nil || record["id"] is NSNull {
+            if record["id"] == nil {
                 throw JSONRPCConnectionError.failure("JSON-RPC error \(code): \(message)")
             }
             guard let id = JSONRPCID(jsonValue: record["id"]) else {
@@ -291,23 +356,10 @@ extension JSONRPCWireFrame {
             return .response(JSONRPCResponse(id: id, result: nil, resultJSON: nil, error: error, raw: record))
         }
 
-        if record.keys.contains("result") {
-            guard let id = JSONRPCID(jsonValue: record["id"]) else {
-                throw JSONRPCConnectionError.failure("Malformed JSON-RPC response ID")
-            }
-            let resultValue = record["result"]
-            let resultJSON: Data?
-            if let value = resultValue, !(value is NSNull) {
-                resultJSON = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed])
-            } else if resultValue is NSNull {
-                resultJSON = Data("null".utf8)
-            } else {
-                resultJSON = nil
-            }
-            return .response(JSONRPCResponse(id: id, result: resultValue, resultJSON: resultJSON, error: nil, raw: record))
+        guard let id = JSONRPCID(jsonValue: record["id"]), let result = record["result"] else {
+            throw JSONRPCConnectionError.failure("Malformed JSON-RPC response ID or result")
         }
-
-        throw JSONRPCConnectionError.failure("Malformed JSON-RPC message")
+        let resultJSON = try JSONSerialization.data(withJSONObject: result, options: [.fragmentsAllowed])
+        return .response(JSONRPCResponse(id: id, result: result, resultJSON: resultJSON, error: nil, raw: record))
     }
-
 }

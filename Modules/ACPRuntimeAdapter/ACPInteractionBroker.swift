@@ -12,14 +12,24 @@ final class ACPInteractionBroker: @unchecked Sendable {
         let toolCallID: Data
     }
 
+    typealias Response = @Sendable (Record) throws -> Void
+
     private struct PendingEntry {
-        let rpcID: JSONRPCID
+        let managed: ACPIncomingRequest?
+        let respond: Response
         var interaction: RuntimeInteraction
         var toolKey: ToolCallKey? = nil
         var toolCall: Record = [:]
         var elicitation: ACPElicitation? = nil
         var parentID: JSONRPCID? = nil
         var cancellation: Record { elicitation == nil ? ACPInteractionBroker.cancelledOutcomePayload() : ["action": "cancel"] }
+    }
+
+    private struct LinkedElicitationBudget {
+        let responseTimeout: TimeInterval
+        let interactionTimeout: TimeInterval
+        var baseDeadline: Date?
+        var inputDeadline: Date?
     }
 
     static let defaultTimeoutSeconds: TimeInterval = 300
@@ -39,24 +49,31 @@ final class ACPInteractionBroker: @unchecked Sendable {
 
     private let lock = NSLock()
     private var pending: [String: PendingEntry] = [:]
+    private var linkedElicitationBudgets: [JSONRPCID: LinkedElicitationBudget] = [:]
     private var seen = Set<String>()
     private var toolCalls: [ToolCallKey: Record] = [:]
     private var toolCallSizes: [ToolCallKey: Int] = [:]
     private var toolCallOrder: [ToolCallKey] = []
     private var retainedToolCallBytes = 0
     private var paused = false
-    private var acceptedExternalIDs = Set<String>()
+    private let completions: ACPElicitationCompletions
+    let completionOwner = UUID()
 
     private let instanceID: UUID
-    private let sendResponse: @Sendable (JSONRPCID, Record) throws -> Void
+    private let subagentID: String?
+    private let sendResponse: (@Sendable (JSONRPCID, Record) throws -> Void)?
     private let emit: @Sendable (AgentEvent) -> Void
 
     init(
         instanceID: UUID,
-        sendResponse: @escaping @Sendable (JSONRPCID, Record) throws -> Void,
+        subagentID: String? = nil,
+        completions: ACPElicitationCompletions = .init(),
+        sendResponse: (@Sendable (JSONRPCID, Record) throws -> Void)? = nil,
         emit: @escaping @Sendable (AgentEvent) -> Void
     ) {
         self.instanceID = instanceID
+        self.subagentID = subagentID
+        self.completions = completions
         self.sendResponse = sendResponse
         self.emit = emit
     }
@@ -76,10 +93,26 @@ final class ACPInteractionBroker: @unchecked Sendable {
     private static func interactionKey(for id: JSONRPCID) -> String {
         switch id {
         case .int(let value): return "i:\(value)"
+        case .null: return "null"
         case .string(let value):
             // The presentation key must also survive Swift's canonical string equality.
             return "s:" + Data(value.utf8).base64EncodedString()
         }
+    }
+
+    private static func interactionKey(for id: JSONRPCID, managed: ACPIncomingRequest?) -> String {
+        if let managed { return "managed:\(managed.request.receiveOrder)" }
+        return interactionKey(for: id)
+    }
+
+    private func responder(_ id: JSONRPCID, managed: ACPIncomingRequest?) throws -> Response {
+        if let managed { return { try managed.respond(result: $0) } }
+        guard let sendResponse else { throw ACPClientError.managedResponseRequired }
+        return { try sendResponse(id, $0) }
+    }
+
+    private func watchCancellation(_ managed: ACPIncomingRequest?, key: String) {
+        managed?.onCancellation { [weak self] in self?.cancel(key: key, send: false) }
     }
 
     static func cancelledOutcomePayload() -> Record {
@@ -91,39 +124,48 @@ final class ACPInteractionBroker: @unchecked Sendable {
     }
 
     func accept(_ request: JSONRPCRequest, workingDirectory: String? = nil, now: Date = Date()) throws {
-        try accept(id: request.id, params: request.params, workingDirectory: workingDirectory, now: now)
+        try accept(id: request.id, params: request.params, workingDirectory: workingDirectory, now: now,
+                   managed: request.managed)
     }
 
-    func accept(id: JSONRPCID, params: Record, workingDirectory: String? = nil, now: Date = Date()) throws {
+    func accept(id: JSONRPCID, params: Record, workingDirectory: String? = nil, now: Date = Date(),
+                managed: ACPIncomingRequest? = nil, response: Response? = nil) throws {
+        guard managed?.isCancelled != true else { throw CancellationError() }
+        let respond = try response ?? responder(id, managed: managed)
         if case .string(let stringID) = id, stringID.utf8.count > Self.maximumIDBytes - 2 {
-            throw RuntimeFailure(.protocolError, String(localized: "权限请求缺少有效标识。", bundle: #bundle))
+            try respond(Self.cancelledOutcomePayload())
+            return
         }
-        let key = Self.interactionKey(for: id)
+        let key = Self.interactionKey(for: id, managed: managed)
 
-        let fresh: Bool = try lock.withLock {
-            if seen.contains(key) { return false }
-            guard seen.count < Self.maximumSeenRequests, pending.count < Self.maximumPendingRequests else {
-                throw RuntimeFailure(.unsupportedInteraction, String(localized: "权限请求超过当前会话上限，请结束运行时后重新激活。", bundle: #bundle))
+        let admitted: Bool? = lock.withLock {
+            if managed == nil {
+                guard !seen.contains(key) else { return nil }
+                guard seen.count < Self.maximumSeenRequests else { return false }
+                seen.insert(key)
             }
-            seen.insert(key)
-            return true
+            return !paused && pending.count < Self.maximumPendingRequests
         }
-        guard fresh else { return }
+        guard let admitted else { return }
+        guard admitted else {
+            try respond(Self.cancelledOutcomePayload())
+            return
+        }
 
         let rawOptions = ACPPermissionOptionPayload.parseList(params["options"])
         guard !rawOptions.isEmpty, rawOptions.count <= Self.maximumOptionCount else {
-            try sendResponse(id, Self.cancelledOutcomePayload())
+            try respond(Self.cancelledOutcomePayload())
             emit(.notice(String(localized: "权限请求选项无效或超过上限，已自动取消。", bundle: #bundle)))
             return
         }
 
-        var uniqueIDs = Set<String>()
+        var uniqueIDs = Set<Data>()
         var permissionOptions: [RuntimePermissionOption] = []
         for option in rawOptions {
             guard option.optionID.utf8.count <= Self.maximumOptionIDBytes,
                   option.name.utf8.count <= Self.maximumOptionNameBytes,
-                  uniqueIDs.insert(option.optionID).inserted else {
-                try sendResponse(id, Self.cancelledOutcomePayload())
+                  uniqueIDs.insert(Data(option.optionID.utf8)).inserted else {
+                try respond(Self.cancelledOutcomePayload())
                 emit(.notice(String(localized: "权限请求选项无效或超过上限，已自动取消。", bundle: #bundle)))
                 return
             }
@@ -133,22 +175,22 @@ final class ACPInteractionBroker: @unchecked Sendable {
 
         let patch = params["toolCall"] as? Record ?? [:]
         let toolKey = Self.toolKey(sessionID: params["sessionId"] as? String, toolCall: patch)
-        if params["sessionId"] is String, toolKey == nil {
-            try sendResponse(id, Self.cancelledOutcomePayload())
+        if params["sessionId"] is String, toolKey == nil || ACPToolCallUpdate(patch) == nil {
+            try respond(Self.cancelledOutcomePayload())
             return
         }
         let toolCall = lock.withLock {
             Self.mergeToolCall(patch, into: toolKey.flatMap { toolCalls[$0] } ?? [:])
         }
         if let status = toolCall["status"] as? String, status == "completed" || status == "failed" {
-            try sendResponse(id, Self.cancelledOutcomePayload())
+            try respond(Self.cancelledOutcomePayload())
             return
         }
         guard let interaction = permissionInteraction(
             requestID: key, toolCall: toolCall, options: permissionOptions,
             sessionDirectory: workingDirectory, createdAt: now
         ) else {
-            try sendResponse(id, Self.cancelledOutcomePayload())
+            try respond(Self.cancelledOutcomePayload())
             emit(.notice(String(localized: "权限请求内容超过显示上限，已自动取消；未截断确认内容。", bundle: #bundle)))
             return
         }
@@ -156,14 +198,15 @@ final class ACPInteractionBroker: @unchecked Sendable {
         let accepted: Bool = lock.withLock {
             guard !paused, pending.count < Self.maximumPendingRequests else { return false }
             if let toolKey { retainToolCall(toolCall, for: toolKey) }
-            pending[key] = PendingEntry(rpcID: id, interaction: interaction, toolKey: toolKey, toolCall: toolCall)
+            pending[key] = PendingEntry(managed: managed, respond: respond, interaction: interaction, toolKey: toolKey, toolCall: toolCall)
             return true
         }
         guard accepted else {
-            try sendResponse(id, Self.cancelledOutcomePayload())
+            try respond(Self.cancelledOutcomePayload())
             return
         }
         emit(.interaction(interaction))
+        watchCancellation(managed, key: key)
         try expire(now: now)
     }
 
@@ -174,16 +217,19 @@ final class ACPInteractionBroker: @unchecked Sendable {
 
         let changes: (updated: [RuntimeInteraction], cancelled: [PendingEntry]) = lock.withLock {
             guard !paused else { return ([], []) }
-            let prior = toolCalls[toolKey] ?? [:]
-            retainToolCall(Self.mergeToolCall(patch, into: prior), for: toolKey)
+            let update = ACPToolCallUpdate(patch)
+            if let update {
+                retainToolCall(update.applying(to: toolCalls[toolKey] ?? [:]), for: toolKey)
+            } else {
+                removeCachedToolCall(toolKey)
+            }
             var updated: [RuntimeInteraction] = []
             var cancelled: [PendingEntry] = []
             for key in pending.keys.sorted() {
                 guard var entry = pending[key], entry.toolKey == toolKey else { continue }
                 let shown = entry.interaction
-                let toolCall = Self.mergeToolCall(patch, into: entry.toolCall)
-                let status = toolCall["status"] as? String
-                guard status != "completed", status != "failed",
+                guard let toolCall = update?.applying(to: entry.toolCall),
+                      toolCall["status"] as? String != "completed", toolCall["status"] as? String != "failed",
                       let current = permissionInteraction(
                         requestID: shown.requestID, toolCall: toolCall, options: shown.permissionOptions,
                         sessionDirectory: shown.permissionContext?.sessionDirectory, createdAt: shown.createdAt
@@ -208,7 +254,7 @@ final class ACPInteractionBroker: @unchecked Sendable {
 
         for update in changes.updated { emit(.interactionUpdated(update)) }
         for entry in changes.cancelled {
-            try? sendResponse(entry.rpcID, entry.cancellation)
+            try? entry.respond(entry.cancellation)
             emit(.interactionEnded(entry.interaction.id, .cancelled))
         }
         if !changes.cancelled.isEmpty {
@@ -217,31 +263,36 @@ final class ACPInteractionBroker: @unchecked Sendable {
     }
 
     private static func toolKey(sessionID: String?, toolCall: Record) -> ToolCallKey? {
-        guard let sessionID, !sessionID.isEmpty,
-              let toolCallID = toolCall["toolCallId"] as? String, !toolCallID.isEmpty,
+        guard let sessionID,
+              let toolCallID = toolCall["toolCallId"] as? String,
               toolCallID.utf8.count <= maximumIDBytes else { return nil }
         return ToolCallKey(sessionID: Data(sessionID.utf8), toolCallID: Data(toolCallID.utf8))
     }
 
     private static func mergeToolCall(_ patch: Record, into base: Record) -> Record {
-        var merged = base
-        for field in ["toolCallId", "title", "name", "kind", "status", "rawInput", "content", "locations"] {
-            if let value = patch[field], !(value is NSNull) { merged[field] = value }
-        }
+        if let update = ACPToolCallUpdate(patch) { return update.applying(to: base) }
+        guard patch["toolCallId"] == nil else { return base }
+        var displayOnly = patch
+        displayOnly["toolCallId"] = "local"
+        guard let update = ACPToolCallUpdate(displayOnly) else { return base }
+        var merged = update.applying(to: base)
+        merged.removeValue(forKey: "toolCallId")
         return merged
+    }
+
+    private func removeCachedToolCall(_ key: ToolCallKey) {
+        toolCallOrder.removeAll { $0 == key }
+        toolCalls.removeValue(forKey: key)
+        if let previousSize = toolCallSizes.removeValue(forKey: key) {
+            retainedToolCallBytes = max(0, retainedToolCallBytes - previousSize)
+        }
     }
 
     private func retainToolCall(_ toolCall: Record, for key: ToolCallKey) {
         // Bound retained input by total cache memory and entry count without blocking large tool calls.
-        toolCallOrder.removeAll { $0 == key }
-        if let previousSize = toolCallSizes.removeValue(forKey: key) {
-            retainedToolCallBytes = max(0, retainedToolCallBytes - previousSize)
-        }
+        removeCachedToolCall(key)
         guard let data = try? JSONSerialization.data(withJSONObject: toolCall),
-              data.count <= Self.maximumRetainedToolCallBytes else {
-            toolCalls.removeValue(forKey: key)
-            return
-        }
+              data.count <= Self.maximumRetainedToolCallBytes else { return }
         while toolCallOrder.count >= 64 || (retainedToolCallBytes + data.count > Self.maximumRetainedCacheBytes && !toolCallOrder.isEmpty) {
             let evicted = toolCallOrder.removeFirst()
             toolCalls.removeValue(forKey: evicted)
@@ -301,9 +352,10 @@ final class ACPInteractionBroker: @unchecked Sendable {
             return nil
         }
 
-        let locations = toolCall["locations"] as? [Record] ?? []
-        let paths = locations.compactMap { $0["path"] as? String }.filter { !$0.isEmpty }
-        let extracted = ACPJSON.extractToolContent(toolCall["content"])
+        let locations = (toolCall["locations"] as? [Record] ?? []).compactMap(ACPToolLocation.init)
+        let paths = locations.map(\.path)
+        let content = (toolCall["content"] as? [Record] ?? []).compactMap(ACPToolContent.init)
+        let extracted = ACPJSON.extractToolContent(content, ownsTerminal: { _ in false })
         let diffs = extracted.diffs.map {
             RuntimePermissionContext.FileDiff(path: $0.path, oldText: $0.oldText, newText: $0.newText)
         }
@@ -363,51 +415,112 @@ final class ACPInteractionBroker: @unchecked Sendable {
         return RuntimeInteraction(
             instanceID: instanceID, requestID: requestID, kind: .select, title: toolTitle, message: message,
             options: options.map(\.name), expiresAt: createdAt.addingTimeInterval(Self.defaultTimeoutSeconds),
-            createdAt: createdAt, toolApproval: approval, permissionOptions: options, permissionContext: context
+            createdAt: createdAt, toolApproval: approval, permissionOptions: options, permissionContext: context, subagentID: subagentID
         )
+    }
+
+    func trackLinkedElicitationBudget(_ id: JSONRPCID, responseTimeout: TimeInterval, interactionTimeout: TimeInterval) {
+        lock.withLock {
+            linkedElicitationBudgets[id] = .init(responseTimeout: responseTimeout, interactionTimeout: interactionTimeout)
+        }
+    }
+
+    func beginLinkedResponseWait(_ id: JSONRPCID) {
+        lock.withLock {
+            if let budget = linkedElicitationBudgets[id] {
+                linkedElicitationBudgets[id]?.baseDeadline = Date().addingTimeInterval(budget.responseTimeout)
+            }
+        }
+    }
+
+    func linkedResponseDeadline(_ id: JSONRPCID) -> Date? {
+        lock.withLock {
+            guard let budget = linkedElicitationBudgets[id] else { return nil }
+            return budget.inputDeadline?.addingTimeInterval(budget.responseTimeout)
+        }
     }
 
     func acceptElicitation(_ request: JSONRPCRequest, elicitation: ACPElicitation,
-                           message: String, parentID: JSONRPCID?) throws {
-        let interaction = RuntimeInteraction(
-            instanceID: instanceID, requestID: Self.interactionKey(for: request.id), kind: .confirm,
-            title: String(localized: "ACP Agent 请求信息", bundle: #bundle), message: message,
-            elicitation: elicitation.display
-        )
-        let accepted: Bool? = lock.withLock {
-            guard !seen.contains(interaction.requestID) else { return nil }
-            guard !paused, seen.count < Self.maximumSeenRequests, pending.count < Self.maximumPendingRequests,
-                  elicitation.externalID.map({ id in
-                      !acceptedExternalIDs.contains(id) && !pending.values.contains { $0.elicitation?.externalID == id }
-                  }) ?? true else { return false }
-            seen.insert(interaction.requestID)
-            pending[interaction.requestID] = PendingEntry(rpcID: request.id, interaction: interaction,
-                                                          elicitation: elicitation, parentID: parentID)
-            return true
+                           agentName: String, message: String, parentID: JSONRPCID?,
+                           parentIsPending: (JSONRPCID) -> Bool = { _ in true }) throws {
+        let managed = request.managed
+        guard managed?.isCancelled != true else { return }
+        let respond = try responder(request.id, managed: managed)
+        let key = Self.interactionKey(for: request.id, managed: managed)
+        let result: (interaction: RuntimeInteraction?, cancel: Bool) = try lock.withLock {
+            guard managed != nil || !seen.contains(key) else { return (nil, false) }
+            guard !paused, managed != nil || seen.count < Self.maximumSeenRequests,
+                  pending.count < Self.maximumPendingRequests,
+                  parentID.map(parentIsPending) != false else { return (nil, true) }
+            let now = Date()
+            let budget = parentID.flatMap { linkedElicitationBudgets[$0] }
+            if let cutoff = budget?.inputDeadline ?? budget?.baseDeadline, cutoff <= now {
+                return (nil, true)
+            }
+            if let id = elicitation.externalID {
+                switch completions.reserve(id, broker: completionOwner, request: key) {
+                case .reserved: break
+                case .duplicate: throw ACPClientError.invalidParameters("Duplicate outstanding elicitationId")
+                case .full: return (nil, true)
+                }
+            }
+            let expiresAt = budget?.inputDeadline ?? now.addingTimeInterval(budget?.interactionTimeout ?? Self.defaultTimeoutSeconds)
+            if let parentID, budget?.inputDeadline == nil {
+                linkedElicitationBudgets[parentID]?.inputDeadline = expiresAt
+            }
+            let interaction = RuntimeInteraction(
+                instanceID: instanceID, requestID: key, kind: .confirm,
+                title: String(localized: "\(agentName) 请求信息", bundle: #bundle), message: message,
+                expiresAt: expiresAt, createdAt: now, elicitation: elicitation.display, subagentID: subagentID
+            )
+            if managed == nil { seen.insert(key) }
+            pending[key] = PendingEntry(managed: managed, respond: respond, interaction: interaction,
+                                        elicitation: elicitation, parentID: parentID)
+            return (interaction, false)
         }
-        guard let accepted else { return }
-        if accepted {
+        if let interaction = result.interaction {
             emit(.interaction(interaction))
-        } else {
-            try sendResponse(request.id, ["action": "cancel"])
-        }
-    }
-
-    func completeElicitation(_ id: String) {
-        let completed = lock.withLock { acceptedExternalIDs.remove(id) != nil }
-        if completed {
-            emit(.notice(String(localized: "ACP Agent 已确认外部交互完成。", bundle: #bundle)))
+            watchCancellation(managed, key: key)
+        } else if result.cancel {
+            try respond(["action": "cancel"])
         }
     }
 
     func cancelLinkedRequests(_ parentID: JSONRPCID) {
-        let ids = lock.withLock { pending.values.filter { $0.parentID == parentID }.map(\.rpcID) }
-        for id in ids { cancel(id) }
+        let keys = lock.withLock {
+            linkedElicitationBudgets.removeValue(forKey: parentID)
+            return pending.values.filter { $0.parentID == parentID }.map(\.interaction.requestID)
+        }
+        for key in keys { cancel(key: key) }
+    }
+
+    func releaseURLCompletions() {
+        completions.removeAll(for: completionOwner)
+    }
+
+    func cancelPendingPermissions() {
+        let keys = lock.withLock {
+            toolCalls.removeAll()
+            toolCallSizes.removeAll()
+            toolCallOrder.removeAll()
+            retainedToolCallBytes = 0
+            return pending.values.filter { $0.elicitation == nil }.map(\.interaction.requestID)
+        }
+        for key in keys { cancel(key: key) }
     }
 
     func cancel(_ rpcID: JSONRPCID) {
-        guard let entry = lock.withLock({ pending.removeValue(forKey: Self.interactionKey(for: rpcID)) }) else { return }
-        try? sendResponse(entry.rpcID, entry.cancellation)
+        cancel(key: Self.interactionKey(for: rpcID))
+    }
+
+    private func cancel(key: String, send: Bool = true) {
+        let entry = lock.withLock { () -> PendingEntry? in
+            let entry = pending.removeValue(forKey: key)
+            if let entry { removeCompletion(for: entry) }
+            return entry
+        }
+        guard let entry else { return }
+        if send { try? entry.respond(entry.cancellation) }
         emit(.interactionEnded(entry.interaction.id, .cancelled))
     }
 
@@ -417,28 +530,38 @@ final class ACPInteractionBroker: @unchecked Sendable {
         }
         try expire(now: now)
 
-        let payloadAndID: (JSONRPCID, Record) = try lock.withLock {
+        let (entry, payload): (PendingEntry, Record) = try lock.withLock {
             guard !paused, let entry = pending[request.requestID], entry.interaction == request else {
                 throw RuntimeFailure(.unsupportedInteraction, String(localized: "该权限请求已结束或过期。", bundle: #bundle))
             }
             if let elicitation = entry.elicitation {
                 let payload = try elicitation.response(response)
                 if let externalID = elicitation.externalID, payload["action"] as? String == "accept" {
-                    acceptedExternalIDs.insert(externalID)
+                    completions.accept(externalID, broker: completionOwner, request: request.requestID) { [emit, subagentID] in
+                        if let subagentID {
+                            emit(.subagentElicitationCompleted(subagentID))
+                        } else {
+                            emit(.notice(String(localized: "ACP Agent 已确认外部交互完成。", bundle: #bundle)))
+                        }
+                    }
+                } else {
+                    removeCompletion(for: entry)
                 }
                 pending.removeValue(forKey: request.requestID)
-                return (entry.rpcID, payload)
+                return (entry, payload)
             }
             let payload: Record
             switch response {
             case .cancelled:
                 payload = Self.cancelledOutcomePayload()
             case .value(let optionID):
-                guard let option = entry.interaction.permissionOptions.first(where: { $0.id == optionID }),
+                guard let option = entry.interaction.permissionOptions.first(where: {
+                    $0.id.utf8.elementsEqual(optionID.utf8)
+                }),
                       entry.interaction.permissionContext?.awaitingToolDetails != true || option.isReject else {
                     throw RuntimeFailure(.unsupportedInteraction, String(localized: "所选权限选项无效。", bundle: #bundle))
                 }
-                payload = Self.selectedOutcomePayload(optionID: optionID)
+                payload = Self.selectedOutcomePayload(optionID: option.id)
             case .confirmed(let approved):
                 let matched = entry.interaction.permissionOptions.first { approved ? $0.isAllow : $0.isReject }
                 guard let matched, !approved || entry.interaction.permissionContext?.awaitingToolDetails != true else {
@@ -447,11 +570,23 @@ final class ACPInteractionBroker: @unchecked Sendable {
                 payload = Self.selectedOutcomePayload(optionID: matched.id)
             }
             pending.removeValue(forKey: request.requestID)
-            return (entry.rpcID, payload)
+            return (entry, payload)
         }
 
-        try sendResponse(payloadAndID.0, payloadAndID.1)
+        do {
+            try entry.respond(payload)
+        } catch {
+            removeCompletion(for: entry)
+            emit(.interactionEnded(request.id, entry.managed?.isCancelled == true ? .cancelled : .disconnected))
+            throw error
+        }
         emit(.interactionEnded(request.id, response == .cancelled ? .cancelled : .answered))
+    }
+
+    private func removeCompletion(for entry: PendingEntry) {
+        if let id = entry.elicitation?.externalID {
+            completions.remove(id, broker: completionOwner, request: entry.interaction.requestID)
+        }
     }
 
     func expire(now: Date = Date()) throws {
@@ -465,6 +600,7 @@ final class ACPInteractionBroker: @unchecked Sendable {
                 }
             for item in items {
                 pending.removeValue(forKey: item.interaction.requestID)
+                removeCompletion(for: item)
             }
             return items
         }
@@ -473,7 +609,12 @@ final class ACPInteractionBroker: @unchecked Sendable {
             emit(.interactionEnded(entry.interaction.id, .expired))
         }
         for entry in expired {
-            try sendResponse(entry.rpcID, entry.cancellation)
+            do {
+                try entry.respond(entry.cancellation)
+            } catch is CancellationError where entry.managed?.isCancelled == true {
+                // The SDK owns the reply for this cancelled instance.
+                continue
+            }
         }
     }
 
@@ -481,7 +622,11 @@ final class ACPInteractionBroker: @unchecked Sendable {
         let entries: [PendingEntry] = lock.withLock {
             let items = Array(pending.values)
             pending.removeAll()
-            acceptedExternalIDs.removeAll()
+            if reason == .disconnected {
+                releaseURLCompletions()
+            } else {
+                for entry in items { removeCompletion(for: entry) }
+            }
             toolCalls.removeAll()
             toolCallSizes.removeAll()
             toolCallOrder.removeAll()
@@ -491,7 +636,7 @@ final class ACPInteractionBroker: @unchecked Sendable {
         for entry in entries {
             emit(.interactionEnded(entry.interaction.id, reason))
             if send {
-                try? sendResponse(entry.rpcID, entry.cancellation)
+                try? entry.respond(entry.cancellation)
             }
         }
     }

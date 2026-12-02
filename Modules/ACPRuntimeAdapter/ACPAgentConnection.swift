@@ -27,6 +27,8 @@ public actor ACPAgentConnection: RuntimeAgentControl {
     private let channel: RuntimeEventChannel
     private let terminalAuthenticator: RuntimeTerminalAuthenticator?
     private let pool: ACPConnectionPool?
+    private let controlTimeout: TimeInterval
+    private let elicitationTimeout: TimeInterval
     private var terminalLogin: Task<Void, Error>?
     private var startingBridge: Task<ACPConnection, Error>?
     private var terminalCleanup: RuntimeTerminalCleanupPending?
@@ -46,11 +48,19 @@ public actor ACPAgentConnection: RuntimeAgentControl {
 
     public init(configuration: ACPConfiguration, terminalAuthenticator: RuntimeTerminalAuthenticator? = nil,
                 pool: ACPConnectionPool? = nil) {
+        self.init(configuration: configuration, terminalAuthenticator: terminalAuthenticator, pool: pool,
+                  controlTimeout: 15, elicitationTimeout: ACPInteractionBroker.defaultTimeoutSeconds)
+    }
+
+    init(configuration: ACPConfiguration, terminalAuthenticator: RuntimeTerminalAuthenticator? = nil,
+         pool: ACPConnectionPool? = nil, controlTimeout: TimeInterval, elicitationTimeout: TimeInterval) {
         self.configuration = configuration
         let channel = RuntimeEventChannel()
         self.channel = channel
         self.terminalAuthenticator = terminalAuthenticator
         self.pool = pool
+        self.controlTimeout = controlTimeout
+        self.elicitationTimeout = elicitationTimeout
         events = channel.stream()
     }
 
@@ -83,13 +93,16 @@ public actor ACPAgentConnection: RuntimeAgentControl {
         guard !closing else { throw CancellationError() }
         if let host {
             let endpoint = try ACPConnection(configuration: config, instanceID: UUID(), sink: sink,
-                                             host: host, deferDisconnectEvents: false, isControl: true)
+                                             host: host, deferDisconnectEvents: false, isControl: true,
+                                             elicitationTimeout: elicitationTimeout)
             bridge = endpoint
             return
         }
+        let elicitationTimeout = self.elicitationTimeout
         try await startBridge {
             try ACPConnection(configuration: config, instanceID: UUID(), sink: sink,
                               terminalAuthentication: supportsTerminal, deferDisconnectEvents: true,
+                              elicitationTimeout: elicitationTimeout,
                               initializeWriteGate: admission.admit)
         }
     }
@@ -137,7 +150,7 @@ public actor ACPAgentConnection: RuntimeAgentControl {
     public func authenticate(methodID: String) async throws {
         try await confirmTerminalCleanup()
         guard isConnected, terminalLogin == nil, startingBridge == nil, let bridge,
-              let method = authentication.methods.first(where: { $0.id == methodID }) else {
+              let method = authentication.methods.first(where: { $0.id.utf8.elementsEqual(methodID.utf8) }) else {
             throw RuntimeFailure(.setup, String(localized: "ACP Agent 不支持此登录方式。", bundle: #bundle))
         }
         if method.kind == .agent {
@@ -219,54 +232,65 @@ public actor ACPAgentConnection: RuntimeAgentControl {
 
     public func logout() async throws {
         guard authentication.canLogout else { throw unsupported() }
-        _ = try await request(.logout)
+        try await request(.logout, decode: ACPConnection.requireObjectReceipt)
     }
 
     public func list(cursor: String?) async throws -> RuntimeRemoteSessionPage {
         let bridge = try connectedBridge()
-        guard bridge.initializeResult.agentCapabilities.sessions.contains("list") else { throw unsupported() }
-        let response = try await request(.listSessions(cwd: bridge.configuration.workspace.path, cursor: cursor))
-        guard let body = response.resultRecord, let records = body["sessions"] as? [Record] else {
+        let capabilities = bridge.initializeResult.agentCapabilities
+        guard capabilities.sessions.contains("list") else { throw unsupported() }
+        let page: ACPSessionListPage
+        do {
+            page = try await request(.listSessions(cwd: bridge.configuration.workspace.path, cursor: cursor)) {
+                try ACPSessionListPage.decode($0, capabilities: capabilities)
+            }
+        } catch ACPClientError.invalidSessionListResult {
             throw RuntimeFailure(.protocolError, String(localized: "ACP Agent 返回了无效的会话列表。", bundle: #bundle))
         }
         let root = bridge.configuration.workspace.resolvingSymlinksInPath().standardizedFileURL.path
-        let sessions = records.compactMap { entry -> RuntimeRemoteSession? in
-            guard let id = entry["sessionId"] as? String, !id.isEmpty,
-                  let directory = entry["cwd"] as? String, directory.hasPrefix("/"),
-                  URL(fileURLWithPath: directory).resolvingSymlinksInPath().standardizedFileURL.path == root
+        let sessions = page.sessions.compactMap { entry -> RuntimeRemoteSession? in
+            guard ACPSessionSetupOptions.isAbsolutePath(entry.cwd),
+                  URL(fileURLWithPath: entry.cwd).resolvingSymlinksInPath().standardizedFileURL.path == root
             else { return nil }
-            return .init(id: id, directory: root, title: entry["title"] as? String)
+            return .init(id: entry.sessionID, directory: root, title: entry.title.flatMap(ACPJSON.sessionTitle),
+                         updatedAt: entry.updatedAt.flatMap(ACPJSON.sessionActivityDate),
+                         additionalDirectories: entry.additionalDirectories)
         }
-        let capabilities = bridge.initializeResult.agentCapabilities
-        return .init(sessions: sessions, nextCursor: body["nextCursor"] as? String,
+        return .init(sessions: sessions, nextCursor: page.nextCursor,
                      canRestore: capabilities.canRestoreSession, canDelete: capabilities.sessions.contains("delete"))
     }
 
     public func delete(sessionID: String) async throws {
         let bridge = try connectedBridge()
         guard bridge.initializeResult.agentCapabilities.sessions.contains("delete") else { throw unsupported() }
-        let response = try await request(.deleteSession(id: sessionID),
-                                         allowedError: ACPProtocol.ErrorCode.resourceNotFound)
-        try ACPConnection.requireSessionMutationResult(response)
+        // Preserve the existing interactive deletion budget.
+        _ = try await request(.deleteSession(id: sessionID), fixedTimeout: ACPInteractionBroker.defaultTimeoutSeconds,
+                              decode: ACPConnection.sessionMutationReceipt)
     }
 
     public func respond(to interaction: RuntimeInteraction, with response: InteractionResponse) async throws {
         try connectedBridge().broker.respond(interaction, response)
     }
 
-    private func request(_ call: ACPCall, timeout: Double = 15,
-                         allowedError: Int? = nil) async throws -> JSONRPCResponse {
+    private func request<Value>(_ call: ACPCall, fixedTimeout: TimeInterval? = nil,
+                                decode: (JSONRPCResponse) throws -> Value) async throws -> Value {
         try Task.checkCancellation()
         let bridge = try connectedBridge()
-        let id = try bridge.sendLinkedRequest(call, writeGate: writeAdmission.admit)
+        let id = try fixedTimeout == nil
+            ? bridge.startElicitationAwareRequest(call, timeout: controlTimeout, writeGate: writeAdmission.admit)
+            : bridge.sendLinkedRequest(call, writeGate: writeAdmission.admit)
         defer { bridge.finishLinkedRequest(id) }
-        let response = try await bridge.client.rpc.awaitResponse(id: id, timeout: timeout, notifyPeerOnCancel: true)
-        if let error = response.error, error.code != allowedError {
-            let failure = ACPEventMapper.failure(from: ACPConnection.toACPError(error))
+        let response = try await bridge.client.rpc.awaitResponse(
+            id: id, timeout: fixedTimeout ?? controlTimeout, notifyPeerOnCancel: true,
+            extendingDeadline: { [broker = bridge.broker] in broker.linkedResponseDeadline(id) }
+        )
+        do {
+            return try decode(response)
+        } catch let error as JSONRPCError {
+            let failure = ACPEventMapper.failure(from: error)
             if failure.kind == .authentication { await pool?.authenticationRequired(on: bridge.sharedHost) }
             throw failure
         }
-        return response
     }
 
     private func connectedBridge() throws -> ACPConnection {

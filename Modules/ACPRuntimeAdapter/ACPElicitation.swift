@@ -1,39 +1,114 @@
 import ACP
-import CoreFoundation
 import Foundation
 import AgentRuntimeCore
 import ProcessSupervision
 
+/// URL identifiers are opaque and unique within a live transport.
+final class ACPElicitationCompletions: @unchecked Sendable {
+    enum Reservation { case reserved, duplicate, full }
+
+    private struct Entry {
+        let broker: UUID
+        let request: String
+        var complete: (@Sendable () -> Void)?
+    }
+
+    private let lock = NSLock()
+    private var entries: [Data: Entry] = [:]
+
+    func reserve(_ id: String, broker: UUID, request: String) -> Reservation {
+        lock.withLock {
+            let key = Data(id.utf8)
+            guard entries[key] == nil else { return .duplicate }
+            guard entries.count < 4_096 else { return .full }
+            entries[key] = Entry(broker: broker, request: request)
+            return .reserved
+        }
+    }
+
+    func accept(_ id: String, broker: UUID, request: String, complete: @escaping @Sendable () -> Void) {
+        lock.withLock {
+            let key = Data(id.utf8)
+            guard entries[key]?.broker == broker, entries[key]?.request == request else { return }
+            entries[key]?.complete = complete
+        }
+    }
+
+    func remove(_ id: String, broker: UUID, request: String) {
+        lock.withLock {
+            let key = Data(id.utf8)
+            guard entries[key]?.broker == broker, entries[key]?.request == request else { return }
+            entries.removeValue(forKey: key)
+        }
+    }
+
+    func removeAll(for broker: UUID) {
+        lock.withLock { entries = entries.filter { $0.value.broker != broker } }
+    }
+
+    func complete(_ notification: JSONRPCNotification, broker: UUID? = nil) {
+        guard let id = notification.params["elicitationId"] as? String else { return }
+        let callback = lock.withLock { () -> (@Sendable () -> Void)? in
+            let key = Data(id.utf8)
+            guard let entry = entries[key], broker == nil || entry.broker == broker,
+                  let callback = entry.complete else { return nil }
+            entries.removeValue(forKey: key)
+            return callback
+        }
+        callback?()
+    }
+}
+
 struct ACPElicitation {
+    enum PresentationError: Error {
+        case unsupportedRequiredField
+    }
+
     let display: RuntimeElicitation
     let externalID: String?
-    let properties: [String: Record]
 
-    init?(_ params: Record) {
+    init?(_ params: Record) throws {
         guard let payload = ACPElicitationPayload(params, maximumFormFields: 32) else { return nil }
         switch payload {
-        case .url(let rawID, let address):
+        case .url(let id, let address):
             guard let url = URL(string: address), url.scheme?.lowercased() == "https",
-                  url.host != nil, url.user == nil, url.password == nil else { return nil }
-            externalID = rawID
+                  let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
+                  id.utf8.count <= ACPInteractionBroker.maximumIDBytes else { return nil }
+            externalID = id
             display = .url(url)
-            properties = [:]
         case .form(let fields, let required):
-            var descriptions: [RuntimeElicitationField] = []
-            for (id, property) in fields.sorted(by: { $0.key < $1.key }) {
+            var definitions: [RuntimeElicitationField] = []
+            let orderedFields = fields.sorted {
+                if $0.name == $1.name { return $0.id.lexicographicallyPrecedes($1.id) }
+                return $0.name < $1.name
+            }
+            for field in orderedFields {
+                let property = field.normalizedRecord
                 guard let rawKind = property["type"] as? String,
                       let kind = RuntimeElicitationField.Kind(rawValue: rawKind) else { return nil }
-                let choices = Self.choices(kind == .array ? (property["items"] as? Record ?? [:]) : property)
-                guard kind != .array || !choices.isEmpty else { return nil }
-                let initial = property["default"]
-                let defaultValue = (initial as? [String])?.joined(separator: "\n")
-                    ?? (initial as? String) ?? (initial as? NSNumber)?.stringValue
-                descriptions.append(.init(id: id, title: property["title"] as? String ?? id, kind: kind,
-                                          required: required.contains(id), choices: choices, defaultValue: defaultValue))
+                let title = property["title"] as? String ?? field.name
+                let format = property["format"] as? String
+                guard !Self.isCredentialField([field.name, title, format ?? ""]) else { return nil }
+                let choiceSchema = kind == .array ? (property["items"] as? Record ?? [:]) : property
+                if kind == .array, let itemType = choiceSchema["type"] as? String, itemType != "string" {
+                    if required.contains(field.id) { throw PresentationError.unsupportedRequiredField }
+                    continue
+                }
+                let choices = Self.choices(choiceSchema)
+                let initial = property["default"].flatMap { RuntimeElicitationValue(jsonValue: $0, kind: kind) }
+                let definition = RuntimeElicitationField(
+                    name: field.name, title: title, description: property["description"] as? String, kind: kind,
+                    required: required.contains(field.id), choices: choices, defaultValue: initial,
+                    minimum: kind == .number ? Self.number(property["minimum"]) : nil,
+                    maximum: kind == .number ? Self.number(property["maximum"]) : nil,
+                    minimumInteger: kind == .integer ? Self.integer(property["minimum"]) : nil,
+                    maximumInteger: kind == .integer ? Self.integer(property["maximum"]) : nil,
+                    minimumCount: field.minimumCount, maximumCount: field.maximumCount,
+                    format: format, pattern: property["pattern"] as? String)
+                definitions.append(definition)
             }
             externalID = nil
-            display = .form(descriptions)
-            properties = fields
+            display = .form(definitions)
         }
     }
 
@@ -45,11 +120,13 @@ struct ACPElicitation {
             if case .url = display { return ["action": "accept"] }
         case .value(let encoded):
             if case .form(let fields) = display, encoded.utf8.count <= 65_536,
-               let content = (try? JSONSerialization.jsonObject(with: Data(encoded.utf8))) as? Record,
-               Set(content.keys).isSubset(of: Set(properties.keys)),
+               let content = (try? JSONSerialization.jsonObject(with: Data(encoded.utf8))) as? NSDictionary,
+               let keys = content.allKeys as? [String],
+               Set(keys.map { Data($0.utf8) }).isSubset(of: Set(fields.map(\.id))),
                fields.allSatisfy({ field in
-                   guard let value = content[field.id] else { return !field.required }
-                   return Self.validate(value, field: field, property: properties[field.id] ?? [:])
+                   guard let value = content.object(forKey: field.name as NSString) else { return field.accepts(nil) }
+                   guard let decoded = RuntimeElicitationValue(jsonValue: value, kind: field.kind) else { return false }
+                   return field.accepts(decoded)
                }) {
                 return ["action": "accept", "content": content]
             }
@@ -58,50 +135,33 @@ struct ACPElicitation {
                              String(localized: "回复内容不符合 ACP 请求的要求。", bundle: #bundle))
     }
 
-    private static func choices(_ property: Record) -> [String] {
-        if let values = property["enum"] as? [String] { return values }
-        for key in ["oneOf", "anyOf"] {
-            if let entries = property[key] as? [Record] {
-                return entries.compactMap { $0["const"] as? String }
-            }
+    private static func choices(_ property: Record) -> [RuntimeElicitationField.Choice] {
+        if let values = property["enum"] as? [String] {
+            return values.map { .init(value: $0, title: $0) }
         }
-        return []
+        let entries = (property["oneOf"] as? [Record]) ?? (property["anyOf"] as? [Record]) ?? []
+        return entries.compactMap {
+            guard let value = $0["const"] as? String, let title = $0["title"] as? String else { return nil }
+            return .init(value: value, title: title)
+        }
     }
 
-    private static func validate(_ value: Any, field: RuntimeElicitationField, property: Record) -> Bool {
-        func within(_ count: Int, min: String, max: String) -> Bool {
-            count >= (property[min] as? Int ?? 0) && count <= (property[max] as? Int ?? Int.max)
-        }
-        switch field.kind {
-        case .string:
-            guard let text = value as? String,
-                  within(text.unicodeScalars.count, min: "minLength", max: "maxLength"),
-                  field.choices.isEmpty || field.choices.contains(text) else { return false }
-            if let pattern = property["pattern"] as? String,
-               text.range(of: pattern, options: .regularExpression) == nil { return false }
-            switch property["format"] as? String {
-            case "uri": return URL(string: text)?.scheme != nil
-            case "email": return text.range(of: #"^[^\s@]+@[^\s@]+$"#, options: .regularExpression) != nil
-            case "date-time": return ISO8601DateFormatter().date(from: text) != nil
-            case "date":
-                let formatter = DateFormatter()
-                formatter.locale = Locale(identifier: "en_US_POSIX")
-                formatter.dateFormat = "yyyy-MM-dd"
-                return formatter.date(from: text).map { formatter.string(from: $0) == text } ?? false
-            default: return true
-            }
-        case .boolean:
-            guard let number = value as? NSNumber else { return false }
-            return CFGetTypeID(number) == CFBooleanGetTypeID()
-        case .integer, .number:
-            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return false }
-            let decimal = number.doubleValue
-            return decimal.isFinite && (field.kind != .integer || decimal.rounded() == decimal)
-                && decimal >= (property["minimum"] as? Double ?? -.infinity)
-                && decimal <= (property["maximum"] as? Double ?? .infinity)
-        case .array:
-            guard let entries = value as? [String], within(entries.count, min: "minItems", max: "maxItems") else { return false }
-            return Set(entries).isSubset(of: Set(field.choices)) && Set(entries).count == entries.count
-        }
+    private static func number(_ raw: Any?) -> Double? {
+        guard let raw, case .number(let value) = RuntimeElicitationValue(jsonValue: raw, kind: .number) else { return nil }
+        return value
+    }
+
+    private static func integer(_ raw: Any?) -> Int? {
+        guard let raw, case .integer(let value) = RuntimeElicitationValue(jsonValue: raw, kind: .integer) else { return nil }
+        return value
+    }
+
+    private static func isCredentialField(_ labels: [String]) -> Bool {
+        let credentialLabels: Set<String> = [
+            "password", "passphrase", "apikey", "accesstoken", "refreshtoken", "authtoken",
+            "clientsecret", "privatekey", "recoverycode", "paymentcredential", "密码", "验证码",
+            "访问令牌", "刷新令牌", "私钥", "恢复码"
+        ]
+        return labels.contains { credentialLabels.contains($0.lowercased().filter { $0.isLetter || $0.isNumber }) }
     }
 }

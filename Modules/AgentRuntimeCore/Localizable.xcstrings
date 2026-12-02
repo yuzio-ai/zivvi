@@ -1,6 +1,26 @@
 {
   "sourceLanguage" : "zh-Hans",
   "strings" : {
+    "此会话配置已不可用。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This session setting is no longer available."
+          }
+        }
+      }
+    },
+    "此子会话当前无法停止。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This child session cannot be stopped right now."
+          }
+        }
+      }
+    },
     "请求过长，超出运行时的输入限制。请缩短消息或交接内容后重试。" : {
       "localizations" : {
         "en" : {

@@ -3,6 +3,7 @@ import Foundation
 /// Presentation-layer brand vocabulary (Z-onomatopoeia) derived strictly from real runtime states.
 /// Never enters prompts, drafts, copied text, runtime protocols, or persisted session history.
 enum BrandCopy {
+    static let workspaceHome = "Let's Zip!"
     static let welcome = "Ready to Zip?"
     static let userMessage = "Zip!"
     static let agentStarted = "Zap!"

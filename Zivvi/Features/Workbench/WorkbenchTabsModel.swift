@@ -126,11 +126,11 @@ final class WorkbenchTabsModel {
         var diffDocument: GitDiffDocument?
         var isLoadingDiff = false
         fileprivate var toolDiffSummary: (() -> TranscriptToolSummary?)?
+        fileprivate var toolDiffFilePath: String?
 
         private var toolEdit: RuntimeTool.EditArguments? {
-            guard let summary = toolDiffSummary?(),
-                  case .edit(let edit) = ToolCallPresentation(summary).parameters else { return nil }
-            return edit
+            guard let summary = toolDiffSummary?() else { return nil }
+            return ToolCallPresentation(summary).edit(forPath: toolDiffFilePath)
         }
 
         var toolDiff: (path: String, lines: [ToolEditDiff.Line])? {
@@ -353,13 +353,15 @@ final class WorkbenchTabsModel {
     }
 
     func openToolDiff(_ item: TranscriptItem, sessionID: UUID, projectName: String?, title: String,
-                      currentSummary: @escaping () -> TranscriptToolSummary?) {
+                      filePath: String? = nil, currentSummary: @escaping () -> TranscriptToolSummary?) {
         guard let summary = currentSummary(),
-              case .edit(let edit) = ToolCallPresentation(summary).parameters,
+              let edit = ToolCallPresentation(summary).edit(forPath: filePath),
               !ToolEditDiff.preview(for: edit).isEmpty else { return }
+        let timelineIdentity = Data(item.timelineID.utf8).base64EncodedString()
+        let pathIdentity = filePath.map { Data($0.utf8).base64EncodedString() } ?? "-"
         let segmentID = item.sourceSegmentID ?? sessionID
-        let tabKind = EditorTabKind.toolDiff(id: "\(sessionID):\(segmentID):\(item.timelineID)", projectName: projectName,
-                                             title: title)
+        let tabKind = EditorTabKind.toolDiff(id: "\(sessionID):\(segmentID):\(timelineIdentity):\(pathIdentity)",
+                                             projectName: projectName, title: title)
         let key = tabKind.deduplicationID
         if let existing = editorTabs.first(where: { $0.id == key }) {
             existing.kind = tabKind
@@ -370,6 +372,7 @@ final class WorkbenchTabsModel {
         }
         let tab = EditorTab(kind: tabKind)
         tab.toolDiffSummary = currentSummary
+        tab.toolDiffFilePath = filePath
         editorTabs.append(tab)
         activeEditorTabID = tab.id
         isEditorVisible = true

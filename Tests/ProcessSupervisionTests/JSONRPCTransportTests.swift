@@ -31,8 +31,11 @@ final class JSONRPCTransportTests: XCTestCase {
         got_int_error = False
         while not (got_control and got_str_reply and got_int_error):
             msg = json.loads(sys.stdin.readline())
-            if msg.get("method") == "session/set_mode":
-                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"applied": msg["params"]["modeId"]}})
+            if msg.get("method") == "session/set_config_option":
+                assert msg["params"] == {"sessionId": "s1", "configId": "mode", "value": "plan"}
+                mode = {"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+                        "currentValue": msg["params"]["value"], "options": [{"value": "plan", "name": "Plan"}]}
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"configOptions": [mode]}})
                 got_control = True
             elif "result" in msg and msg.get("id") == "perm-str-1":
                 assert isinstance(msg["id"], str), f"expected str id, got {type(msg['id'])}"
@@ -60,10 +63,12 @@ final class JSONRPCTransportTests: XCTestCase {
         let promptTask = Task { try await transport.rpc.awaitResponse(id: promptID, timeout: 10) }
 
         // Issue concurrent short control request while prompt is still running.
-        let controlID = try transport.rpc.sendRequest(method: "session/set_mode", params: ["modeId": "plan"])
+        let control = ACPCall.setConfigOption(sessionID: "s1", configID: "mode", value: "plan")
+        let controlID = try transport.rpc.sendRequest(method: control.method, params: control.params)
         let controlResponse = try await transport.rpc.awaitResponse(id: controlID, timeout: 10)
         XCTAssertEqual(controlResponse.id, controlID)
-        XCTAssertEqual(controlResponse.resultRecord?["applied"] as? String, "plan")
+        let options = try XCTUnwrap(controlResponse.resultRecord?["configOptions"] as? [[String: Any]])
+        XCTAssertEqual(options.first?["currentValue"] as? String, "plan")
 
         // Consume inbound notifications and Agent->Client requests via inboundStream.
         var notificationSeqs: [Int] = []
@@ -196,6 +201,32 @@ final class JSONRPCTransportTests: XCTestCase {
             let id = try transport.rpc.sendRequest(method: "initialize")
             XCTAssertThrowsError(try transport.rpc.waitResponse(id: id, timeout: 3))
         }
+    }
+
+    func testOversizedStdioRecordPreservesEarlierReplyFromTheSameWrite() throws {
+        let script = """
+        import json, os, sys
+        request = json.loads(sys.stdin.readline())
+        json.loads(sys.stdin.readline())
+        reply = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"done": True}})
+        os.write(sys.stdout.fileno(), (reply + "\\n" + "x" * 257 + "\\n").encode())
+        """
+        let transport = try JSONRPCProcess(
+            executable: "/usr/bin/python3",
+            arguments: ["-u", "-c", script],
+            cwd: FileManager.default.temporaryDirectory,
+            environment: ProcessInfo.processInfo.environment,
+            maximumRecordBytes: 256
+        )
+        defer { try? transport.close() }
+
+        let first = try transport.rpc.sendRequest(method: "first")
+        let second = try transport.rpc.sendRequest(method: "second")
+        XCTAssertThrowsError(try transport.rpc.waitResponse(id: second, timeout: 3)) {
+            XCTAssertEqual(String(describing: $0), "Protocol record exceeds size limit")
+        }
+        let response = try transport.rpc.waitResponse(id: first, timeout: 3)
+        XCTAssertEqual(response.resultRecord?["done"] as? Bool, true)
     }
 
     func testCloseEscalatesWhenChildIgnoresStdinEOF() throws {

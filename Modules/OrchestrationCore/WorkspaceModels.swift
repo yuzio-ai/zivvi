@@ -1,6 +1,10 @@
 import Foundation
 import AgentRuntimeCore
 
+func sameRemoteSessionID(_ stored: String?, _ candidate: String) -> Bool {
+    stored?.utf8.elementsEqual(candidate.utf8) == true
+}
+
 public struct ProjectRecord: Codable, Sendable, Identifiable, Equatable {
     public var id: UUID
     public var name: String
@@ -151,9 +155,17 @@ public struct CachedTranscriptItem: Codable, Sendable, Equatable, Identifiable {
     public let files: [URL]?
     public let submissionID: UUID?
     public let delivery: DeliveryState?
+    public let compaction: RuntimeCompaction?
+    public let sessionMessage: RuntimeSessionMessage?
+    public let audio: RuntimeAudioContent?
+    public let omittedImageCount: Int?
+    public let resources: [RuntimeResourceLink]?
 
     public init(id: String, kind: HistoryItemKind, text: String = "", tool: RuntimeTool? = nil, sentAt: Date? = nil,
-                endedAt: Date? = nil, files: [URL]? = nil, submissionID: UUID? = nil, delivery: DeliveryState? = nil) {
+                endedAt: Date? = nil, files: [URL]? = nil, submissionID: UUID? = nil, delivery: DeliveryState? = nil,
+                compaction: RuntimeCompaction? = nil, sessionMessage: RuntimeSessionMessage? = nil,
+                audio: RuntimeAudioContent? = nil, omittedImageCount: Int? = nil,
+                resources: [RuntimeResourceLink]? = nil) {
         self.id = id
         self.kind = kind
         self.text = Self.boundedUTF8(text, limit: Self.maximumTextBytes)
@@ -163,10 +175,27 @@ public struct CachedTranscriptItem: Codable, Sendable, Equatable, Identifiable {
         self.files = files?.isEmpty == true ? nil : files
         self.submissionID = submissionID
         self.delivery = delivery
+        self.audio = audio?.withoutPayloads
+        self.omittedImageCount = omittedImageCount.flatMap { $0 > 0 ? $0 : nil }
+        self.resources = resources.flatMap {
+            $0.isEmpty ? nil : Array($0.prefix(RuntimeResourceLink.maximumPerMessage))
+        }
+        self.compaction = compaction.map {
+            .init(id: $0.id, status: $0.status, summary: Self.boundedUTF8($0.summary, limit: Self.maximumTextBytes),
+                  error: $0.error.map { Self.boundedUTF8($0, limit: Self.maximumTextBytes) },
+                  audio: $0.audio?.withoutPayloads)
+        }
+        self.sessionMessage = sessionMessage.map {
+            .init(id: $0.id, sender: $0.sender, recipient: $0.recipient, senderMessageID: $0.senderMessageID,
+                  recipientMessageID: $0.recipientMessageID, text: Self.boundedUTF8($0.text, limit: Self.maximumTextBytes),
+                  images: [], audio: $0.audio?.withoutPayloads)
+        }
     }
 
     public var asHistoryItem: HistoryItem {
-        HistoryItem(id: id, kind: kind, text: text, tool: tool, sentAt: sentAt)
+        HistoryItem(id: id, kind: kind, text: text, tool: tool, sentAt: sentAt,
+                    compaction: compaction, sessionMessage: sessionMessage, audio: audio,
+                    omittedImageCount: omittedImageCount, resources: resources)
     }
 
     private static func sanitizedTool(_ tool: RuntimeTool) -> RuntimeTool {
@@ -181,8 +210,15 @@ public struct CachedTranscriptItem: Codable, Sendable, Equatable, Identifiable {
         )
         copy.argumentsTruncated = tool.argumentsTruncated ?? (tool.arguments.utf8.count > maximumToolOutputBytes ? true : nil)
         copy.editArguments = tool.editArguments
+        copy.editArgumentsFromContent = tool.editArgumentsFromContent
+        copy.editPreview = tool.editPreview
+        copy.programName = tool.programName
+        copy.sessionReferences = tool.sessionReferences
         copy.writePath = tool.writePath
-        copy.outputImage = nil
+        copy.outputImages = tool.outputImages
+        copy.omittedOutputImageCount = tool.omittedOutputImageCount
+        copy.outputAudio = tool.outputAudio
+        copy.discardOutputMediaPayloads()
         return copy
     }
 
@@ -211,6 +247,9 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
     public var title: String
     var customTitle: String?
     var generatedTitle: String?
+    var agentInfoSessionID: String?
+    var agentTitle: String?
+    var agentUpdatedAt: Date?
     var awaitsAutomaticTitle: Bool?
     var automaticTitleSubmissionID: UUID?
     var attachmentTitleFilename: String?
@@ -236,6 +275,7 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
     public var recordedMessages: [RecordedMessageRecord]?
     public internal(set) var worktreePath: String?
     var boundWorkingDirectory: String?
+    public internal(set) var approvedAdditionalDirectories: [String]?
     public internal(set) var historicalModel: RuntimeSelection?
     public var runtimeModeID: String?
     public var resumableSession: Bool?
@@ -261,8 +301,8 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
     var segmentID: UUID { activeSegmentID ?? id }
 
     func containsRuntimeSession(agent: String, id: String) -> Bool {
-        (runtimeID == agent && runtimeSessionID == id) ||
-            frozenSegments?.contains { $0.runtimeID == agent && $0.runtimeSessionID == id } == true
+        (runtimeID == agent && sameRemoteSessionID(runtimeSessionID, id)) ||
+            frozenSegments?.contains { $0.runtimeID == agent && sameRemoteSessionID($0.runtimeSessionID, id) } == true
     }
 
     var requiresHandoffCleanupConfirmation: Bool {
@@ -281,11 +321,18 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
         cachedHistoryItems?.removeAll { $0.id == "user:\(submissionID)" }
     }
 
+    mutating func clearAgentSessionInfo() {
+        agentInfoSessionID = nil
+        agentTitle = nil
+        agentUpdatedAt = nil
+    }
+
     mutating func releaseUnacceptedACPBinding() {
         guard runtimeSessionID != nil, resumableSession != true,
               let handoff, !handoff.delivered, handoff.firstSubmissionID == nil,
               recordedMessages?.isEmpty != false else { return }
         runtimeSessionID = nil
+        clearAgentSessionInfo()
         resumableSession = nil
         canDeleteRemoteHistory = nil
     }
@@ -293,6 +340,7 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
     mutating func beginHandoff(_ handoff: SessionHandoff, target: SessionReference, selection: RuntimeSelection?,
                                modelName: String?, directory: String, frozenSegments: [FrozenSessionSegment]) {
         self.handoff = handoff
+        clearAgentSessionInfo()
         handoffCleanupID = nil
         self.frozenSegments = frozenSegments
         activeSegmentID = handoff.id
@@ -306,6 +354,7 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
         submissions = []
         wasExecuting = false
         boundWorkingDirectory = directory
+        approvedAdditionalDirectories = nil
         self.selection = nil
         pendingSelection = selection ?? target.pendingSelection
         pendingModelName = modelName ?? target.pendingModelName
@@ -323,13 +372,20 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
     }
     public var sidebarStatus: SessionProcessingStatus { processingStatus ?? .open }
     public var hasUnreadCompletion: Bool { unreadCompletionTurnID != nil }
-    public var activity: SessionActivity { sidebarActivity ?? .init(date: lastViewed, isEstimate: true) }
+    public var activity: SessionActivity {
+        if let agentUpdatedAt, sidebarActivity == nil || sidebarActivity?.isEstimate == true
+            || (sidebarActivity?.date ?? .distantPast) < agentUpdatedAt {
+            return .init(date: agentUpdatedAt)
+        }
+        return sidebarActivity ?? .init(date: lastViewed, isEstimate: true)
+    }
     public func reminderState(at date: Date) -> SessionReminderState {
         guard let reminderDueAt, sidebarStatus == .open else { return .none }
         return reminderDueAt > date ? .snoozed(until: reminderDueAt) : .due
     }
     public var displayTitle: String {
         if let customTitle { return customTitle }
+        if let agentTitle { return agentTitle }
         if let generatedTitle { return generatedTitle }
         if let attachmentTitleFilename {
             return String(localized: "查看 \(attachmentTitleFilename)", bundle: #bundle)
@@ -349,7 +405,7 @@ public struct WorkspacePreferences: Codable, Sendable, Equatable {
     public var acpAgents: [RuntimeAgentProfile]?
     public var defaultRuntimeID: String?
     public var resolvedDefaultRuntimeID: String? {
-        let enabled = (acpAgents ?? []).filter(\.enabled)
+        let enabled = (acpAgents ?? []).filter(\.eligibleAsDefault)
         return enabled.first { $0.id == defaultRuntimeID }?.id ?? enabled.first?.id
     }
     public init(acpAgents: [RuntimeAgentProfile]? = nil, defaultRuntimeID: String? = nil) {
@@ -363,28 +419,64 @@ public struct WorkspaceModelPreferences: Codable, Sendable, Equatable {
     public var hiddenModelReferences: [String: RuntimeModel]?
     public init() {}
 
+    public var hiddenModelIdentities: Set<String> {
+        Set(hiddenModelIDs.map(hiddenIdentity(for:)))
+    }
+
     public var savedModelReferences: [RuntimeModel] {
-        favorites + [defaultModel].compactMap { $0 } + hiddenModelIDs.sorted().compactMap { id in
-            if let model = hiddenModelReferences?[id], model.id == id { return model }
-            // Older snapshots kept only the composite ID. Model IDs can contain slashes.
-            let parts = id.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-            guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
-            return RuntimeModel(provider: String(parts[0]), modelID: String(parts[1]), name: String(parts[1]))
+        favorites + [defaultModel].compactMap { $0 } + hiddenModelIDs.sorted().compactMap(hiddenModel(for:))
+    }
+
+    mutating func setVisible(_ visible: Bool, model: RuntimeModel) {
+        // Normalize legacy keys before writing so new ASCII keys cannot compare equal to old Unicode keys.
+        var identities = Set<String>()
+        var references = [String: RuntimeModel]()
+        for key in hiddenModelIDs.sorted() {
+            if let reference = hiddenModel(for: key) {
+                identities.insert(reference.identity)
+                references[reference.identity] = reference
+            } else {
+                identities.insert(key)
+            }
         }
+        if visible {
+            identities.remove(model.identity)
+            references.removeValue(forKey: model.identity)
+        } else {
+            identities.insert(model.identity)
+            references[model.identity] = model
+        }
+        hiddenModelIDs = identities
+        hiddenModelReferences = references.isEmpty ? nil : references
+    }
+
+    private func hiddenIdentity(for key: String) -> String {
+        key.contains("/") ? hiddenModel(for: key)?.identity ?? key : key
+    }
+
+    private func hiddenModel(for key: String) -> RuntimeModel? {
+        if let model = hiddenModelReferences?[key],
+           model.identity == key || RuntimeConfigurationID.matches(model.id, key) { return model }
+        // Older snapshots kept only the composite ID. Model IDs can contain slashes.
+        let parts = key.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        return RuntimeModel(provider: String(parts[0]), modelID: String(parts[1]), name: String(parts[1]))
     }
 
     public func pickerModels(from catalogue: [RuntimeModel], keeping modelIDs: Set<String>, showAll: Bool) -> [RuntimeModel] {
-        let visible = catalogue.filter { !hiddenModelIDs.contains($0.id) || modelIDs.contains($0.id) }
+        let hidden = hiddenModelIdentities
+        let visible = catalogue.filter { !hidden.contains($0.identity) || modelIDs.contains($0.identity) }
         guard !showAll else { return visible }
-        let favoriteIDs = Set(favorites.map(\.id)).subtracting(hiddenModelIDs)
-        guard visible.contains(where: { favoriteIDs.contains($0.id) }) else { return visible }
-        return visible.filter { favoriteIDs.contains($0.id) || modelIDs.contains($0.id) }
+        let favoriteIDs = Set(favorites.map(\.identity)).subtracting(hidden)
+        guard visible.contains(where: { favoriteIDs.contains($0.identity) }) else { return visible }
+        return visible.filter { favoriteIDs.contains($0.identity) || modelIDs.contains($0.identity) }
     }
 }
 public struct SessionTitleModel: Codable, Equatable, Identifiable, Sendable {
     public let runtimeID: String
     public let model: RuntimeModel
     public var id: String { runtimeID + ":" + model.id }
+    public var identity: String { Data(runtimeID.utf8).base64EncodedString() + "." + model.identity }
 
     public init(runtimeID: String, model: RuntimeModel) {
         self.runtimeID = runtimeID
@@ -433,7 +525,24 @@ public struct WorkspaceSnapshot: Codable, Sendable {
     public var runtimeEnvironments: [String: [String: String]]?
     public var modelPreferencesByRuntime: [String: WorkspaceModelPreferences]?
     public var sessionTitleSettings: SessionTitleSettings?
+    private var distinguishesMissingACPThinking: Bool?
     public init() {}
+
+    mutating func migrateLegacyACPThinking() {
+        guard distinguishesMissingACPThinking != true else { return }
+        for index in sessions.indices where sessions[index].isACPRuntime {
+            // Older runtimes stored their display placeholder in the applied selection.
+            // A failed automatic restore could leave the same placeholder in a pending selection.
+            if RuntimeConfigurationID.matches(sessions[index].selection?.thinking, "—") {
+                sessions[index].selection?.thinking = nil
+            }
+            if sessions[index].pendingModelName == nil,
+               RuntimeConfigurationID.matches(sessions[index].pendingSelection?.thinking, "—") {
+                sessions[index].pendingSelection?.thinking = nil
+            }
+        }
+        distinguishesMissingACPThinking = true
+    }
 
     public func modelPreferences(forRuntime runtimeID: String) -> WorkspaceModelPreferences {
         return modelPreferencesByRuntime?[runtimeID] ?? WorkspaceModelPreferences()

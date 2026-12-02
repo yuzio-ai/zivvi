@@ -138,6 +138,16 @@
         }
       }
     },
+    "%@ %lld" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@ %2$lld"
+          }
+        }
+      }
+    },
     "%@ 剩余额度：%@" : {
       "localizations" : {
         "en" : {
@@ -307,7 +317,51 @@
         }
       }
     },
+    "%lld 个已连接的会话" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld connected sessions"
+          }
+        }
+      }
+    },
+    "%lld 个文件" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld file"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld files"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld 个模型" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld models"
+          }
+        }
+      }
+    },
     "%lld 个模型 · %lld 个收藏 · %lld 个隐藏" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -655,6 +709,9 @@
         }
       }
     },
+    "ACP Registry" : {
+
+    },
     "ACP v%lld · 兼容" : {
       "localizations" : {
         "en" : {
@@ -760,6 +817,16 @@
     },
     "Agent" : {
 
+    },
+    "Agent 斜杠命令" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Agent slash commands"
+          }
+        }
+      }
     },
     "Agent 模式" : {
       "localizations" : {
@@ -992,6 +1059,16 @@
         }
       }
     },
+    "Zivvi 将启动此程序验证 ACP 握手。请确认来源和参数。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zivvi will launch this program to verify the ACP handshake. Confirm the source and arguments."
+          }
+        }
+      }
+    },
     "Zivvi：运行中 %lld，待审批 %lld，未读 %lld" : {
       "comment" : "Accessible summary of the menu bar task counts",
       "localizations" : {
@@ -1033,6 +1110,46 @@
         }
       }
     },
+    "上下文压缩" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Context compaction"
+          }
+        }
+      }
+    },
+    "上下文压缩失败" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Context compaction failed"
+          }
+        }
+      }
+    },
+    "上下文压缩已取消" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Context compaction cancelled"
+          }
+        }
+      }
+    },
+    "上下文已压缩" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Context compacted"
+          }
+        }
+      }
+    },
     "上下文已用" : {
       "localizations" : {
         "en" : {
@@ -1043,12 +1160,53 @@
         }
       }
     },
+    "上下文用量 %llu" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Context usage %llu"
+          }
+        }
+      }
+    },
+    "上下文用量 %llu/%llu" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Context usage %1$llu/%2$llu"
+          }
+        }
+      }
+    },
     "上下文超出限制" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Context Limit Exceeded"
+          }
+        }
+      }
+    },
+    "上次检查" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Last Check"
+          }
+        }
+      }
+    },
+    "上次检查：%@" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Last checked: %@"
           }
         }
       }
@@ -1155,6 +1313,16 @@
         }
       }
     },
+    "为%@使用空值" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use an empty value for %@"
+          }
+        }
+      }
+    },
     "主目录" : {
       "localizations" : {
         "en" : {
@@ -1215,6 +1383,16 @@
         }
       }
     },
+    "仅使用主目录导入" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Import with Primary Directory"
+          }
+        }
+      }
+    },
     "从 Agent 历史删除" : {
       "localizations" : {
         "en" : {
@@ -1255,16 +1433,6 @@
         }
       }
     },
-    "从侧栏选择会话，或新建会话。" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Select a session from the sidebar or start a new one."
-          }
-        }
-      }
-    },
     "从左侧项目的「文件」或「Git」模式选择条目以在此阅读、编辑或审查。" : {
       "localizations" : {
         "en" : {
@@ -1285,6 +1453,16 @@
         }
       }
     },
+    "从目录选择智能体。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Select an agent from the directory."
+          }
+        }
+      }
+    },
     "从磁盘刷新文件" : {
       "localizations" : {
         "en" : {
@@ -1296,6 +1474,7 @@
       }
     },
     "从选择器隐藏" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -1452,7 +1631,18 @@
         }
       }
     },
+    "会话恢复" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Session recovery"
+          }
+        }
+      }
+    },
     "会话恢复：%@ · 图片附件：%@ · 模式 %lld 个 · 模型 %lld 个" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -1485,6 +1675,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Conversation Titles"
+          }
+        }
+      }
+    },
+    "会话模式" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Session modes"
+          }
+        }
+      }
+    },
+    "会话消息" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Session message"
+          }
+        }
+      }
+    },
+    "会话消息 · %@ → %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Session message · %1$@ → %2$@"
           }
         }
       }
@@ -1530,6 +1750,16 @@
         }
       }
     },
+    "使用空值" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use empty value"
+          }
+        }
+      }
+    },
     "使用首条消息或附件作为标题。" : {
       "localizations" : {
         "en" : {
@@ -1546,16 +1776,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "e.g. acp"
-          }
-        }
-      }
-    },
-    "例如 acp（空格分隔）" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "e.g. acp (space-separated)"
           }
         }
       }
@@ -1630,6 +1850,16 @@
         }
       }
     },
+    "保存并连接" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save and connect"
+          }
+        }
+      }
+    },
     "保存文件失败：%@" : {
       "localizations" : {
         "en" : {
@@ -1656,6 +1886,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Save Environment Variables"
+          }
+        }
+      }
+    },
+    "保存运行配置" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save launch configuration"
+          }
+        }
+      }
+    },
+    "保存音频 %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save Audio %lld"
           }
         }
       }
@@ -1741,6 +1991,16 @@
         }
       }
     },
+    "修改配置" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edit Configuration"
+          }
+        }
+      }
+    },
     "停止" : {
       "localizations" : {
         "en" : {
@@ -1801,6 +2061,16 @@
         }
       }
     },
+    "停止子会话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop child session"
+          }
+        }
+      }
+    },
     "停止并退出" : {
       "localizations" : {
         "en" : {
@@ -1831,12 +2101,33 @@
         }
       }
     },
-    "停用后将不能用于新建会话，也不能继续启动关联会话。" : {
+    "停止等待" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "When disabled, it cannot be used for new sessions or to relaunch existing sessions."
+            "value" : "Stop Waiting"
+          }
+        }
+      }
+    },
+    "停用会阻止新连接。已连接的会话可继续使用，连接在会话释放后回收。" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disabling blocks new connections. Connected sessions remain usable until released."
+          }
+        }
+      }
+    },
+    "停用智能体" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disable agent"
           }
         }
       }
@@ -1897,6 +2188,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Allow these environment changes for the sign-in process"
+          }
+        }
+      }
+    },
+    "允许目录并导入" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Allow Directories and Import"
           }
         }
       }
@@ -1991,12 +2292,63 @@
         }
       }
     },
+    "共享运行时" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shared runtime"
+          }
+        }
+      }
+    },
+    "共享运行时：未运行" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shared runtime: idle"
+          }
+        }
+      }
+    },
+    "关联会话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Related sessions"
+          }
+        }
+      }
+    },
+    "关联历史会话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Link past sessions"
+          }
+        }
+      }
+    },
     "关联标识：%@" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Reference ID: %@"
+          }
+        }
+      }
+    },
+    "关联的历史会话将使用此程序恢复。请确认它与原智能体及其会话数据匹配。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Linked sessions will resume with this program. Confirm it matches the original agent and its session data."
           }
         }
       }
@@ -2483,6 +2835,16 @@
         }
       }
     },
+    "初始化声明" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Initialization capabilities"
+          }
+        }
+      }
+    },
     "删除" : {
       "localizations" : {
         "en" : {
@@ -2736,6 +3098,16 @@
         }
       }
     },
+    "包含当前选中的智能体" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contains the selected agent"
+          }
+        }
+      }
+    },
     "升级" : {
       "localizations" : {
         "en" : {
@@ -2936,6 +3308,16 @@
         }
       }
     },
+    "发往会话 %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "To session %@"
+          }
+        }
+      }
+    },
     "发生错误" : {
       "localizations" : {
         "en" : {
@@ -3087,6 +3469,7 @@
       }
     },
     "取消操作" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -3112,6 +3495,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Cancel Snooze"
+          }
+        }
+      }
+    },
+    "取消检查" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancel check"
+          }
+        }
+      }
+    },
+    "取消读取" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancel read"
+          }
+        }
+      }
+    },
+    "取消验证" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancel verification"
           }
         }
       }
@@ -3168,12 +3581,32 @@
         }
       }
     },
+    "另一项登录操作正在进行，请关闭后重试。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Another sign-in is open. Close it and try again."
+          }
+        }
+      }
+    },
     "可以结束运行时，并等待独立监督进程清理工具；清理未确认时将保持 Zivvi 打开。" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "You can end the runtime and wait for the supervisor to clean up its tools. Zivvi will stay open until cleanup is confirmed."
+          }
+        }
+      }
+    },
+    "可使用" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Available"
           }
         }
       }
@@ -3198,12 +3631,12 @@
         }
       }
     },
-    "可执行文件与环境" : {
+    "可执行文件在验证期间发生变化，请重新检测。" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Executable & Environment"
+            "value" : "The executable changed during verification. Check it again."
           }
         }
       }
@@ -3228,12 +3661,32 @@
         }
       }
     },
+    "可用性未确认" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Availability Unconfirmed"
+          }
+        }
+      }
+    },
     "可能已发送，也可能尚未发送。" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "The input may or may not have been sent."
+          }
+        }
+      }
+    },
+    "同时检查是否需要登录" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Also Check Whether Sign-In Is Required"
           }
         }
       }
@@ -3254,6 +3707,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Sync Full History"
+          }
+        }
+      }
+    },
+    "名称" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Name"
           }
         }
       }
@@ -3288,6 +3751,36 @@
         }
       }
     },
+    "启动参数（可选）" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Arguments (optional)"
+          }
+        }
+      }
+    },
+    "启动并验证" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Launch and verify"
+          }
+        }
+      }
+    },
+    "启动检查" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Launch check"
+          }
+        }
+      }
+    },
     "启动登录终端" : {
       "localizations" : {
         "en" : {
@@ -3299,11 +3792,43 @@
       }
     },
     "启用" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Enable in Picker"
+          }
+        }
+      }
+    },
+    "启用后可建立新连接。" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enabling allows new connections."
+          }
+        }
+      }
+    },
+    "启用智能体" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enable agent"
+          }
+        }
+      }
+    },
+    "启用智能体后可以读取模型。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enable this agent to read its model list."
           }
         }
       }
@@ -3314,16 +3839,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "When model generation is on, naming rules and the first message’s text are sent to the title model."
-          }
-        }
-      }
-    },
-    "启用此 Agent" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Enable this Agent"
           }
         }
       }
@@ -3360,6 +3875,7 @@
       }
     },
     "命令以当前 macOS 用户权限运行。项目目录只决定启动位置。" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -3455,6 +3971,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Image"
+          }
+        }
+      }
+    },
+    "图片附件" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Image attachments"
           }
         }
       }
@@ -3590,12 +4116,33 @@
         }
       }
     },
+    "基本信息" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Basic information"
+          }
+        }
+      }
+    },
     "复制" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Copy"
+          }
+        }
+      }
+    },
+    "复制 %@ 的链接" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy link to %@"
           }
         }
       }
@@ -3750,6 +4297,16 @@
         }
       }
     },
+    "复制诊断信息" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy diagnostics"
+          }
+        }
+      }
+    },
     "复制路径" : {
       "localizations" : {
         "en" : {
@@ -3770,12 +4327,12 @@
         }
       }
     },
-    "多个参数以空格分隔；包含空格的值请使用引号包裹。" : {
+    "复制链接" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Separate multiple arguments with spaces; wrap values containing spaces in quotes."
+            "value" : "Copy Link"
           }
         }
       }
@@ -3800,6 +4357,36 @@
         }
       }
     },
+    "如需重新登录，请在终端执行 agy acp --login。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "To sign in again, run agy acp --login in Terminal."
+          }
+        }
+      }
+    },
+    "子会话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Child sessions"
+          }
+        }
+      }
+    },
+    "子会话出错" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Child session failed"
+          }
+        }
+      }
+    },
     "字体大小" : {
       "localizations" : {
         "en" : {
@@ -3820,12 +4407,52 @@
         }
       }
     },
+    "完成连接检查后可查看握手和能力信息。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Check the connection to see the handshake and capabilities."
+          }
+        }
+      }
+    },
     "完整输出" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Full output"
+          }
+        }
+      }
+    },
+    "官网与安装指引" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Website and installation"
+          }
+        }
+      }
+    },
+    "定位可执行文件…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Locate executable…"
+          }
+        }
+      }
+    },
+    "实际执行路径：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resolved executable: %@"
           }
         }
       }
@@ -3871,16 +4498,6 @@
         }
       }
     },
-    "将从 Zivvi 中移除该 ACP Agent 及其环境变量配置。" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Remove this ACP agent and its environment variables from Zivvi."
-          }
-        }
-      }
-    },
     "将从「%@」删除「%@」。本地记录和草稿将保留为只读。" : {
       "localizations" : {
         "en" : {
@@ -3907,6 +4524,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Starts a new turn in the current session to continue remaining work. Completed actions stay intact, and approvals will be requested again when needed."
+          }
+        }
+      }
+    },
+    "将移除运行配置和环境变量。历史仍可查看。关联的运行时会在当前任务结束后释放，无法恢复的会话须另行确认。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This removes the launch configuration and environment variables. History remains available. Runtimes are released after the current task finishes, and non-resumable sessions require confirmation."
           }
         }
       }
@@ -3942,6 +4569,7 @@
       }
     },
     "尚未检查" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -4133,6 +4761,16 @@
         }
       }
     },
+    "工具名称过长，仅显示开头。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The tool name is too long. Only the beginning is shown."
+          }
+        }
+      }
+    },
     "工具搜索目录" : {
       "localizations" : {
         "en" : {
@@ -4276,6 +4914,7 @@
       }
     },
     "已从选择器隐藏（%lld）" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -4345,6 +4984,16 @@
         }
       }
     },
+    "已停止等待，远端删除结果尚未确认。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stopped waiting. Remote deletion is unconfirmed."
+          }
+        }
+      }
+    },
     "已停用" : {
       "localizations" : {
         "en" : {
@@ -4395,6 +5044,16 @@
         }
       }
     },
+    "已取消认证操作。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Authentication was canceled."
+          }
+        }
+      }
+    },
     "已处理" : {
       "localizations" : {
         "en" : {
@@ -4441,16 +5100,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Settled Sessions"
-          }
-        }
-      }
-    },
-    "已就绪" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ready"
           }
         }
       }
@@ -4547,16 +5196,6 @@
         }
       }
     },
-    "已收藏" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Favorited"
-          }
-        }
-      }
-    },
     "已收起，%lld 个" : {
       "localizations" : {
         "en" : {
@@ -4639,6 +5278,26 @@
         }
       }
     },
+    "已检测到本机程序" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Local executable detected"
+          }
+        }
+      }
+    },
+    "已添加" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Added"
+          }
+        }
+      }
+    },
     "已用 %@%%" : {
       "localizations" : {
         "en" : {
@@ -4715,6 +5374,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Blocked"
+          }
+        }
+      }
+    },
+    "已隐藏" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hidden"
           }
         }
       }
@@ -5000,6 +5669,16 @@
         }
       }
     },
+    "当前默认" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Current default"
+          }
+        }
+      }
+    },
     "待处理" : {
       "localizations" : {
         "en" : {
@@ -5090,12 +5769,52 @@
         }
       }
     },
+    "必填" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Required"
+          }
+        }
+      }
+    },
+    "思考" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Thinking"
+          }
+        }
+      }
+    },
     "思考中" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Thinking"
+          }
+        }
+      }
+    },
+    "恢复会话时，Agent 可在已启用的权限范围内访问下列目录。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "When the session resumes, the agent can access these directories using its enabled permissions."
+          }
+        }
+      }
+    },
+    "恢复模型" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unhide model"
           }
         }
       }
@@ -5150,6 +5869,16 @@
         }
       }
     },
+    "手动配置" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Manual configuration"
+          }
+        }
+      }
+    },
     "打开会话后查看上下文与用量统计" : {
       "localizations" : {
         "en" : {
@@ -5190,16 +5919,6 @@
         }
       }
     },
-    "打开本地项目后，可创建会话或只读浏览历史。" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Open a local project to start a session or browse read-only history."
-          }
-        }
-      }
-    },
     "打开浏览器" : {
       "localizations" : {
         "en" : {
@@ -5216,6 +5935,37 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Open System Notification Settings…"
+          }
+        }
+      }
+    },
+    "打开计划文件" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open plan file"
+          }
+        }
+      }
+    },
+    "打开设置" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open settings"
+          }
+        }
+      }
+    },
+    "打开资源" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open resource"
           }
         }
       }
@@ -5246,6 +5996,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Open Project…"
+          }
+        }
+      }
+    },
+    "打开项目设置" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Project Settings"
           }
         }
       }
@@ -5340,6 +6100,16 @@
         }
       }
     },
+    "执行目标已变更，请重新确认添加。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The executable has changed. Review it before trying again."
+          }
+        }
+      }
+    },
     "执行超时" : {
       "localizations" : {
         "en" : {
@@ -5401,6 +6171,7 @@
       }
     },
     "找到可执行文件：%@" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -5480,12 +6251,12 @@
         }
       }
     },
-    "按名称或 ID 搜索 Agent" : {
+    "按名称或 ID 搜索智能体" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Search by Agent Name or ID"
+            "value" : "Search agents by name or ID"
           }
         }
       }
@@ -5551,6 +6322,16 @@
         }
       }
     },
+    "探测会话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Probe session"
+          }
+        }
+      }
+    },
     "探测进程清理未确认。" : {
       "localizations" : {
         "en" : {
@@ -5611,32 +6392,12 @@
         }
       }
     },
-    "提示：Antigravity CLI 使用本机登录态，如尚未认证可在终端运行 agy acp --login。" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tip: Antigravity CLI uses your local login session. If not signed in, run `agy acp --login` in Terminal."
-          }
-        }
-      }
-    },
     "提醒已到期" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Reminder Due"
-          }
-        }
-      }
-    },
-    "握手成功" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Handshake succeeded"
           }
         }
       }
@@ -6068,11 +6829,23 @@
       }
     },
     "新会话默认" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Default for New Sessions"
+          }
+        }
+      }
+    },
+    "新会话默认智能体" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Default agent for new sessions"
           }
         }
       }
@@ -6149,6 +6922,16 @@
         }
       }
     },
+    "新增其他配置" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add another configuration"
+          }
+        }
+      }
+    },
     "新增内容" : {
       "localizations" : {
         "en" : {
@@ -6186,16 +6969,6 @@
         }
       }
     },
-    "新建会话将默认使用此 Agent，已有会话不受影响。" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "New sessions will use this Agent by default; existing sessions are unaffected."
-          }
-        }
-      }
-    },
     "新建工作树" : {
       "localizations" : {
         "en" : {
@@ -6222,6 +6995,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Version %@ is available. Click to open the releases page."
+          }
+        }
+      }
+    },
+    "新配置" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "New configuration"
+          }
+        }
+      }
+    },
+    "无" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "None"
           }
         }
       }
@@ -6316,6 +7109,16 @@
         }
       }
     },
+    "无法保存音频。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unable to save this audio."
+          }
+        }
+      }
+    },
     "无法创建工作树：%@" : {
       "localizations" : {
         "en" : {
@@ -6336,12 +7139,12 @@
         }
       }
     },
-    "无法加载 ACP Agent 目录。可以重试或手动添加。" : {
+    "无法加载目录，可重试或手动添加。" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Could not load the ACP Agent registry. Retry or add an Agent manually."
+            "value" : "The directory could not be loaded. Retry or add an agent manually."
           }
         }
       }
@@ -6396,6 +7199,16 @@
         }
       }
     },
+    "无法导入会话，请检查目录后重试。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not import the session. Check the directories and try again."
+          }
+        }
+      }
+    },
     "无法导入会话，请重试。" : {
       "localizations" : {
         "en" : {
@@ -6426,12 +7239,42 @@
         }
       }
     },
+    "无法打开资源。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not open the resource."
+          }
+        }
+      }
+    },
     "无法打开项目。" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Couldn't open the project."
+          }
+        }
+      }
+    },
+    "无法新建会话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could Not Create a Session"
+          }
+        }
+      }
+    },
+    "无法新建会话。请重试。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not create a session. Try again."
           }
         }
       }
@@ -6512,6 +7355,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Cannot locate the base directory for this handoff file"
+          }
+        }
+      }
+    },
+    "无法确认这组附加目录。可以仅使用主目录导入。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not confirm these additional directories. You can still import using the primary directory."
           }
         }
       }
@@ -6877,12 +7730,32 @@
         }
       }
     },
+    "智能体名称" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Agent Name"
+          }
+        }
+      }
+    },
     "智能体已停止" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Agent stopped"
+          }
+        }
+      }
+    },
+    "智能体当前未声明登出能力。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This agent does not currently advertise sign-out support."
           }
         }
       }
@@ -6913,6 +7786,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Agent status unconfirmed"
+          }
+        }
+      }
+    },
+    "智能体操作" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Agent Actions"
+          }
+        }
+      }
+    },
+    "智能体未通过连接验证。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connection verification failed."
           }
         }
       }
@@ -6957,6 +7850,16 @@
         }
       }
     },
+    "智能体设置" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Agent Settings"
+          }
+        }
+      }
+    },
     "智能体设置正在更新，请稍后重试。" : {
       "localizations" : {
         "en" : {
@@ -6977,12 +7880,22 @@
         }
       }
     },
-    "智能体配置已变更，请重新读取模型。" : {
+    "智能体配置已变更，请重新确认。" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Agent configuration changed. Reload the models."
+            "value" : "The agent configuration has changed. Review it and confirm again."
+          }
+        }
+      }
+    },
+    "智能体配置未保存，请重试。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The agent configuration could not be saved. Try again."
           }
         }
       }
@@ -7043,6 +7956,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "No Commits Yet"
+          }
+        }
+      }
+    },
+    "暂无智能体" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No agents yet"
           }
         }
       }
@@ -7127,6 +8050,16 @@
         }
       }
     },
+    "暂时没有可选模型。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No models are currently available."
+          }
+        }
+      }
+    },
     "暂缓提醒" : {
       "localizations" : {
         "en" : {
@@ -7157,32 +8090,12 @@
         }
       }
     },
-    "更换 Agent" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Change Agent"
-          }
-        }
-      }
-    },
     "更换目录将在目标位置新建会话并带上草稿。" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Changing directories opens a new session there with a copy of the draft."
-          }
-        }
-      }
-    },
-    "更换默认模型…" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Change Default Model…"
           }
         }
       }
@@ -7207,6 +8120,28 @@
         }
       }
     },
+    "有 %lld 个文件超出差异预览上限。" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld file exceeds the diff preview limit."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld files exceed the diff preview limit."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "有 %lld 处修改超出差异预览上限。" : {
       "localizations" : {
         "en" : {
@@ -7222,6 +8157,50 @@
                 "stringUnit" : {
                   "state" : "translated",
                   "value" : "%lld replacements exceed the diff preview limit."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "有 %lld 张图片无法显示。" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld image is unavailable."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld images are unavailable."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "有 %lld 段音频无法显示。" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld audio clip is unavailable."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld audio clips are unavailable."
                 }
               }
             }
@@ -7341,6 +8320,16 @@
         }
       }
     },
+    "未声明" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not declared"
+          }
+        }
+      }
+    },
     "未打开文件或变更" : {
       "localizations" : {
         "en" : {
@@ -7361,12 +8350,12 @@
         }
       }
     },
-    "未找到可执行文件。请安装此 Agent 或选择正确的路径。" : {
+    "未找到本地可执行文件。已安装时可选择文件。" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Executable not found. Install this Agent or select the correct path."
+            "value" : "No local executable was found. Choose the file if you already installed it."
           }
         }
       }
@@ -7387,6 +8376,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Codex CLI was not found on this Mac."
+          }
+        }
+      }
+    },
+    "未提供" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unavailable"
           }
         }
       }
@@ -7441,22 +8440,22 @@
         }
       }
     },
+    "未确认" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unknown"
+          }
+        }
+      }
+    },
     "未缓存输入" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Uncached Input"
-          }
-        }
-      }
-    },
-    "未能确定本地启动入口。请先安装此 Agent，或选择已安装的可执行文件。" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The local launch command could not be determined. Install this Agent or select an installed executable."
           }
         }
       }
@@ -7635,11 +8634,22 @@
       }
     },
     "权限审批由该 ACP Agent 在运行时通过 ACP 协议弹窗确认。" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Permission approvals are prompted at runtime by this ACP Agent via ACP."
+          }
+        }
+      }
+    },
+    "来源" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Source"
           }
         }
       }
@@ -7650,6 +8660,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Source: Global · Follow Agent Default"
+          }
+        }
+      }
+    },
+    "来自会话 %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "From session %@"
           }
         }
       }
@@ -7691,6 +8711,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Extra High"
+          }
+        }
+      }
+    },
+    "查找会话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Find Session"
           }
         }
       }
@@ -7838,7 +8868,18 @@
         }
       }
     },
+    "查看已添加的智能体" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "View added agent"
+          }
+        }
+      }
+    },
     "查看配置" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -7889,11 +8930,22 @@
       }
     },
     "检查于 %@" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Checked at %@"
+          }
+        }
+      }
+    },
+    "检查仅适用于支持关闭会话的智能体。Zivvi 会打开并关闭一个检查会话，不发送消息。智能体可能保留会话记录。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This check runs only for agents that can close a session. Zivvi opens and closes a test session without sending a prompt. The agent may retain a record of the session."
           }
         }
       }
@@ -7909,6 +8961,7 @@
       }
     },
     "检查发现问题" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -7928,32 +8981,12 @@
         }
       }
     },
-    "检查本机安装" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Check Local Installation"
-          }
-        }
-      }
-    },
     "检查范围受限。" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "The scan was limited."
-          }
-        }
-      }
-    },
-    "检查详情" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Check Details"
           }
         }
       }
@@ -7969,6 +9002,7 @@
       }
     },
     "检查通过" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -7994,6 +9028,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Model…"
+          }
+        }
+      }
+    },
+    "模型与模式还需从探测会话读取。" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Read the probe session to see models and modes."
+          }
+        }
+      }
+    },
+    "模型探测需要认证" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The model probe requires authentication"
           }
         }
       }
@@ -8078,12 +9134,32 @@
         }
       }
     },
+    "模型选择" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model selection"
+          }
+        }
+      }
+    },
     "模型额度已耗尽" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Model Quota Exhausted"
+          }
+        }
+      }
+    },
+    "正在保存…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saving…"
           }
         }
       }
@@ -8128,12 +9204,22 @@
         }
       }
     },
-    "正在加载 ACP Agent 目录…" : {
+    "正在停止子会话" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Loading ACP Agent registry…"
+            "value" : "Stopping child session"
+          }
+        }
+      }
+    },
+    "正在准备删除" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparing to delete"
           }
         }
       }
@@ -8154,6 +9240,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Loading image…"
+          }
+        }
+      }
+    },
+    "正在加载智能体目录…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Loading the agent directory…"
           }
         }
       }
@@ -8184,6 +9280,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Starting"
+          }
+        }
+      }
+    },
+    "正在处理认证…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Processing Authentication…"
+          }
+        }
+      }
+    },
+    "正在应用会话配置" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Applying session configuration"
           }
         }
       }
@@ -8248,6 +9364,26 @@
         }
       }
     },
+    "正在检查附加目录…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Checking additional directories…"
+          }
+        }
+      }
+    },
+    "正在检测本机程序…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Looking for local executables…"
+          }
+        }
+      }
+    },
     "正在清理进程" : {
       "localizations" : {
         "en" : {
@@ -8308,12 +9444,42 @@
         }
       }
     },
+    "正在登出…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Signing Out…"
+          }
+        }
+      }
+    },
+    "正在确认登出能力…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Checking Sign-Out Support…"
+          }
+        }
+      }
+    },
     "正在结束登录…" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Ending sign-in…"
+          }
+        }
+      }
+    },
+    "正在结束验证…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stopping verification…"
           }
         }
       }
@@ -8354,6 +9520,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Loading worktrees…"
+          }
+        }
+      }
+    },
+    "正在读取执行模式…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Loading execution modes…"
           }
         }
       }
@@ -8448,6 +9624,16 @@
         }
       }
     },
+    "正在连接…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connecting…"
+          }
+        }
+      }
+    },
     "正在连接智能体…" : {
       "localizations" : {
         "en" : {
@@ -8478,12 +9664,12 @@
         }
       }
     },
-    "此 Agent 未提供可选模型列表，或需先完成认证。" : {
+    "正在验证…" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Agent did not provide a selectable model list, or authentication is required first."
+            "value" : "Verifying…"
           }
         }
       }
@@ -8494,16 +9680,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "This Agent did not provide a selectable model list, or connection and authentication need to be checked."
-          }
-        }
-      }
-    },
-    "此 Agent 没有提供应用内登录方式。请使用 Agent 自带的登录入口。" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This agent does not offer in-app sign-in. Use the agent’s own sign-in flow."
           }
         }
       }
@@ -8528,6 +9704,16 @@
         }
       }
     },
+    "此值不符合字段要求。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This value does not meet the field requirements."
+          }
+        }
+      }
+    },
     "此工作目录没有可导入的会话。" : {
       "localizations" : {
         "en" : {
@@ -8548,12 +9734,42 @@
         }
       }
     },
+    "此智能体未提供执行模式。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This agent does not provide execution modes."
+          }
+        }
+      }
+    },
+    "此智能体未提供模型选择。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This agent does not offer model selection."
+          }
+        }
+      }
+    },
     "此磁盘不支持安全替换，原文件已保留。" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "This disk does not support safe replacement. The original file was kept."
+          }
+        }
+      }
+    },
+    "此筛选暂无模型。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No models in this filter."
           }
         }
       }
@@ -8584,6 +9800,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "No matching files"
+          }
+        }
+      }
+    },
+    "没有匹配的智能体。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No matching agents."
           }
         }
       }
@@ -8638,16 +9864,6 @@
         }
       }
     },
-    "没有找到匹配的 Agent。" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No matching Agents."
-          }
-        }
-      }
-    },
     "没有文本差异" : {
       "localizations" : {
         "en" : {
@@ -8689,31 +9905,12 @@
       }
     },
     "添加" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Add"
-          }
-        }
-      }
-    },
-    "添加 ACP 智能体" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Add ACP Agent"
-          }
-        }
-      }
-    },
-    "添加 ACP 智能体（如 Antigravity CLI）" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Add an ACP Agent (such as Antigravity CLI)"
           }
         }
       }
@@ -8734,16 +9931,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Add Tool Directories…"
-          }
-        }
-      }
-    },
-    "添加支持 ACP v1 的编程智能体" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Add a Coding Agent supporting ACP v1"
           }
         }
       }
@@ -8774,6 +9961,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Add Method"
+          }
+        }
+      }
+    },
+    "添加智能体" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add agent"
           }
         }
       }
@@ -8824,6 +10021,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Cleaning Up"
+          }
+        }
+      }
+    },
+    "清除" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear"
+          }
+        }
+      }
+    },
+    "清除%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear %@"
           }
         }
       }
@@ -8898,6 +10115,47 @@
         }
       }
     },
+    "版本 %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Version %@"
+          }
+        }
+      }
+    },
+    "版本未知" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Version unknown"
+          }
+        }
+      }
+    },
+    "状态未确认" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Status unconfirmed"
+          }
+        }
+      }
+    },
+    "独立探测会话 · %@" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Isolated probe session · %@"
+          }
+        }
+      }
+    },
     "环境变量" : {
       "localizations" : {
         "en" : {
@@ -8924,6 +10182,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Generation Method"
+          }
+        }
+      }
+    },
+    "用于新会话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Used for new sessions"
           }
         }
       }
@@ -9000,6 +10268,7 @@
       }
     },
     "登出" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -9009,12 +10278,32 @@
         }
       }
     },
-    "登录与登出" : {
+    "登出…" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Sign in and out"
+            "value" : "Sign Out…"
+          }
+        }
+      }
+    },
+    "登录 %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign In to %@"
+          }
+        }
+      }
+    },
+    "登录…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign In…"
           }
         }
       }
@@ -9035,6 +10324,46 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Directory Unavailable"
+          }
+        }
+      }
+    },
+    "目录刷新失败，显示上次加载的内容。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Refresh failed. Showing the last loaded directory."
+          }
+        }
+      }
+    },
+    "目录暂无智能体。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The directory contains no agents."
+          }
+        }
+      }
+    },
+    "目录未提供适用于当前平台的启动配置。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The directory provides no launch configuration for this platform."
+          }
+        }
+      }
+    },
+    "目录配置需要智能体自身的可执行文件。通用启动器可在手动添加中明确配置。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Directory setup requires the agent’s own executable. Use manual setup for a general-purpose launcher."
           }
         }
       }
@@ -9099,6 +10428,16 @@
         }
       }
     },
+    "确认启动智能体" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Confirm agent launch"
+          }
+        }
+      }
+    },
     "确认未送达" : {
       "localizations" : {
         "en" : {
@@ -9119,12 +10458,44 @@
         }
       }
     },
+    "确认附加工作目录" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Confirm Additional Working Directories"
+          }
+        }
+      }
+    },
     "磁盘上的文件已被外部（如 Agent）修改，当前保留了你的未保存编辑。" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "The file on disk was modified externally (for example, by an agent). Your unsaved edits are preserved."
+          }
+        }
+      }
+    },
+    "离线记录中有 %lld 张图片无法显示。" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld image is unavailable in offline history."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld images are unavailable in offline history."
+                }
+              }
+            }
           }
         }
       }
@@ -9155,16 +10526,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Remove %@"
-          }
-        }
-      }
-    },
-    "移除 Agent…" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Remove Agent…"
           }
         }
       }
@@ -9200,11 +10561,22 @@
       }
     },
     "移除后不会删除已有会话记录，但该会话将无法继续运行，除非重新添加同 ID 配置。" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Existing session records will not be deleted, but those sessions cannot be resumed unless an Agent with the same ID is re-added."
+          }
+        }
+      }
+    },
+    "移除智能体…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove agent…"
           }
         }
       }
@@ -9219,12 +10591,42 @@
         }
       }
     },
+    "稍后登录" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign In Later"
+          }
+        }
+      }
+    },
+    "空字符串" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Empty String"
+          }
+        }
+      }
+    },
     "空目录" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Empty Directory"
+          }
+        }
+      }
+    },
+    "空闲" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Idle"
           }
         }
       }
@@ -9255,6 +10657,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "From line %lld"
+          }
+        }
+      }
+    },
+    "等待 Agent 确认删除" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Waiting for the Agent to confirm deletion"
           }
         }
       }
@@ -9319,6 +10731,16 @@
         }
       }
     },
+    "等待操作" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Waiting for action"
+          }
+        }
+      }
+    },
     "等待操作详情" : {
       "localizations" : {
         "en" : {
@@ -9329,7 +10751,18 @@
         }
       }
     },
+    "等待登录完成…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Waiting for Sign-In…"
+          }
+        }
+      }
+    },
     "管理" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -9638,12 +11071,32 @@
         }
       }
     },
+    "缺少运行环境：%@。安装后请重新检测，或添加工具搜索目录。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Missing runtime: %@. Install it and check again, or add a tool search directory."
+          }
+        }
+      }
+    },
     "聚焦任务输入" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Focus Task Input"
+          }
+        }
+      }
+    },
+    "能力与诊断" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Capabilities and diagnostics"
           }
         }
       }
@@ -9708,6 +11161,16 @@
         }
       }
     },
+    "表单回复过长，无法提交。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The form response is too long to submit."
+          }
+        }
+      }
+    },
     "覆盖保存" : {
       "localizations" : {
         "en" : {
@@ -9748,42 +11211,12 @@
         }
       }
     },
-    "认证操作已取消。" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Authentication operation cancelled."
-          }
-        }
-      }
-    },
-    "认证操作已完成。" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Authentication operation completed."
-          }
-        }
-      }
-    },
     "认证状态" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Authentication"
-          }
-        }
-      }
-    },
-    "设为新会话默认 Agent" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Set as Default Agent for New Sessions"
           }
         }
       }
@@ -9818,6 +11251,16 @@
         }
       }
     },
+    "该启动配置已经添加。请更改可执行文件、参数或工具目录。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This launch configuration already exists. Change the executable, arguments, or tool directories."
+          }
+        }
+      }
+    },
     "语言设置已保存，重新启动 Zivvi 后生效。" : {
       "localizations" : {
         "en" : {
@@ -9838,6 +11281,16 @@
         }
       }
     },
+    "请使用智能体自身的登录入口，完成后返回重新检查。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign in using the agent’s own sign-in flow, then return to check again."
+          }
+        }
+      }
+    },
     "请先在智能体设置中登录，再重新读取历史。" : {
       "localizations" : {
         "en" : {
@@ -9848,12 +11301,42 @@
         }
       }
     },
+    "请先更换默认模型" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Change the default model first"
+          }
+        }
+      }
+    },
     "请先选择模型。" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Select a model first."
+          }
+        }
+      }
+    },
+    "请填写此字段。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fill in this field."
+          }
+        }
+      }
+    },
+    "请核对域名。此链接的域名可能容易混淆。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Check the domain. It may be easy to mistake for another domain."
           }
         }
       }
@@ -9958,12 +11441,23 @@
         }
       }
     },
-    "请选择 Agent 的本地可执行文件。" : {
+    "请选择智能体的本地可执行文件。" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Select the Agent’s local executable."
+            "value" : "Select the agent’s local executable."
+          }
+        }
+      }
+    },
+    "请闭合参数引号，并检查末尾的转义符。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Close any open quotes and check for a trailing escape."
           }
         }
       }
@@ -10020,12 +11514,42 @@
         }
       }
     },
+    "读取 ACP 执行模式" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Load ACP execution modes"
+          }
+        }
+      }
+    },
+    "读取于 %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Read on %@"
+          }
+        }
+      }
+    },
     "读取失败" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Could Not Load"
+          }
+        }
+      }
+    },
+    "读取推理强度" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Load Reasoning Levels"
           }
         }
       }
@@ -10046,6 +11570,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Failed to read file."
+          }
+        }
+      }
+    },
+    "读取模型" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Read models"
+          }
+        }
+      }
+    },
+    "读取模型会启动智能体并创建一次探测会话。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reading models launches the agent and creates a probe session."
           }
         }
       }
@@ -10081,6 +11625,16 @@
         }
       }
     },
+    "费用 %@ %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cost %1$@ %2$@"
+          }
+        }
+      }
+    },
     "超大" : {
       "localizations" : {
         "en" : {
@@ -10092,11 +11646,22 @@
       }
     },
     "跟随 Agent 默认" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Follow Agent Default"
+          }
+        }
+      }
+    },
+    "跟随智能体默认" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use agent default"
           }
         }
       }
@@ -10251,16 +11816,6 @@
         }
       }
     },
-    "运行时连接" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Runtime Connection"
-          }
-        }
-      }
-    },
     "运行时默认" : {
       "localizations" : {
         "en" : {
@@ -10272,6 +11827,7 @@
       }
     },
     "运行环境" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -10281,12 +11837,12 @@
         }
       }
     },
-    "运行环境、环境变量与管理" : {
+    "运行端名称：%@" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Runtime, environment variables, and management"
+            "value" : "Server name: %@"
           }
         }
       }
@@ -10297,6 +11853,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Run terminal commands"
+          }
+        }
+      }
+    },
+    "运行配置" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Launch configuration"
           }
         }
       }
@@ -10341,6 +11908,16 @@
         }
       }
     },
+    "返回会话列表" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Back to Session List"
+          }
+        }
+      }
+    },
     "返回工作台" : {
       "localizations" : {
         "en" : {
@@ -10357,6 +11934,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Return to Active Session"
+          }
+        }
+      }
+    },
+    "这些权限只约束 Zivvi 提供的能力。智能体仍可按当前 macOS 用户权限访问系统。终端命令也以当前用户权限运行，工作目录只决定启动位置。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "These permissions apply to services provided by Zivvi. The agent and terminal commands can still access the system with your macOS account permissions. The working directory only sets the starting location."
           }
         }
       }
@@ -10411,6 +11998,16 @@
         }
       }
     },
+    "连接" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connection"
+          }
+        }
+      }
+    },
     "连接中" : {
       "localizations" : {
         "en" : {
@@ -10451,6 +12048,16 @@
         }
       }
     },
+    "连接正常" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connection Verified"
+          }
+        }
+      }
+    },
     "连接状态" : {
       "localizations" : {
         "en" : {
@@ -10461,22 +12068,22 @@
         }
       }
     },
-    "连接该 ACP Agent 后将显示其支持的原生执行模式。" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Native execution modes advertised by this ACP Agent will appear after connecting."
-          }
-        }
-      }
-    },
     "追加参数" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Additional arguments"
+          }
+        }
+      }
+    },
+    "退出 %@ 登录？" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign Out of %@?"
           }
         }
       }
@@ -10497,6 +12104,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Quitting will stop tasks. Your drafts will be kept."
+          }
+        }
+      }
+    },
+    "退出登录" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign Out"
+          }
+        }
+      }
+    },
+    "退出登录可能影响该智能体的现有会话及使用同一登录凭据的其他配置。历史记录将保留。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Signing out may affect existing sessions for this agent and other configurations that share its credentials. Session history will be kept."
           }
         }
       }
@@ -10531,26 +12158,6 @@
         }
       }
     },
-    "选择一个会话" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Select a Session"
-          }
-        }
-      }
-    },
-    "选择一个项目" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Choose a Project"
-          }
-        }
-      }
-    },
     "选择工具搜索目录" : {
       "localizations" : {
         "en" : {
@@ -10577,6 +12184,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Choose a Project for the New Session"
+          }
+        }
+      }
+    },
+    "选择本地可执行文件" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose local executable"
           }
         }
       }
@@ -10671,12 +12288,53 @@
         }
       }
     },
+    "配置" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configuration"
+          }
+        }
+      }
+    },
     "配置已变更，请重新检查。" : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Configuration changed. Check again."
+          }
+        }
+      }
+    },
+    "配置已变更，请重新读取模型。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The configuration changed. Read models again."
+          }
+        }
+      }
+    },
+    "配置已添加，启用状态未保存。请重试启用。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The configuration was added. The enabled state could not be saved. Try enabling the agent again."
+          }
+        }
+      }
+    },
+    "配置有误" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invalid Configuration"
           }
         }
       }
@@ -10741,12 +12399,32 @@
         }
       }
     },
+    "重新检测" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Check again"
+          }
+        }
+      }
+    },
     "重新读取" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Reload"
+          }
+        }
+      }
+    },
+    "重新读取模型" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Read models again"
           }
         }
       }
@@ -10871,6 +12549,16 @@
         }
       }
     },
+    "隐藏模型" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hide model"
+          }
+        }
+      }
+    },
     "隐藏编辑区" : {
       "localizations" : {
         "en" : {
@@ -10911,6 +12599,26 @@
         }
       }
     },
+    "需要登录 %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign In to %@"
+          }
+        }
+      }
+    },
+    "需要登录智能体。可现在登录，也可以稍后再登录。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This agent requires sign-in. You can sign in now or later."
+          }
+        }
+      }
+    },
     "需要认证" : {
       "localizations" : {
         "en" : {
@@ -10931,6 +12639,16 @@
         }
       }
     },
+    "音频" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio"
+          }
+        }
+      }
+    },
     "项目" : {
       "localizations" : {
         "en" : {
@@ -10947,6 +12665,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Project %@"
+          }
+        }
+      }
+    },
+    "项目「%@」的目录不可用。请重新定位项目后重试。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The folder for “%@” is unavailable. Relocate the project and try again."
           }
         }
       }
@@ -11041,6 +12769,17 @@
         }
       }
     },
+    "验证将启动 %@ 并进行 ACP 握手。" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verification will launch %@ and perform an ACP handshake."
+          }
+        }
+      }
+    },
     "高" : {
       "comment" : "High reasoning effort",
       "localizations" : {
@@ -11052,12 +12791,12 @@
         }
       }
     },
-    "高级设置" : {
+    "高级配置" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Advanced Settings"
+            "value" : "Advanced configuration"
           }
         }
       }
@@ -11068,6 +12807,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Default"
+          }
+        }
+      }
+    },
+    "默认智能体" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Default Agent"
           }
         }
       }

@@ -1005,8 +1005,13 @@ final class Workbench20Tests: XCTestCase {
         XCTAssertEqual(presentation.category, .quotaExceeded)
         XCTAssertEqual(presentation.resetHint, "Resets in 2h25m10s")
 
-        let authFailure = RuntimeFailure(.authentication, "401 Unauthorized")
+        let authFailure = RuntimeFailure(.authentication, "Authentication required", rawDetail: "HTTP 429: model quota exceeded")
         XCTAssertEqual(ExecutionErrorPresentation(failure: authFailure).category, .authentication)
+
+        let providerFailure = RuntimeFailure(.connection, "Request failed", rawDetail: "HTTP 401 Unauthorized. Request echo: input too long.")
+        let providerPresentation = ExecutionErrorPresentation(failure: providerFailure)
+        XCTAssertEqual(providerPresentation.category, .connectionLost)
+        XCTAssertEqual(providerPresentation.rawDetail, providerFailure.rawDetail)
 
         let contextFailure = RuntimeFailure(.model, "context length exceeded for model")
         XCTAssertEqual(ExecutionErrorPresentation(failure: contextFailure).category, .contextExceeded)

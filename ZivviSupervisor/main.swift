@@ -32,6 +32,15 @@ let terminal = args[4] == "--terminal" || terminalLogin
 let statusURL = URL(fileURLWithPath: args[1]), token = args[2]
 guard let ownerPID = Int32(args[3]), ownerPID > 1 else { exit(64) }
 zv_install_signal_handlers()
+if args[4] == "--terminal" {
+    // The parent passed an already-authorized directory descriptor.
+    guard fchdir(STDIN_FILENO) == 0 else { exit(70) }
+    let input = open("/dev/null", O_RDONLY | O_CLOEXEC)
+    guard input >= 0 else { exit(70) }
+    let redirected = dup2(input, STDIN_FILENO)
+    close(input)
+    guard redirected >= 0 else { exit(70) }
+}
 let owner = ProcessIdentity.read(ownerPID)
 var environment = ProcessInfo.processInfo.environment
 environment["ZIVVI_EXECUTION_TOKEN"] = token

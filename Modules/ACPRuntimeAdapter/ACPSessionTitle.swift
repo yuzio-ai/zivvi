@@ -21,7 +21,7 @@ extension ACPRuntime {
         let result: ACPTitleGenerationResult? = try await withTitleProvider(configuration) { executable, environment, directory, info, metadata in
             if let model {
                 let available = metadata.availableRuntimeModels(defaultProvider: info.name)
-                guard available.contains(where: { $0.id == model.id }) else { return .finished(nil) }
+                guard available.contains(where: { $0.identity == model.identity }) else { return .finished(nil) }
             }
             guard let modelID = model?.modelID ?? metadata.currentModelID(), !modelID.hasPrefix("-"),
                   !modelID.utf8.contains(0) else { return .finished(nil) }
@@ -50,6 +50,7 @@ extension ACPRuntime {
             environment["CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"] = "1"
             environment["CLAUDE_CODE_NO_MODEL_FALLBACK"] = "1"
             guard let executable = titleExecutable(for: configuration.executable, environment: environment) else { return nil as Value? }
+            try configuration.validateExecutableApproval()
             let client = try JSONRPCProcess(executable: configuration.executable.path, arguments: configuration.arguments,
                                             cwd: directory, environment: environment, supervised: true, supervisionRoot: directory)
             let initialized: Record
@@ -75,6 +76,7 @@ extension ACPRuntime {
                         "settings": titleSettings(environment: environment)
                     ]]
                 ]), timeout: 12)
+                guard session["sessionId"] is String else { throw ACPConnection.invalidSuccessReceipt }
                 try client.close(timeout: 2)
             } catch {
                 client.crash()

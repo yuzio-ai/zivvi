@@ -3,7 +3,7 @@ import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Handles composer shortcuts before the field editor treats Return as a commit or pastes an image as text.
+/// Handles composer shortcuts and tracks live text in the field editor, including IME composition.
 struct ComposerInputEvents: NSViewRepresentable {
     let isFocused: FocusState<Bool>.Binding
     let canPasteAttachment: Bool
@@ -11,10 +11,21 @@ struct ComposerInputEvents: NSViewRepresentable {
     let shortcut: ComposerSendShortcut
     let onPaste: (PastedAttachment.Result) -> Void
     let onSend: () -> Void
+    let onEditorTextPresenceChange: (Bool) -> Void
+    var onSlashContextChange: ((ComposerSlashContext?) -> Void)? = nil
+    var onSlashKey: ((UInt16, NSTextView) -> Bool)? = nil
 
     func makeNSView(context: Context) -> MonitorView { MonitorView() }
 
     func updateNSView(_ view: MonitorView, context: Context) {
+        view.onEditorTextPresenceChange = { hasText in
+            guard isFocused.wrappedValue else { return }
+            onEditorTextPresenceChange(hasText)
+        }
+        view.onSlashContextChange = { context in
+            guard isFocused.wrappedValue else { return }
+            onSlashContextChange?(context)
+        }
         view.handleKey = { event, window in
             guard isFocused.wrappedValue else { return false }
             let modifiers = event.modifierFlags.intersection([.command, .option, .shift, .control])
@@ -26,6 +37,8 @@ struct ComposerInputEvents: NSViewRepresentable {
                 return true
             }
             guard let editor = window.firstResponder as? NSTextView else { return false }
+            if modifiers.isEmpty, editor.isEditable, !editor.hasMarkedText(),
+               onSlashKey?(event.keyCode, editor) == true { return true }
             return Self.handleReturn(event, modifiers: modifiers, editor: editor, shortcut: shortcut,
                                      canSend: canSend, onSend: onSend)
         }
@@ -46,9 +59,13 @@ struct ComposerInputEvents: NSViewRepresentable {
 
     final class MonitorView: NSView {
         var handleKey: ((NSEvent, NSWindow) -> Bool)?
+        var onEditorTextPresenceChange: ((Bool) -> Void)?
+        var onSlashContextChange: ((ComposerSlashContext?) -> Void)?
         private var monitor: Any?
 
         override func viewWillMove(toWindow newWindow: NSWindow?) {
+            NotificationCenter.default.removeObserver(self, name: NSTextStorage.didProcessEditingNotification, object: nil)
+            NotificationCenter.default.removeObserver(self, name: NSTextView.didChangeSelectionNotification, object: nil)
             if let monitor {
                 NSEvent.removeMonitor(monitor)
                 self.monitor = nil
@@ -59,6 +76,10 @@ struct ComposerInputEvents: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard window != nil else { return }
+            NotificationCenter.default.addObserver(self, selector: #selector(handleTextStorageEdit(_:)),
+                                                   name: NSTextStorage.didProcessEditingNotification, object: nil)
+            NotificationCenter.default.addObserver(self, selector: #selector(handleSelectionChange(_:)),
+                                                   name: NSTextView.didChangeSelectionNotification, object: nil)
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 let consumed = MainActor.assumeIsolated {
                     guard let self, let window = self.window, event.window === window,
@@ -67,6 +88,45 @@ struct ComposerInputEvents: NSViewRepresentable {
                 }
                 return consumed ? nil : event
             }
+        }
+
+        @objc private nonisolated func handleTextStorageEdit(_ notification: Notification) {
+            // Other text storage can be edited off the main thread.
+            guard Thread.isMainThread, let storageID = Self.characterEditedStorageID(notification) else { return }
+            MainActor.assumeIsolated {
+                guard let editor = window?.firstResponder as? NSTextView,
+                      editor.textStorage.map(ObjectIdentifier.init) == storageID else { return }
+                // AppKit can also edit the storage during a SwiftUI view update.
+                Task { @MainActor [weak self, weak editor] in
+                    guard let self, let editor, self.window?.firstResponder === editor else { return }
+                    self.onEditorTextPresenceChange?(!editor.string.isEmpty)
+                    self.publishSlashContext(editor)
+                }
+            }
+        }
+
+        @objc private nonisolated func handleSelectionChange(_ notification: Notification) {
+            guard Thread.isMainThread, let source = notification.object as? NSTextView else { return }
+            let sourceID = ObjectIdentifier(source)
+            MainActor.assumeIsolated {
+                guard let editor = window?.firstResponder as? NSTextView, sourceID == ObjectIdentifier(editor)
+                else { return }
+                Task { @MainActor [weak self, weak editor] in
+                    guard let self, let editor, self.window?.firstResponder === editor else { return }
+                    self.publishSlashContext(editor)
+                }
+            }
+        }
+
+        private func publishSlashContext(_ editor: NSTextView) {
+            let context = editor.hasMarkedText() ? nil : ComposerSlashContext(text: editor.string, selection: editor.selectedRange())
+            onSlashContextChange?(context)
+        }
+
+        nonisolated static func characterEditedStorageID(_ notification: Notification) -> ObjectIdentifier? {
+            guard let storage = notification.object as? NSTextStorage,
+                  storage.editedMask.contains(.editedCharacters) else { return nil }
+            return ObjectIdentifier(storage)
         }
     }
 }

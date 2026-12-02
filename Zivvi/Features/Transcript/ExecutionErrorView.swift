@@ -25,36 +25,36 @@ struct ExecutionErrorPresentation: Equatable {
 
     init(failure: RuntimeFailure) {
         let raw = failure.rawDetail ?? failure.detail
-        let lower = (raw + " " + failure.detail).lowercased()
-        let parsedReset = failure.resetHint ?? Self.extractResetHint(from: raw)
-        self.resetHint = parsedReset
+        let detail = failure.detail.lowercased()
+        let modelDetail = (raw + " " + failure.detail).lowercased()
         self.rawDetail = raw
 
-        if lower.contains("quota") || lower.contains("usage limit") || lower.contains("额度") {
-            self.category = .quotaExceeded
-            self.title = String(localized: "模型额度已耗尽")
-            self.message = String(localized: "当前账号的使用额度已达到上限。")
-        } else if lower.contains("429") || lower.contains("rate limit") || lower.contains("限流") {
-            self.category = .rateLimited
-            self.title = String(localized: "请求频率受限")
-            self.message = String(localized: "模型服务暂时限流，请稍后再试或切换其他模型。")
-        } else if failure.kind == .authentication || lower.contains("401") || lower.contains("unauthorized") || lower.contains("认证") {
+        if failure.kind == .authentication {
             self.category = .authentication
             self.title = String(localized: "认证失败")
             self.message = String(localized: "当前 Agent 或模型账号需要重新认证。")
-        } else if lower.contains("context length") || lower.contains("too long") || lower.contains("too large") || lower.contains("超出运行时的输入限制") {
+        } else if failure.kind == .model && (modelDetail.contains("quota") || modelDetail.contains("usage limit") || modelDetail.contains("额度")) {
+            self.category = .quotaExceeded
+            self.title = String(localized: "模型额度已耗尽")
+            self.message = String(localized: "当前账号的使用额度已达到上限。")
+        } else if failure.kind == .model && (modelDetail.contains("429") || modelDetail.contains("rate limit") || modelDetail.contains("限流")) {
+            self.category = .rateLimited
+            self.title = String(localized: "请求频率受限")
+            self.message = String(localized: "模型服务暂时限流，请稍后再试或切换其他模型。")
+        } else if failure.kind == .model && (modelDetail.contains("context length") || modelDetail.contains("too long") ||
+                   modelDetail.contains("too large") || modelDetail.contains("超出运行时的输入限制")) {
             self.category = .contextExceeded
             self.title = String(localized: "上下文超出限制")
             self.message = String(localized: "当前请求或历史上下文超出模型窗口上限，请精简输入或切换更大上下文模型。")
-        } else if failure.kind == .connection || failure.kind == .supervision || lower.contains("disconnected") || lower.contains("连接") {
-            self.category = .connectionLost
-            self.title = String(localized: "连接已中断")
-            self.message = failure.detail
         } else if failure.kind == .model {
             self.category = .modelUnavailable
             self.title = String(localized: "模型服务不可用")
             self.message = failure.detail
-        } else if lower.contains("permission") || lower.contains("权限") {
+        } else if failure.kind == .connection || failure.kind == .supervision || detail.contains("disconnected") || detail.contains("连接") {
+            self.category = .connectionLost
+            self.title = String(localized: "连接已中断")
+            self.message = failure.detail
+        } else if detail.contains("permission") || detail.contains("权限") {
             self.category = .permissionDenied
             self.title = String(localized: "操作权限不足")
             self.message = failure.detail
@@ -63,6 +63,10 @@ struct ExecutionErrorPresentation: Equatable {
             self.title = String(localized: "执行失败")
             self.message = failure.detail
         }
+
+        let category = self.category
+        let showsResetHint = category == .quotaExceeded || category == .rateLimited
+        self.resetHint = failure.resetHint ?? (showsResetHint ? Self.extractResetHint(from: raw) : nil)
     }
 
     /// Extracts human-readable reset duration hints like "Resets in 2h25m10s" if present in provider response.

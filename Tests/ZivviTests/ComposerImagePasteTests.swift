@@ -1,8 +1,48 @@
 import AppKit
+import Combine
 import XCTest
 @testable import Zivvi
 
 final class ComposerImagePasteTests: XCTestCase {
+    @MainActor func testComposerTracksLiveTextDuringCompositionAndAfterClearing() {
+        for usesTextKit2 in [false, true] {
+            let editor = NSTextView(usingTextLayoutManager: usesTextKit2)
+            let otherEditor = NSTextView(frame: .zero)
+            var textPresence: [Bool] = []
+            let observation = NotificationCenter.default.publisher(for: NSTextStorage.didProcessEditingNotification)
+                .sink { notification in
+                    guard let storageID = ComposerInputEvents.MonitorView.characterEditedStorageID(notification),
+                          editor.textStorage.map(ObjectIdentifier.init) == storageID else { return }
+                    textPresence.append(!editor.string.isEmpty)
+                }
+            defer { observation.cancel() }
+
+            otherEditor.string = "unrelated"
+            XCTAssertTrue(textPresence.isEmpty)
+
+            let currentSelection = NSRange(location: NSNotFound, length: 0)
+            editor.setMarkedText("wei", selectedRange: NSRange(location: 3, length: 0),
+                                 replacementRange: currentSelection)
+            XCTAssertTrue(editor.hasMarkedText())
+            XCTAssertEqual(textPresence.last, true)
+
+            editor.setMarkedText("", selectedRange: NSRange(location: 0, length: 0),
+                                 replacementRange: currentSelection)
+            XCTAssertFalse(editor.hasMarkedText())
+            XCTAssertEqual(textPresence.last, false)
+
+            editor.setMarkedText("wei", selectedRange: NSRange(location: 3, length: 0),
+                                 replacementRange: currentSelection)
+            editor.insertText("为", replacementRange: currentSelection)
+            XCTAssertFalse(editor.hasMarkedText())
+            XCTAssertEqual(editor.string, "为")
+            XCTAssertEqual(textPresence.last, true)
+
+            editor.string = ""
+            XCTAssertEqual(textPresence.last, false)
+        }
+    }
+
     @MainActor func testComposerReturnMappingPreservesExplicitSendAndNewline() throws {
         let editor = NSTextView(frame: .zero)
         var sent = 0
@@ -86,10 +126,11 @@ final class ComposerImagePasteTests: XCTestCase {
 
     @MainActor func testImagePastePrefersPNGAndCreatesDistinctAttachments() throws {
         let pasteboard = NSPasteboard.withUniqueName()
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let support = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let directory = AppSettings.defaultPastedImagesDirectory(stateDirectory: nil, applicationSupport: support)
         defer {
             pasteboard.releaseGlobally()
-            try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: support)
         }
         let bitmap = try makeBitmap()
         let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
@@ -100,6 +141,7 @@ final class ComposerImagePasteTests: XCTestCase {
         let first = try image.save(in: directory)
         let second = try image.save(in: directory)
         XCTAssertNotEqual(first, second)
+        XCTAssertEqual(first.deletingLastPathComponent(), support.appendingPathComponent("Zivvi/Pasted Images", isDirectory: true))
         XCTAssertEqual(first.pathExtension, "png")
         XCTAssertEqual(try Data(contentsOf: first), png)
         XCTAssertEqual(try Data(contentsOf: second), png)
@@ -107,15 +149,17 @@ final class ComposerImagePasteTests: XCTestCase {
 
     @MainActor func testTIFFClipboardImageIsSavedAsReadablePNG() throws {
         let pasteboard = NSPasteboard.withUniqueName()
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let state = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let directory = AppSettings.defaultPastedImagesDirectory(stateDirectory: state, applicationSupport: state)
         defer {
             pasteboard.releaseGlobally()
-            try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: state)
         }
         pasteboard.setData(try makeBitmap().tiffRepresentation, forType: .tiff)
         let image = try XCTUnwrap(ClipboardImage.read(from: pasteboard))
 
         let file = try image.save(in: directory)
+        XCTAssertEqual(file.deletingLastPathComponent(), state.appendingPathComponent("Pasted Images", isDirectory: true))
         let bitmap = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: file)))
         XCTAssertEqual(file.pathExtension, "png")
         XCTAssertEqual(bitmap.pixelsWide, 2)

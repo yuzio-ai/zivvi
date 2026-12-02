@@ -47,10 +47,15 @@ struct WorkbenchView: View {
     @State private var providerConnectionRequest: ProviderConnectionRequest?
     @State private var lastArchivedSessionID: UUID?
     @State private var sessionManagementError: String?
+    @State private var remoteHistoryDeletionID: UUID?
     @State private var lastPresentedInteractionID: String?
     @State private var preparingToQuit = false
     @State private var sidebarFilter = SessionSidebarFilter()
     @State private var actionAfterSheet: (() -> Void)?
+    @State private var isOpeningProjectOrCreatingSession = false
+    @State private var workspaceHomeCreationFailed = false
+    @State private var newSessionFocus: (id: UUID, canFocus: () -> Bool)?
+    @State private var sidebarSearchFocusRequested = false
     @State private var gitStore: GitStatusStore
     @State private var navigatorModel: ProjectNavigatorModel
     @State private var tabsModel: WorkbenchTabsModel
@@ -128,6 +133,7 @@ struct WorkbenchView: View {
                 }
             }
             .onChange(of: workspace.state.selectedSessionID, initial: true) { _, id in
+                if let newSessionFocus, newSessionFocus.id != id { self.newSessionFocus = nil }
                 tabsModel.syncActiveConversation(id)
                 if let id, let path = workspace.workingDirectory(for: id) {
                     gitStore.refresh(directory: path)
@@ -136,6 +142,9 @@ struct WorkbenchView: View {
             .onChange(of: workspace.state.sessions.map(\.id)) { _, _ in
                 let activeIDs = Set(workspace.state.sessions.filter { $0.archivedAt == nil }.map(\.id))
                 tabsModel.pruneConversations(validIDs: activeIDs)
+            }
+            .onChange(of: showsWorkspaceHome) { _, showsHome in
+                if !showsHome { workspaceHomeCreationFailed = false }
             }
             .onChange(of: projectFiles.isOpen) { _, open in
                 syncProjectFilesOpenState(open)
@@ -211,15 +220,21 @@ struct WorkbenchView: View {
         Group {
             switch value {
             case .interaction(let request, let controller, let title, let projectDirectory):
-                InteractionView(request: request, controller: controller, sessionTitle: title, availableSize: workbenchSize,
+                let childTitle = request.subagentID.map { id in
+                    controller.subagents.first { $0.id == Data(id.utf8) }?.title ?? id
+                }
+                InteractionView(request: request, controller: controller, sessionTitle: childTitle ?? title, availableSize: workbenchSize,
                                 projectDirectory: projectDirectory)
                     .id(request.id)
             case .toolFailures(let failures):
                 ToolFailureDetailsSheet(failures: failures, close: { modal = nil })
             case .taskPlan(let controller):
-                TaskPlanDetailsSheet(controller: controller, close: { modal = nil })
-            case .chooseSessionProject:
-                projectSelectionSheet
+                TaskPlanDetailsSheet(controller: controller,
+                                     canOpenFile: { !filesAreBlocked && projectLocation(for: $0) != nil },
+                                     openFile: { openTranscriptFile($0, projectOnly: true) },
+                                     close: { modal = nil })
+            case .chooseSessionProject(let fromWorkspaceHome):
+                projectSelectionSheet(fromWorkspaceHome: fromWorkspaceHome)
             case .importACPHistory(let projectID, let directory):
                 ACPHistoryImportView(workspace: workspace, settings: settings, projectID: projectID, directory: directory) {
                     sidebarFilter.reveal(in: projectID)
@@ -232,9 +247,32 @@ struct WorkbenchView: View {
                     actionAfterSheet = action
                     modal = nil
                 }
-            case .settings(let section):
+            case .deleteACPHistory(let id, let target, let revision, let title):
+                ACPRemoteHistoryDeletionSheet(title: title) { interaction in
+                    guard !preparingToQuit, remoteHistoryDeletionID == nil, modal?.id == id.uuidString else {
+                        throw CancellationError()
+                    }
+                    remoteHistoryDeletionID = id
+                    try await settings.withACPHistoryControl(agentID: target.agentID,
+                                                             directory: URL(fileURLWithPath: target.directory),
+                                                             revision: revision) { control in
+                        try await interaction.run(on: control) {
+                            try await workspace.deleteRemoteHistory(target, sharedConnectionID: await control.sharedConnectionID) { remoteID in
+                                try Task.checkCancellation()
+                                interaction.beginRemoteRequest()
+                                try await control.delete(sessionID: remoteID)
+                            }
+                        }
+                    }
+                } didFinish: { error in
+                    guard remoteHistoryDeletionID == id else { return }
+                    remoteHistoryDeletionID = nil
+                    if let error { sessionManagementError = error }
+                    if case .deleteACPHistory(let presentedID, _, _, _) = modal, presentedID == id { modal = nil }
+                }
+            case .settings(let section, let preferredProjectID):
                 SettingsPanel(workspace: workspace, settings: settings, initialSection: section,
-                              preferredProjectID: sidebarFilter.projectID ?? workspace.selectedProject?.id,
+                              preferredProjectID: preferredProjectID ?? sidebarFilter.projectID ?? workspace.selectedProject?.id,
                               availableSize: workbenchSize, providerConnectionRequest: $providerConnectionRequest,
                               projectDeleted: { id in
                                   if sidebarFilter.projectID == id { sidebarFilter.projectID = nil }
@@ -283,7 +321,7 @@ struct WorkbenchView: View {
                     isLightboxPresented: imagePreview != nil,
                     onSelectSession: { selectSessionInTabs($0) },
                     onCloseSession: { closeConversationTab($0) },
-                    onNewSession: requestNewSession,
+                    onNewSession: { requestNewSession() },
                     onManageSession: requestSessionManagement,
                     onJumpToGit: { jumpProjectToGit($0) },
                     onToggleEditor: { toggleEditorArea() },
@@ -331,6 +369,7 @@ struct WorkbenchView: View {
         SessionSidebar(
             workspace: workspace,
             filter: $sidebarFilter,
+            searchFocusRequested: $sidebarSearchFocusRequested,
             navigator: navigatorModel,
             gitStore: gitStore,
             openProject: openProject,
@@ -400,8 +439,9 @@ struct WorkbenchView: View {
         .background(ZivviTheme.pageBackground)
         .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { detailWidth = $0 }
         .onChange(of: detailWidth) { _, width in
-            // Auto-collapse sidebar first when space gets tight with Editor Area open (confirmed A4).
-            if tabsModel.isEditorVisible && width > 0 && width < Self.minimumConversationWidth + Self.minimumEditorWidth + 1,
+            // Give active editor content priority when the detail columns do not fit.
+            if tabsModel.isEditorVisible && tabsModel.activeEditorTab != nil &&
+                width > 0 && width < Self.minimumConversationWidth + Self.minimumEditorWidth + 1,
                sidebarVisibility != .detailOnly {
                 sidebarVisibility = .detailOnly
             }
@@ -505,11 +545,11 @@ struct WorkbenchView: View {
         tabsModel.openCommit(project: project, commit: commit)
     }
 
-    private func openToolDiffInEditor(_ item: TranscriptItem) {
+    private func openToolDiffInEditor(_ item: TranscriptItem, filePath: String?) {
         guard let sessionID = workspace.viewed?.id else { return }
         let projectName = workspace.selectedProject?.displayName
         tabsModel.openToolDiff(item, sessionID: sessionID, projectName: projectName,
-                               title: String(localized: "历史工具变更")) { [weak workspace] in
+                               title: String(localized: "历史工具变更"), filePath: filePath) { [weak workspace] in
             workspace?.transcriptToolSummary(for: item, in: sessionID)
         }
     }
@@ -558,6 +598,46 @@ struct WorkbenchView: View {
     private func sessionColumn(excludedTrailingWidth: CGFloat) -> some View {
         VStack(spacing: 0) {
             backgroundRuns
+            conversationContent(excludedTrailingWidth: excludedTrailingWidth)
+            if let message = workspace.storageError {
+                HStack {
+                    LightningIconView(.exclamationmarkCircle, size: 14)
+                    Text(message)
+                    if workspace.initialized { Button("重试保存") { Task { _ = await workspace.flush() } } }
+                }
+                .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
+                .zivviFont(.caption).padding(12)
+                .flatSurface(ZivviTheme.mutedSurface, radius: 10)
+            }
+            if let error = workspace.error {
+                FeedbackBanner(text: error, warning: true)
+            }
+            if showsWorkspaceHome && workspaceHomeCreationFailed {
+                FeedbackBanner(text: String(localized: "无法新建会话。请重试。"), warning: true)
+            }
+            if let notice = workspace.notice { FeedbackBanner(text: notice, warning: false) }
+            if let sessionManagementError { FeedbackBanner(text: sessionManagementError, warning: true) }
+            if let id = lastArchivedSessionID, workspace.state.sessions.contains(where: { $0.id == id && $0.archivedAt != nil }) {
+                SessionArchivedBanner(undoDisabled: workspace.isOperating(on: id) || workspace.storageError != nil,
+                                      undo: { undoArchive(id) }, dismiss: { lastArchivedSessionID = nil })
+            }
+        }
+    }
+
+    private var showsWorkspaceHome: Bool {
+        workspace.initialized && workspace.storageError == nil &&
+            workspace.state.selectedSessionID == nil && workspace.viewed == nil &&
+            !(showsEditorArea && tabsModel.activeEditorTab != nil)
+    }
+
+    private var hasSearchableSessions: Bool {
+        let projectIDs = Set(workspace.state.projects.map(\.id))
+        return workspace.state.sessions.contains { $0.archivedAt == nil && projectIDs.contains($0.projectID) }
+    }
+
+    private func conversationContent(excludedTrailingWidth: CGFloat) -> some View {
+        let showsHome = showsWorkspaceHome
+        return ZStack {
             if let viewed = workspace.viewed {
                 SessionDetail(workspace: workspace, settings: settings, presentation: viewed,
                               windowScrollState: readingPositions.state(for: viewed.id),
@@ -572,42 +652,29 @@ struct WorkbenchView: View {
                               onOpenHandoffFile: { await openHandoffFile($0, from: $1, for: viewed.id) },
                               onPreviewImage: presentImagePreview)
                     .id(viewed.id)
-            } else if !workspace.state.projects.isEmpty {
-                FlatEmptyState("选择一个会话", systemImage: "bubble.left",
-                               description: Text("从侧栏选择会话，或新建会话。")) {
-                    Button("新建会话", action: requestNewSession)
-                        .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
-                        .disabled(!workspace.canManageProjects)
-                }
-            } else {
-                FlatEmptyState("选择一个项目", systemImage: "folder",
-                               description: Text("打开本地项目后，可创建会话或只读浏览历史。")) {
-                    Button(action: openProject) {
-                        LightningLabel("打开项目…", icon: .folderBadgePlus, size: 14)
-                            .zivviFont(.callout)
+                    .task(id: newSessionFocus?.id) {
+                        guard let focus = newSessionFocus, focus.id == viewed.id else { return }
+                        newSessionFocus = nil
+                        if workbenchCanPresentInteraction, focus.canFocus(), !filesAreBlocked,
+                           workspace.viewed?.id == viewed.id, workspace.storageError == nil,
+                           !viewed.loading, viewed.loadError == nil {
+                            workspace.focusInput()
+                        }
                     }
-                        .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
-                        .disabled(!workspace.canManageProjects)
-                }
-            }
-            if let message = workspace.storageError {
-                HStack {
-                    LightningIconView(.exclamationmarkCircle, size: 14)
-                    Text(message)
-                    if workspace.initialized { Button("重试保存") { Task { _ = await workspace.flush() } } }
-                }
-                .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
-                .zivviFont(.caption).padding(12)
-                .flatSurface(ZivviTheme.mutedSurface, radius: 10)
-            }
-            if let error = workspace.error { FeedbackBanner(text: error, warning: true) }
-            if let notice = workspace.notice { FeedbackBanner(text: notice, warning: false) }
-            if let sessionManagementError { FeedbackBanner(text: sessionManagementError, warning: true) }
-            if let id = lastArchivedSessionID, workspace.state.sessions.contains(where: { $0.id == id && $0.archivedAt != nil }) {
-                SessionArchivedBanner(undoDisabled: workspace.isOperating(on: id) || workspace.storageError != nil,
-                                      undo: { undoArchive(id) }, dismiss: { lastArchivedSessionID = nil })
+                    .transition(.asymmetric(insertion: .opacity, removal: .identity))
+            } else if showsHome {
+                WorkspaceHomeView(hasProjects: !workspace.state.projects.isEmpty,
+                                  hasSearchableSessions: hasSearchableSessions,
+                                  projectActionsEnabled: canOpenProjectOrCreateSession,
+                                  newSession: { requestNewSession(fromWorkspaceHome: true) },
+                                  openProject: { if showsWorkspaceHome { openProject() } },
+                                  findSession: focusSidebarSearch)
+                    .transition(.identity)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // Remove the live session view before returning home. Its record may already be gone.
+        .animation(showsHome || reduceMotion ? nil : .easeInOut(duration: 0.22), value: showsHome)
     }
 
     private func presentImagePreview(_ selection: ImagePreviewSelection) {
@@ -622,11 +689,16 @@ struct WorkbenchView: View {
     }
 
     private func openTranscriptFile(_ rawURL: URL) {
+        openTranscriptFile(rawURL, projectOnly: false)
+    }
+
+    private func openTranscriptFile(_ rawURL: URL, projectOnly: Bool) {
         guard !filesAreBlocked else { return }
         let fileURL = TranscriptFileOpener.withoutFragment(rawURL)
         let line = TranscriptFileOpener.lineReference(in: rawURL)
         let fileOpen = settings.fileOpen
         let location = projectLocation(for: fileURL)
+        if projectOnly, location == nil { return }
         let sessionID = workspace.viewed?.id
         let visibility = projectFiles.visibilityRevision
         let isCurrent = tabsModel.beginLinkedFileOpen {
@@ -641,6 +713,7 @@ struct WorkbenchView: View {
                                                              line: line, isCurrent: isCurrent)
                 guard case .unavailable = outcome else { return }
             }
+            guard !projectOnly else { return }
             let request = TranscriptFileOpener.Request(url: fileURL, contextIsCurrent: isCurrent) {
                 await Task.detached { FileManager.default.fileExists(atPath: fileURL.path) }.value
             }
@@ -686,13 +759,31 @@ struct WorkbenchView: View {
     }
 
     private func presentTaskPlan(_ controller: SessionController) {
-        guard modal == nil, actionAfterSheet == nil, !preparingToQuit, !controller.plan.isEmpty else { return }
+        guard modal == nil, actionAfterSheet == nil, !preparingToQuit, controller.hasTaskPlans else { return }
         modal = .taskPlan(controller)
     }
 
+    private var canOpenProjectOrCreateSession: Bool {
+        !filesAreBlocked && !isOpeningProjectOrCreatingSession && workspace.canManageProjects
+    }
+
+    private func focusSidebarSearch() {
+        guard showsWorkspaceHome, !filesAreBlocked else { return }
+        workspaceHomeCreationFailed = false
+        sidebarVisibility = .all
+        sidebarSearchFocusRequested = true
+    }
+
     private func openProject() {
-        guard !preparingToQuit, modal == nil, workspace.canManageProjects, let url = settings.pickProject() else { return }
+        guard canOpenProjectOrCreateSession else { return }
+        workspaceHomeCreationFailed = false
+        isOpeningProjectOrCreatingSession = true
+        guard let url = settings.pickProject() else {
+            isOpeningProjectOrCreatingSession = false
+            return
+        }
         Task {
+            defer { isOpeningProjectOrCreatingSession = false }
             guard let project = await workspace.addProject(url) else { return }
             if workspace.defaultRuntimeID == nil { presentSettings(.providers) }
             if workspace.selected?.projectID == project {
@@ -711,18 +802,23 @@ struct WorkbenchView: View {
         modal = .importACPHistory(projectID, directory)
     }
 
-    private func requestNewSession() {
-        guard !preparingToQuit, modal == nil, workspace.canManageProjects else { return }
+    private func requestNewSession(fromWorkspaceHome: Bool = false) {
+        guard canOpenProjectOrCreateSession, !fromWorkspaceHome || showsWorkspaceHome else { return }
+        if fromWorkspaceHome { workspaceHomeCreationFailed = false }
         guard workspace.defaultRuntimeID != nil else { presentSettings(.providers); return }
-        guard !workspace.state.projects.isEmpty else { openProject(); return }
-        if let project = sidebarFilter.projectID ?? workspace.selectedProject?.id {
-            createSession(in: project, showsSidebar: false)
+        let projects = workspace.state.projects
+        guard !projects.isEmpty else { openProject(); return }
+        let context = sidebarFilter.projectID ?? workspace.selectedProject?.id
+        let explicitProject = projects.first { $0.id == context }?.id
+        let soleHomeProject = fromWorkspaceHome && projects.count == 1 ? projects.first?.id : nil
+        if let project = explicitProject ?? soleHomeProject {
+            createSession(in: project, showsSidebar: false, fromWorkspaceHome: fromWorkspaceHome)
         } else {
-            modal = .chooseSessionProject
+            modal = .chooseSessionProject(fromWorkspaceHome: fromWorkspaceHome)
         }
     }
 
-    private var projectSelectionSheet: some View {
+    private func projectSelectionSheet(fromWorkspaceHome: Bool) -> some View {
         VStack(alignment: .leading, spacing: ZivviSpacing.dialogSectionGap) {
             Text("选择新会话的项目").zivviFont(.title3, weight: .semibold)
                 .accessibilityAddTraits(.isHeader)
@@ -730,7 +826,7 @@ struct WorkbenchView: View {
                 VStack(spacing: 3) {
                     ForEach(workspace.state.projects) { project in
                         Button {
-                            actionAfterSheet = { createSession(in: project.id) }
+                            actionAfterSheet = { createSession(in: project.id, fromWorkspaceHome: fromWorkspaceHome) }
                             modal = nil
                         } label: {
                             FlatMenuRow(title: Text(verbatim: project.displayName))
@@ -791,7 +887,8 @@ struct WorkbenchView: View {
                 message: "关闭后无法继续此会话。历史记录和草稿仍可查看。", confirmTitle: "结束会话",
                 defaultsToCancel: true) { Task { await workspace.confirmRetirement(id) } })
         case .deleteRemoteHistory:
-            guard let target = workspace.remoteHistoryDeletionTarget(for: id) else { return }
+            guard remoteHistoryDeletionID == nil,
+                  let target = workspace.remoteHistoryDeletionTarget(for: id) else { return }
             let agent = CodingAgentLabel.displayName(for: target.agentID, agents: settings.acpAgents)
             let revision = settings.acpConfigurationRevision(for: target.agentID)
             presentConfirmation(ConfirmationRequest(
@@ -800,19 +897,8 @@ struct WorkbenchView: View {
                 confirmTitle: "删除 Agent 历史",
                 defaultsToCancel: true
             ) {
-                Task {
-                    do {
-                        try await settings.withACPHistoryControl(agentID: target.agentID,
-                                                                 directory: URL(fileURLWithPath: target.directory),
-                                                                 revision: revision) { control in
-                            try await workspace.deleteRemoteHistory(target, sharedConnectionID: await control.sharedConnectionID) { remoteID in
-                                try await control.delete(sessionID: remoteID)
-                            }
-                        }
-                    } catch {
-                        sessionManagementError = (error as? RuntimeFailure)?.detail ?? error.localizedDescription
-                    }
-                }
+                guard !preparingToQuit, modal == nil, remoteHistoryDeletionID == nil else { return }
+                modal = .deleteACPHistory(id: UUID(), target: target, revision: revision, title: session.displayTitle)
             })
         case .deleteDraft:
             guard workspace.canDeleteDraft(session) else { return }
@@ -907,21 +993,63 @@ struct WorkbenchView: View {
         if let action { action() }
         else { presentCurrentInteractionIfPossible() }
     }
-    private func createSession(in project: UUID, showsSidebar: Bool = true) {
-        guard !preparingToQuit, modal == nil, actionAfterSheet == nil else { return }
+    private func createSession(in project: UUID, showsSidebar: Bool = true, fromWorkspaceHome: Bool = false) {
+        guard !fromWorkspaceHome || showsWorkspaceHome else { return }
+        guard canOpenProjectOrCreateSession else {
+            if fromWorkspaceHome { workspaceHomeCreationFailed = true }
+            return
+        }
         guard let runtimeID = workspace.defaultRuntimeID else { presentSettings(.providers); return }
+        let focusCheck = fromWorkspaceHome ? initialComposerFocusCheck() : nil
+        let initialSidebarFilter = sidebarFilter
+        let initialSidebarVisibility = sidebarVisibility
+        let validateProject: (@MainActor (ProjectRecord) async -> Bool)? =
+            fromWorkspaceHome ? validateWorkspaceHomeProject : nil
+        isOpeningProjectOrCreatingSession = true
         Task {
-            if let id = await workspace.createSession(in: project, runtimeID: runtimeID), workspace.state.selectedSessionID == id {
-                sidebarFilter.reveal(in: project)
-                if showsSidebar { sidebarVisibility = .all }
+            defer { isOpeningProjectOrCreatingSession = false }
+            guard let id = await workspace.createSession(in: project, runtimeID: runtimeID, validateProject: validateProject) else {
+                if fromWorkspaceHome && showsWorkspaceHome && !filesAreBlocked { workspaceHomeCreationFailed = true }
+                return
             }
+            workspaceHomeCreationFailed = false
+            guard workspace.state.selectedSessionID == id else { return }
+            if !fromWorkspaceHome || sidebarFilter == initialSidebarFilter { sidebarFilter.reveal(in: project) }
+            if showsSidebar, !fromWorkspaceHome || sidebarVisibility == initialSidebarVisibility { sidebarVisibility = .all }
+            if let focusCheck { newSessionFocus = (id, focusCheck) }
         }
     }
 
-    private func presentSettings(_ section: SettingsSection) {
+    private func initialComposerFocusCheck() -> (() -> Bool)? {
+        guard let window = NSApp.keyWindow else { return nil }
+        return { [weak window, weak responder = window.firstResponder] in
+            guard let window, window === NSApp.keyWindow else { return false }
+            // The initiating control may disappear with the home page, leaving the window itself focused.
+            return window.firstResponder === responder || window.firstResponder === window
+        }
+    }
+
+    private func validateWorkspaceHomeProject(_ project: ProjectRecord) async -> Bool {
+        guard showsWorkspaceHome, !filesAreBlocked else { return false }
+        let root = try? await ProjectFilesReader().bindRoot(at: project.path)
+        guard showsWorkspaceHome, !filesAreBlocked else { return false }
+        guard root != nil else {
+            guard workspace.state.projects.first(where: { $0.id == project.id })?.path == project.path else { return false }
+            presentConfirmation(ConfirmationRequest(
+                title: "无法新建会话",
+                message: "项目「\(project.displayName)」的目录不可用。请重新定位项目后重试。",
+                confirmTitle: "打开项目设置",
+                destructive: false
+            ) { presentSettings(.projects, preferredProjectID: project.id) })
+            return false
+        }
+        return true
+    }
+
+    private func presentSettings(_ section: SettingsSection, preferredProjectID: UUID? = nil) {
         guard !preparingToQuit, modal == nil else { return }
         providerConnectionRequest = nil
-        modal = .settings(section)
+        modal = .settings(section, preferredProjectID: preferredProjectID)
     }
 
     private func presentConnectionSettings(for runtimeID: String) {
@@ -986,7 +1114,8 @@ struct WorkbenchView: View {
 
     private func presentCurrentInteractionIfPossible() {
         guard canAutomaticallyPresentInteraction?() ?? workbenchCanPresentInteraction,
-              let request = automaticInteraction, request.id != lastPresentedInteractionID,
+              let request = automaticInteraction, request.authenticationMethods.isEmpty,
+              request.id != lastPresentedInteractionID,
               let id = workspace.viewed?.id else { return }
         presentInteraction(for: id)
     }
@@ -1018,13 +1147,40 @@ struct SessionDetail: View {
     var presentTaskPlan: (SessionController) -> Void = { _ in }
     var presentInteraction: (() -> Void)? = nil
     var onOpenFile: ((URL) -> Void)? = nil
-    var onOpenToolDiff: ((TranscriptItem) -> Void)? = nil
+    var onOpenToolDiff: ((TranscriptItem, String?) -> Void)? = nil
     var onOpenHandoffFile: HandoffFileOpener? = nil
     var onPreviewImage: ((ImagePreviewSelection) -> Void)? = nil
+    private struct SessionLoginTarget: Identifiable, Equatable {
+        let sessionID: UUID
+        let runtimeID: String
+        let projectID: UUID
+        let handoffID: UUID?
+        let directory: String?
+        var id: UUID { sessionID }
+    }
+
+    private struct AuthenticationSend {
+        let target: SessionLoginTarget
+        let prompt: UserPrompt
+        let selection: RuntimeSelection?
+
+        func matches(_ reference: SessionReference) -> Bool {
+            if let pending = reference.pendingSelection { return pending == selection }
+            guard let selection else { return true }
+            guard let applied = reference.selection, selection.modelIdentity == applied.modelIdentity else { return false }
+            return selection.thinking == nil || RuntimeConfigurationID.matches(selection.thinking, applied.thinking)
+        }
+    }
+
+    @State private var sessionLogin: SessionLoginTarget?
+    @State private var unsentAuthenticationPrompt: AuthenticationSend?
+    @State private var recoveryTask: Task<Void, Never>?
+
     @State private var enteredAsLocalDraft: Bool?
     @State private var hasShownConversation = false
     @State private var extensionStatusExpanded = false
     @State private var autoConnectAttempted = false
+    @State private var isDiscoveringACPControls = false
     @State private var isSubmitting = false
     @State private var isPlanDismissed = false
     @State private var isCachedHistoryDismissed = false
@@ -1062,7 +1218,8 @@ struct SessionDetail: View {
     }
 
     var canSend: Bool {
-        guard workspace.initialized, workspace.storageError == nil, !workspace.isOperating(on: presentation.id), !presentation.loading,
+        guard !isDiscoveringACPControls, workspace.initialized, workspace.storageError == nil,
+              !workspace.isOperating(on: presentation.id), !presentation.loading,
               presentation.loadError == nil, presentation.executionIssue == nil,
               reference?.submissions.contains(where: \.needsReview) != true else { return false }
         if let handoff = reference?.handoff, !handoff.delivered, handoff.firstSubmissionID != nil { return false }
@@ -1081,7 +1238,7 @@ struct SessionDetail: View {
                          thinking: pending.thinking ?? String(localized: "默认"), pending: true)
         }
         if let live = presentation.controller.session, let provider = live.provider {
-            return .init(provider: provider, name: live.model, thinking: live.thinking, pending: false)
+            return .init(provider: provider, name: live.model, thinking: live.thinking ?? "—", pending: false)
         }
         if let saved = reference?.selection {
             return .init(provider: saved.provider, name: reference?.modelName ?? saved.modelID,
@@ -1101,14 +1258,64 @@ struct SessionDetail: View {
             }
         }
     }
+    private var loginTarget: SessionLoginTarget? {
+        guard let reference else { return nil }
+        return .init(sessionID: reference.id, runtimeID: reference.runtimeID, projectID: reference.projectID,
+                     handoffID: reference.handoff?.id,
+                     directory: workspace.workingDirectory(for: reference.id))
+    }
+
     private func send() {
-        guard !isSubmitting else { return }
+        guard !isSubmitting, !isDiscoveringACPControls else { return }
         let prompt = presentation.controller.draftPrompt
+        let retry = loginTarget.map {
+            AuthenticationSend(target: $0, prompt: prompt, selection: reference?.pendingSelection ?? reference?.selection)
+        }
+        unsentAuthenticationPrompt = nil
         isSubmitting = true
         Task {
             defer { isSubmitting = false }
-            await workspace.send(presentation.id, submitted: prompt)
+            await workspace.send(presentation.id, submitted: prompt, authenticationRequiredBeforeSubmission: {
+                guard let retry, retry.target == loginTarget, workspace.viewed?.id == retry.target.sessionID else { return }
+                unsentAuthenticationPrompt = retry
+            })
         }
+    }
+
+    private func resumeAfterLogin(_ target: SessionLoginTarget) {
+        sessionLogin = nil
+        guard target == loginTarget, workspace.viewed?.id == target.sessionID,
+              workspace.selected?.id == target.sessionID, !workspace.isShuttingDown else { return }
+        let controller = presentation.controller
+        let retry = unsentAuthenticationPrompt
+        unsentAuthenticationPrompt = nil
+        recoveryTask?.cancel()
+        recoveryTask = Task {
+            guard !Task.isCancelled, target == loginTarget, workspace.viewed?.id == target.sessionID else { return }
+            if let retry, retry.target == target, canResume(retry) {
+                await workspace.send(target.sessionID, submitted: retry.prompt, canResumeAfterAuthentication: {
+                    canResume(retry)
+                }, authenticationRequiredBeforeSubmission: {
+                    if canResume(retry) { unsentAuthenticationPrompt = retry }
+                })
+            } else if !controller.commandPending, !controller.phase.isActive {
+                if workspace.canActivateACPComposerControls(for: target.sessionID) {
+                    await workspace.activateACPComposerControls(for: target.sessionID)
+                } else if controller.connection == .disconnected {
+                    await workspace.activate(target.sessionID)
+                }
+            }
+        }
+    }
+
+    private func canResume(_ retry: AuthenticationSend) -> Bool {
+        let controller = presentation.controller
+        guard let reference else { return false }
+        return !workspace.isShuttingDown && loginTarget == retry.target
+            && workspace.viewed?.id == retry.target.sessionID && workspace.selected?.id == retry.target.sessionID
+            && retry.matches(reference)
+            && controller.draft == retry.prompt.text && controller.draftFiles == retry.prompt.files
+            && controller.mode == retry.prompt.mode
     }
 
     private var canSyncCachedHistory: Bool {
@@ -1140,6 +1347,16 @@ struct SessionDetail: View {
         autoConnectAttempted = true
         Task { await workspace.activate(presentation.id) }
     }
+    private func discoverACPControls() {
+        guard !blocksComposerPanels, !isSubmitting, !isDiscoveringACPControls,
+              workspace.canActivateACPComposerControls(for: presentation.id) else { return }
+        isDiscoveringACPControls = true
+        Task {
+            defer { isDiscoveringACPControls = false }
+            await workspace.activateACPComposerControls(for: presentation.id)
+        }
+    }
+
     private var retryableModelPrompt: UserPrompt? {
         guard !workspace.isOperating(on: presentation.id), !blocksComposerPanels,
               reference?.submissions.contains(where: \.needsReview) == false else { return nil }
@@ -1258,7 +1475,25 @@ struct SessionDetail: View {
         .onAppear {
             if enteredAsLocalDraft == nil { enteredAsLocalDraft = isLocalDraftAtEntry }
         }
+        .sheet(item: $sessionLogin) { target in
+            ACPAuthenticationView(settings: settings, agentID: target.runtimeID,
+                                  agentName: workspace.runtimeDisplayName(for: target.runtimeID)) {
+                resumeAfterLogin(target)
+            } onCancel: {
+                sessionLogin = nil
+                unsentAuthenticationPrompt = nil
+            }
+            .padding(22)
+            .frame(width: 520)
+            .flatPanelContent()
+        }
+        .onChange(of: loginTarget) {
+            sessionLogin = nil
+            recoveryTask?.cancel()
+            unsentAuthenticationPrompt = nil
+        }
         .onDisappear {
+            recoveryTask?.cancel()
             historyEditTask?.cancel()
             historyEditTask = nil
         }
@@ -1289,6 +1524,7 @@ struct SessionDetail: View {
             footerContent(viewportHeight: viewportHeight, isStarter: isStarter)
         }
         .onChange(of: presentation.controller.plan) { _, _ in isPlanDismissed = false }
+        .onChange(of: presentation.controller.identifiedPlans) { _, _ in isPlanDismissed = false }
         .onChange(of: presentation.controller.showingCachedHistory) { _, showing in
             if !showing { isCachedHistoryDismissed = false }
         }
@@ -1314,6 +1550,11 @@ struct SessionDetail: View {
                     Button("重新读取") { Task { await workspace.refreshHistory(presentation.id) } }
                         .buttonStyle(FlatControlButtonStyle(treatment: .outlined)).padding(8)
                 }
+            }
+            if !presentation.controller.subagents.isEmpty {
+                SubagentPanel(controller: presentation.controller)
+                    .padding(.horizontal, ZivviSpacing.contentInset)
+                    .padding(.vertical, ZivviSpacing.dialogItemGap)
             }
             TranscriptView(
                 items: presentation.controller.transcript,
@@ -1384,8 +1625,27 @@ struct SessionDetail: View {
             ))
         }
 
-        // Priority 30: Connection / Execution failure (deduplicated with in-transcript TurnExecutionErrorView)
-        if let failure = controller.failure, !controller.latestTurnHasFailure {
+        // Authentication keeps the user at the operation that requested it.
+        if let target = loginTarget, workspace.isRuntimeAvailable(target.runtimeID) {
+            let waitingForChoice = controller.interactions.first?.authenticationMethods.isEmpty == false
+            if waitingForChoice || controller.failure?.kind == .authentication {
+                let name = workspace.runtimeDisplayName(for: target.runtimeID)
+                let action: () -> Void = {
+                    if waitingForChoice { presentInteraction?() }
+                    else { sessionLogin = target }
+                }
+                notices.append(ComposerNoticeItem(
+                    id: "login-required", priority: 25, severity: .warning,
+                    text: String(localized: "需要登录 \(name)"),
+                    interaction: .withAction(label: String(localized: "登录…"), isBusy: false, action: action),
+                    accessibilityID: "composer-login-agent"
+                ))
+            }
+        }
+
+        // Connection and execution failures also appear in the transcript when tied to a turn.
+        if let failure = controller.failure, !controller.latestTurnHasFailure,
+           failure.kind != .authentication || loginTarget.map({ workspace.isRuntimeAvailable($0.runtimeID) }) != true {
             let presentationModel = ExecutionErrorPresentation(failure: failure)
             if let runtimeID = connectionSettingsRuntimeID(agents: settings.acpAgents) {
                 notices.append(ComposerNoticeItem(
@@ -1455,7 +1715,7 @@ struct SessionDetail: View {
         }
 
         // Priority 50: Connecting / restoring progress
-        if isSubmitting && controller.connection == .connecting {
+        if (isSubmitting || isDiscoveringACPControls) && controller.connection == .connecting {
             notices.append(ComposerNoticeItem(
                 id: "connecting-progress",
                 priority: 50,
@@ -1493,17 +1753,30 @@ struct SessionDetail: View {
         }
 
         // Priority 70: Task plan progress
-        if !controller.plan.isEmpty && !isPlanDismissed {
+        if controller.hasTaskPlans && !isPlanDismissed {
             let completed = controller.plan.count { $0.status == .completed }
             notices.append(ComposerNoticeItem(
                 id: "task-plan",
                 priority: 70,
                 severity: .information,
-                text: String(localized: "任务计划 · 已完成 \(completed)/\(controller.plan.count)"),
+                text: controller.identifiedPlans.isEmpty
+                    ? String(localized: "任务计划 · 已完成 \(completed)/\(controller.plan.count)")
+                    : String(localized: "任务计划"),
                 interaction: .actionableRow(hint: String(localized: "查看任务计划"), action: { presentTaskPlan(controller) }),
                 dismiss: { isPlanDismissed = true },
                 accessibilityID: "composer-task-plan"
             ))
+        }
+
+        for notice in controller.liveNotices {
+            let severity: ComposerNoticeSeverity = switch notice.severity {
+            case "error": .error
+            case "warning": .warning
+            default: .information
+            }
+            notices.append(.init(id: notice.id.uuidString, priority: 75, severity: severity,
+                                 text: [notice.title, notice.detail].compactMap { $0 }.joined(separator: "\n"),
+                                 interaction: .informational, dismiss: { controller.dismissLiveNotice(notice.id) }))
         }
 
         // Priority 80: General notice
@@ -1571,12 +1844,17 @@ struct SessionDetail: View {
             focusSignal: workspace.inputFocusRequest,
             onInputFocused: autoConnectOnInputFocus,
             onFocusChanged: { isComposerFocused = $0 },
+            canDiscoverACPControls: workspace.canActivateACPComposerControls(for: presentation.id),
+            isDiscoveringACPControls: isDiscoveringACPControls,
+            acpControlsError: presentation.executionError,
+            onDiscoverACPControls: discoverACPControls,
             isStarter: isStarter,
             maxEditorHeight: maxEditorHeight,
             sendShortcut: settings.composerSendShortcut,
             pastedImagesDirectory: settings.pastedImagesDirectory,
             onPreviewImage: onPreviewImage,
-            isSubmittingHandoff: presentation.isSubmittingHandoff
+            isSubmittingHandoff: presentation.isSubmittingHandoff,
+            settings: settings
         )
         .disabled(reference?.remoteHistoryDeleted == true)
     }
@@ -1586,17 +1864,28 @@ struct SessionStarterTitle: View {
     var isIdlePaused = false
 
     var body: some View {
+        WorkbenchBrandHero(title: BrandCopy.welcome, titleIdentifier: "session-starter-title",
+                           mode: .alive(isPaused: isIdlePaused))
+            .padding(.horizontal, WorkbenchReadingColumn.minimumGutter)
+            .padding(.bottom, 28) // Composer adds 4 pt above its surface.
+    }
+}
+
+struct WorkbenchBrandHero: View {
+    let title: String
+    let titleIdentifier: String
+    let mode: BrandMotionView.Mode
+
+    var body: some View {
         VStack(spacing: 14) {
-            BrandMotionView(mode: .alive(isPaused: isIdlePaused), width: BrandMotionTiming.welcomeLogoWidth)
-            Text(verbatim: BrandCopy.welcome)
+            BrandMotionView(mode: mode, width: BrandMotionTiming.welcomeLogoWidth)
+            Text(verbatim: title)
                 .zivviFont(.hero, weight: .semibold)
                 .foregroundStyle(ZivviTheme.primaryText)
                 .multilineTextAlignment(.center)
                 .accessibilityAddTraits(.isHeader)
-                .accessibilityIdentifier("session-starter-title")
+                .accessibilityIdentifier(titleIdentifier)
         }
-        .padding(.horizontal, WorkbenchReadingColumn.minimumGutter)
-        .padding(.bottom, 28) // Composer adds 4 pt above its surface.
     }
 }
 

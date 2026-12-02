@@ -3,6 +3,7 @@ import AppKit
 import Observation
 import OrchestrationCore
 import AgentRuntimeCore
+import UniformTypeIdentifiers
 
 /// Lives with the workbench window. Session teardown releases the renderer and its view callbacks.
 @MainActor final class WindowTranscriptPositions {
@@ -127,7 +128,7 @@ struct TranscriptView: View {
     var workspaceDirectory: URL? = nil
     var approvalProjectDirectory: String? = nil
     var onOpenFile: ((URL) -> Void)? = nil
-    var onOpenToolDiff: ((TranscriptItem) -> Void)? = nil
+    var onOpenToolDiff: ((TranscriptItem, String?) -> Void)? = nil
     var onOpenHandoffFile: HandoffFileOpener? = nil
     var onEditUserMessage: ((TranscriptItem) -> Void)? = nil
     var onPreviewImage: ((ImagePreviewSelection) -> Void)? = nil
@@ -208,7 +209,7 @@ private struct TranscriptBodyContent: View {
     let approvalProjectDirectory: String?
     let scrollState: TranscriptScrollState
     let onOpenFile: ((URL) -> Void)?
-    let onOpenToolDiff: ((TranscriptItem) -> Void)?
+    let onOpenToolDiff: ((TranscriptItem, String?) -> Void)?
     let onOpenHandoffFile: HandoffFileOpener?
     let onEditUserMessage: ((TranscriptItem) -> Void)?
     let onPreviewImage: ((ImagePreviewSelection) -> Void)?
@@ -283,7 +284,7 @@ private struct TranscriptProjectionHost: View {
     let approvalProjectDirectory: String?
     let scrollState: TranscriptScrollState
     let onOpenFile: ((URL) -> Void)?
-    let onOpenToolDiff: ((TranscriptItem) -> Void)?
+    let onOpenToolDiff: ((TranscriptItem, String?) -> Void)?
     let onOpenHandoffFile: HandoffFileOpener?
     let onEditUserMessage: ((TranscriptItem) -> Void)?
     let onPreviewImage: ((ImagePreviewSelection) -> Void)?
@@ -917,6 +918,7 @@ private struct TurnLoadingDots: View {
 struct TranscriptRow: View {
     let item: TranscriptItem
     let width: CGFloat
+    @State private var compactionExpanded = false
     var workspaceDirectory: URL? = nil
     var approvalProjectDirectory: String? = nil
     var markdownStore: TranscriptMarkdownStore? = nil
@@ -937,6 +939,16 @@ struct TranscriptRow: View {
                                      filesExpanded: handoffExpansion.filesBinding(for: handoff.id),
                                      workspaceDirectory: workspaceDirectory,
                                      openFile: onOpenHandoffFile, contentChanged: contentChanged)
+            } else if let compaction = item.compaction {
+                compactionRow(compaction)
+            } else if let message = item.sessionMessage {
+                SessionDirectedMessageView(message: message, width: width)
+                if !message.images.isEmpty {
+                    ProtocolTranscriptImages(data: message.images,
+                                            width: width, thumbnailSize: 120, onPreviewImage: onPreviewImage,
+                                            contentChanged: contentChanged)
+                }
+                if let audio = message.audio { ProtocolTranscriptAudio(content: audio) }
             } else if let request = item.expiredInteraction {
                 ExpiredInteractionRow(request: request, projectDirectory: approvalProjectDirectory,
                                       expanded: approvalExpansion.binding(for: item.timelineID), contentChanged: contentChanged)
@@ -944,7 +956,7 @@ struct TranscriptRow: View {
                 UserMessageRow(item: item, width: width, onEdit: onEditUserMessage,
                                onPreviewImage: onPreviewImage, queueFooter: queueFooter, contentChanged: contentChanged)
             } else {
-                if item.kind != .assistant || item.hasVisibleText || item.images.isEmpty {
+                if item.kind != .assistant || item.hasVisibleText || !item.hasVisibleContent {
                     MarkdownContent(text: item.text, streaming: item.streaming, width: width, profile: .conversation,
                                     workspaceDirectory: workspaceDirectory, onOpenFile: onOpenFile,
                                     markdownStore: markdownStore, contentChanged: contentChanged)
@@ -956,13 +968,219 @@ struct TranscriptRow: View {
                                             onPreviewImage: onPreviewImage, contentChanged: contentChanged)
                         .padding(.vertical, 2)
                 }
+                if item.omittedImageCount > 0 {
+                    Text("离线记录中有 \(item.omittedImageCount) 张图片无法显示。")
+                        .zivviFont(.caption).foregroundStyle(ZivviTheme.secondaryText)
+                }
+                if let audio = item.audio { ProtocolTranscriptAudio(content: audio) }
+                if !item.resources.isEmpty {
+                    ProtocolResourceLinks(links: item.resources, workspaceDirectory: workspaceDirectory,
+                                          openProjectFile: onOpenHandoffFile)
+                }
             }
         }
+        .onChange(of: item.sessionMessage) { _, _ in contentChanged() }
+        .onChange(of: item.compaction) { _, _ in contentChanged() }
+        .onChange(of: compactionExpanded) { _, _ in contentChanged() }
         .onChange(of: item.text) { _, _ in contentChanged() }
         .onChange(of: item.images.count) { _, _ in contentChanged() }
+        .onChange(of: item.omittedImageCount) { _, _ in contentChanged() }
+        .onChange(of: item.resources.count) { _, _ in contentChanged() }
+        .onChange(of: item.audio) { _, _ in contentChanged() }
         .onChange(of: item.streaming) { _, _ in contentChanged() }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(item.timelineID)
+    }
+    @ViewBuilder private func compactionRow(_ compaction: RuntimeCompaction) -> some View {
+        let label: LocalizedStringResource = switch compaction.status {
+        case "in_progress": "正在压缩上下文"
+        case "completed": "上下文已压缩"
+        case "failed": "上下文压缩失败"
+        case "cancelled": "上下文压缩已取消"
+        default: "上下文压缩"
+        }
+        if compaction.summary.isEmpty, compaction.error == nil, compaction.images.isEmpty, compaction.audio == nil {
+            Text(label).zivviFont(.caption).foregroundStyle(.secondary)
+        } else {
+            DisclosureGroup(isExpanded: $compactionExpanded) {
+                if let error = compaction.error {
+                    Text(verbatim: error).foregroundStyle(ZivviTheme.errorText)
+                }
+                if !compaction.summary.isEmpty {
+                    MarkdownContent(text: compaction.summary, streaming: false, width: width,
+                                    workspaceDirectory: workspaceDirectory, onOpenFile: onOpenFile,
+                                    contentChanged: contentChanged)
+                }
+                if !compaction.images.isEmpty {
+                    ProtocolTranscriptImages(data: compaction.images,
+                                            width: width, thumbnailSize: 120, onPreviewImage: onPreviewImage,
+                                            contentChanged: contentChanged)
+                }
+                if let audio = compaction.audio { ProtocolTranscriptAudio(content: audio) }
+            } label: {
+                Text(label).zivviFont(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+}
+
+struct ProtocolResourceLinks: View {
+    enum Destination: Equatable {
+        case browser(URL)
+        case projectFile(ProjectFilePath, directory: URL)
+    }
+
+    let links: [RuntimeResourceLink]
+    var workspaceDirectory: URL? = nil
+    var openProjectFile: HandoffFileOpener? = nil
+    @State private var failedIndex: Int?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ZivviSpacing.dialogLabelGap) {
+            ForEach(Array(links.enumerated()), id: \.offset) { index, link in
+                HStack(alignment: .firstTextBaseline, spacing: ZivviSpacing.dialogItemGap) {
+                    if let destination = Self.destination(for: link, workspaceDirectory: openProjectFile == nil ? nil : workspaceDirectory) {
+                        Button { open(destination, at: index) } label: {
+                            LightningLabel(verbatim: link.name, icon: .link, size: 12)
+                        }
+                        .buttonStyle(FlatControlButtonStyle())
+                        .accessibilityHint("打开资源")
+                    } else {
+                        Text(verbatim: link.name).textSelection(.enabled)
+                    }
+                    Button("复制链接") {
+                        let pasteboard = NSPasteboard.general
+                        pasteboard.clearContents()
+                        pasteboard.setString(link.uri, forType: .string)
+                    }
+                    .buttonStyle(FlatControlButtonStyle())
+                    .accessibilityLabel("复制 \(link.name) 的链接")
+                    .fixedSize()
+                }
+                .help(link.uri)
+                if failedIndex == index {
+                    Text("无法打开资源。").foregroundStyle(ZivviTheme.errorText)
+                }
+            }
+        }
+        .zivviFont(.caption)
+    }
+
+    static func destination(for link: RuntimeResourceLink, workspaceDirectory: URL?) -> Destination? {
+        guard let url = URL(string: link.uri, encodingInvalidCharacters: false),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.user == nil, components.password == nil else { return nil }
+        switch components.scheme?.lowercased() {
+        case "http", "https":
+            guard components.host?.isEmpty == false else { return nil }
+            return .browser(url)
+        case "file":
+            guard (components.host?.isEmpty != false || components.host?.lowercased() == "localhost"),
+                  components.port == nil, components.query == nil,
+                  let workspaceDirectory, workspaceDirectory.isFileURL,
+                  let path = ProjectFilePath.relativePath(from: url, within: workspaceDirectory.path) else { return nil }
+            return .projectFile(path, directory: workspaceDirectory)
+        default:
+            return nil
+        }
+    }
+
+    private func open(_ destination: Destination, at index: Int) {
+        failedIndex = nil
+        switch destination {
+        case .browser(let url):
+            if !NSWorkspace.shared.open(url) { failedIndex = index }
+        case .projectFile(let path, let directory):
+            guard let openProjectFile else { return }
+            Task {
+                if case .unavailable = await openProjectFile(path, directory) { failedIndex = index }
+            }
+        }
+    }
+}
+
+struct ProtocolTranscriptAudio: View {
+    let content: RuntimeAudioContent
+    @State private var export: AudioExport?
+    @State private var exporting = false
+    @State private var exportFailed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            // These buttons address the ordered clip positions and carry no per-row state.
+            ForEach(content.clips.indices, id: \.self) { index in
+                let clip = content.clips[index]
+                Button {
+                    export = AudioExport(clip: clip)
+                    exporting = true
+                } label: {
+                    Label("保存音频 \(index + 1)", systemImage: "waveform")
+                }
+                .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
+            }
+            if content.omittedCount > 0 {
+                Text("有 \(content.omittedCount) 段音频无法显示。")
+                    .zivviFont(.caption).foregroundStyle(ZivviTheme.secondaryText)
+            }
+            if exportFailed {
+                Text("无法保存音频。").zivviFont(.caption).foregroundStyle(ZivviTheme.errorText)
+            }
+        }
+        .fileExporter(isPresented: $exporting, document: export, contentType: .data,
+                      defaultFilename: export?.filename) { result in
+            if case .failure = result { exportFailed = true }
+            else { exportFailed = false }
+            export = nil
+        }
+    }
+}
+
+private struct AudioExport: FileDocument {
+    static let readableContentTypes: [UTType] = [.data]
+    let data: Data
+    let filename: String
+
+    init(clip: RuntimeAudioClip) {
+        data = clip.data
+        let name = String(localized: "音频")
+        if let type = UTType(mimeType: clip.mimeType), type.conforms(to: .audio),
+           let suffix = type.preferredFilenameExtension {
+            filename = name + "." + suffix
+        } else {
+            filename = name
+        }
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let bytes = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
+        data = bytes
+        filename = configuration.file.preferredFilename ?? String(localized: "音频")
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
+struct ProtocolTranscriptImages: View {
+    let data: [Data]
+    let width: CGFloat
+    let thumbnailSize: CGFloat
+    let onPreviewImage: ((ImagePreviewSelection) -> Void)?
+    let contentChanged: () -> Void
+    @State private var images: [TranscriptImage] = []
+
+    var body: some View {
+        TranscriptMessageImages(images: images, width: width, thumbnailSize: thumbnailSize,
+                                onPreviewImage: onPreviewImage, contentChanged: contentChanged)
+            .onChange(of: data, initial: true) { _, next in
+                images = next.enumerated().map { index, data in
+                    if images.indices.contains(index), images[index].data == data { return images[index] }
+                    return TranscriptImage(data: data)
+                }
+                contentChanged()
+            }
     }
 }
 
@@ -1581,6 +1799,7 @@ private struct UserMessageRow: View {
                         TranscriptMessageImages(images: item.images, width: maxInnerWidth, thumbnailSize: 80,
                                                 onPreviewImage: onPreviewImage, contentChanged: contentChanged)
                     }
+                    if let audio = item.audio { ProtocolTranscriptAudio(content: audio) }
                     if showsText || !otherFiles.isEmpty {
                         messageBody(showsText: showsText, files: otherFiles, innerWidth: maxInnerWidth)
                     } else if needsAttentionDelivery {
@@ -1919,7 +2138,7 @@ struct ToolCallsRow: View {
     let expansion: ToolCallExpansion
     var workspaceDirectory: URL? = nil
     var onOpenFile: ((URL) -> Void)? = nil
-    var onOpenToolDiff: ((TranscriptItem) -> Void)? = nil
+    var onOpenToolDiff: ((TranscriptItem, String?) -> Void)? = nil
     var onShowOutput: ((ToolOutputSelection) -> Void)? = nil
     var onPreviewImage: ((ImagePreviewSelection) -> Void)? = nil
     let contentChanged: () -> Void

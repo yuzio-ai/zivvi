@@ -12,7 +12,6 @@ public struct JSONRPCStartupCleanupPending: Error, Sendable, CustomStringConvert
 public final class JSONRPCProcess: Sendable {
     private let child: SupervisedStdioTransport
     public let rpc: JSONRPCConnection
-    public let instanceID = UUID().uuidString
 
     public var process: Process { child.process }
     public var supervisionStatusURL: URL? { child.supervisionStatusURL }
@@ -20,7 +19,6 @@ public final class JSONRPCProcess: Sendable {
     public var isRunning: Bool { child.process.isRunning }
     public var isTransportEnding: Bool { rpc.isTransportEnding }
     public var stderrCount: Int { child.stderrCount }
-    public var diagnosticText: String { child.diagnosticText }
 
     public init(
         executable: String,
@@ -62,14 +60,6 @@ public final class JSONRPCProcess: Sendable {
 
     public func crash() { child.crash() }
 
-    public func trace() -> Record {
-        [
-            "instanceID": instanceID,
-            "timeline": rpc.trace(),
-            "lastSupervisorReport": supervisionStatus,
-            "supervisorRunning": isRunning
-        ]
-    }
 }
 
 private final class SupervisedStdioTransport: ACPTransport, @unchecked Sendable {
@@ -89,7 +79,6 @@ private final class SupervisedStdioTransport: ACPTransport, @unchecked Sendable 
 
 
     var stderrCount: Int { lock.withLock { stderrBytes.count } }
-    var diagnosticText: String { lock.withLock { String(decoding: stderrBytes, as: UTF8.self) } }
 
     init(executable: String, arguments: [String], cwd: URL, environment: [String: String],
          supervised: Bool, supervisionRoot: URL?, supervisionDirectory: URL?, maximumRecordBytes: Int) throws {
@@ -167,6 +156,15 @@ private final class SupervisedStdioTransport: ACPTransport, @unchecked Sendable 
         try stdio.write(frame, admitting: gate, isEnding: isEnding) {
             if supervisionStatusURL != nil && (!process.isRunning || supervisionStatus["state"] as? String != "running") {
                 try gate?({})
+                throw ProbeError.failure("Supervision unavailable; new commands blocked")
+            }
+        }
+    }
+
+    func write(_ frame: Data, observingFirstByte gate: @escaping ACPFirstByteGate, isEnding: () -> Bool) throws {
+        try stdio.write(frame, observingFirstByte: gate, isEnding: isEnding) {
+            if supervisionStatusURL != nil && (!process.isRunning || supervisionStatus["state"] as? String != "running") {
+                try gate({ _ in false })
                 throw ProbeError.failure("Supervision unavailable; new commands blocked")
             }
         }

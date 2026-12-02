@@ -1,6 +1,76 @@
 {
   "sourceLanguage" : "zh-Hans",
   "strings" : {
+    "无法确认智能体已关闭检查时创建的会话。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The agent did not confirm that it closed the test session."
+          }
+        }
+      }
+    },
+    "%@ 请求信息" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ requests information"
+          }
+        }
+      }
+    },
+    "可执行文件已变更。请在设置中确认后重新启用。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The executable changed. Confirm the launch configuration in Settings before enabling the agent again."
+          }
+        }
+      }
+    },
+    "探测进程清理未确认。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Probe process cleanup could not be confirmed."
+          }
+        }
+      }
+    },
+    "ACP Agent 无法使用指定的会话配置。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The ACP Agent cannot use the requested session configuration."
+          }
+        }
+      }
+    },
+    "此会话配置已不可用。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This session setting is no longer available."
+          }
+        }
+      }
+    },
+    "此子会话当前无法停止。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This child session cannot be stopped right now."
+          }
+        }
+      }
+    },
     "连接在启动期间中断。" : {
       "localizations" : {
         "en" : {
@@ -77,16 +147,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "The ACP agent confirmed that the external interaction is complete."
-          }
-        }
-      }
-    },
-    "ACP Agent 请求信息" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ACP agent requests information"
           }
         }
       }
@@ -458,6 +518,16 @@
         }
       }
     },
+    "恢复期间收到的部分 ACP 会话更新超过暂存上限，未显示。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some ACP session updates received during recovery exceeded the buffer limit and were not shown."
+          }
+        }
+      }
+    },
     "已恢复 ACP 会话。历史记录可能不完整。" : {
       "localizations" : {
         "en" : {
@@ -608,26 +678,6 @@
         }
       }
     },
-    "权限请求缺少有效标识。" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The permission request lacks a valid identifier."
-          }
-        }
-      }
-    },
-    "权限请求超过当前会话上限，请结束运行时后重新激活。" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The permission request limit was exceeded. End the runtime and activate the session again."
-          }
-        }
-      }
-    },
     "权限请求选项无效或超过上限，已自动取消。" : {
       "localizations" : {
         "en" : {
@@ -644,6 +694,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "The model refused the request."
+          }
+        }
+      }
+    },
+    "模型服务 TLS 握手失败。请检查 Agent 的服务地址和代理设置后再试。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The TLS handshake with the model service failed. Check the agent's service URL and proxy settings, then try again."
           }
         }
       }
@@ -694,16 +754,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Sign in to this ACP agent in Terminal first, then try again."
-          }
-        }
-      }
-    },
-    "请在终端运行 `agy acp --login` 完成登录后重试。" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Run `agy acp --login` in Terminal to sign in, then try again."
           }
         }
       }
@@ -774,6 +824,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Default Model"
+          }
+        }
+      }
+    },
+    "已确认的 ACP 附加目录不可用或位置已更改。请检查目录后重试。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "An approved ACP directory is unavailable or has moved. Check the directory and try again."
+          }
+        }
+      }
+    },
+    "ACP Agent 未确认所选配置。请检查当前值后重试。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The ACP agent did not confirm the selected option. Check the current value and try again."
           }
         }
       }

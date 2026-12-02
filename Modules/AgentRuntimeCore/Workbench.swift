@@ -12,10 +12,10 @@ public struct TokenUsage: Sendable, Equatable {
     }
 }
 public struct ContextUsage: Sendable, Equatable {
-    public var tokens: Int?
-    public var window: Int?
+    public var tokens: UInt64?
+    public var window: UInt64?
     public var percent: Double?
-    public init(tokens: Int? = nil, window: Int? = nil, percent: Double? = nil) { self.tokens = tokens; self.window = window; self.percent = percent }
+    public init(tokens: UInt64? = nil, window: UInt64? = nil, percent: Double? = nil) { self.tokens = tokens; self.window = window; self.percent = percent }
 }
 public struct RuntimeUsage: Sendable, Equatable {
     public let sessionID: String
@@ -37,6 +37,11 @@ public struct RuntimeToolApproval: Sendable, Equatable {
         public init(oldText: String, newText: String) {
             self.oldText = oldText
             self.newText = newText
+        }
+
+        public static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.oldText.utf8.elementsEqual(rhs.oldText.utf8)
+                && lhs.newText.utf8.elementsEqual(rhs.newText.utf8)
         }
     }
     public enum Inspection: String, Sendable {
@@ -84,6 +89,7 @@ public struct RuntimeInteraction: Identifiable, Sendable, Equatable {
     public let permissionOptions: [RuntimePermissionOption]
     public let permissionContext: RuntimePermissionContext?
     public let elicitation: RuntimeElicitation?
+    public let subagentID: String?
     public let authenticationMethods: [RuntimeAgentAuthentication.Method]
     public var isPermissionApproval: Bool { toolApproval != nil || !permissionOptions.isEmpty }
     public init(
@@ -101,7 +107,8 @@ public struct RuntimeInteraction: Identifiable, Sendable, Equatable {
         permissionOptions: [RuntimePermissionOption] = [],
         permissionContext: RuntimePermissionContext? = nil,
         elicitation: RuntimeElicitation? = nil,
-        authenticationMethods: [RuntimeAgentAuthentication.Method] = []
+        authenticationMethods: [RuntimeAgentAuthentication.Method] = [],
+        subagentID: String? = nil
     ) {
         self.instanceID = instanceID; self.requestID = requestID; self.kind = kind; self.title = title; self.message = message
         self.options = options; self.placeholder = placeholder; self.prefill = prefill
@@ -111,6 +118,7 @@ public struct RuntimeInteraction: Identifiable, Sendable, Equatable {
         self.permissionContext = permissionContext
         self.elicitation = elicitation
         self.authenticationMethods = authenticationMethods
+        self.subagentID = subagentID
     }
 }
 public enum InteractionResponse: Sendable, Equatable {
@@ -132,8 +140,12 @@ public final class RuntimeEventChannel: @unchecked Sendable {
     private var ended = false
     private let capacity: Int
     public init(capacity: Int = 128) { self.capacity = max(2, capacity) }
-    public func stream() -> AsyncStream<RuntimeEnvelope> {
-        AsyncStream(unfolding: { [self] in await Task.detached { self.take() }.value }, onCancel: { [self] in finish() })
+    public func stream(observing observe: (@Sendable (RuntimeEnvelope) async -> Void)? = nil) -> AsyncStream<RuntimeEnvelope> {
+        AsyncStream(unfolding: { [self] in
+            let envelope = await Task.detached { self.take() }.value
+            if let envelope, !Task.isCancelled { await observe?(envelope) }
+            return envelope
+        }, onCancel: { [self] in finish() })
     }
     public func send(_ value: RuntimeEnvelope) {
         condition.lock(); defer { condition.unlock() }

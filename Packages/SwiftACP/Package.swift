@@ -7,6 +7,6 @@ let package = Package(
     products: [.library(name: "ACP", type: .dynamic, targets: ["ACP"])],
     targets: [
         .target(name: "ACP"),
-        .testTarget(name: "ACPTests", dependencies: ["ACP"])
+        .testTarget(name: "ACPTests", dependencies: ["ACP"]),
     ]
 )

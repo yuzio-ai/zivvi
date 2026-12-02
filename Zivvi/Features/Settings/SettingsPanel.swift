@@ -17,14 +17,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         }
     }
 
-    var symbol: String {
-        switch self {
-        case .general: "gearshape"
-        case .projects: "folder"
-        case .providers: "cpu"
-        case .archived: "archivebox"
-        }
-    }
+
 }
 
 struct ProviderConnectionRequest: Equatable {
@@ -85,8 +78,11 @@ struct SettingsPanel: View {
     let restart: () -> Void
     @State private var navigation: SettingsPanelNavigation
     @State private var projects: SettingsProjectState
+    @State private var agentOrder: [String]
     @State private var agentPresentations: [String: ACPAgentSettingsPresentation]
     @State private var showsAddAgentSheet = false
+    @AppStorage("settings.agents.expanded") private var agentsExpanded = true
+    @FocusState private var focusedAgentID: String?
     @State private var showsRestartPrompt = false
     @State private var restartAfterPrompt = false
 
@@ -111,8 +107,9 @@ struct SettingsPanel: View {
                                                                   connectionRequest: providerConnectionRequest.wrappedValue,
                                                                   agents: settings.acpAgents))
         _projects = State(initialValue: projectState ?? SettingsProjectState(selectedID: preferredProjectID))
+        _agentOrder = State(initialValue: settings.acpAgents.map(\.id))
         _agentPresentations = State(initialValue: Dictionary(uniqueKeysWithValues: settings.acpAgents.map {
-            ($0.id, ACPAgentSettingsPresentation())
+            ($0.id, ACPAgentSettingsPresentation(modelDirectory: settings.acpModelDirectory(for: $0.id)))
         }))
     }
 
@@ -145,96 +142,58 @@ struct SettingsPanel: View {
     var body: some View {
         let size = panelSize
         let horizontalInset: CGFloat = size.width < 720 ? 16 : 24
-        let contentWidth = size.width - Self.navigationWidth(for: size.width) - horizontalInset * 2
+        let navigationWidth = Self.navigationWidth(for: size.width)
+        let contentWidth = size.width - navigationWidth - horizontalInset * 2
         let typography = ZivviTypography(size: settings.interfaceFontSize)
         let compactRows = contentWidth < 32 * typography.pointSize(for: .body)
         let currentProject = projects.selectedProject(in: workspace.state.projects)
         HStack(spacing: 0) {
-            SettingsNavigation(selection: $navigation.section)
-                .frame(width: Self.navigationWidth(for: size.width))
+            settingsNavigation.frame(width: navigationWidth)
             ZivviDivider(axis: .vertical)
             VStack(spacing: 0) {
-                SettingsHeader(section: section, leadingInset: horizontalInset, close: close)
-                ZivviDivider()
+                SettingsHeader(section: section == .providers ? nil : section, leadingInset: horizontalInset, close: close)
                 if section == .providers {
-                    HStack(spacing: 6) {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 4) {
-                                ForEach(settings.acpAgents) { agent in
-                                    agentTabButton(runtimeID: agent.id, name: agent.name, enabled: agent.enabled)
-                                        .accessibilityIdentifier("settings-agent-\(agent.id)")
-                                }
-                            }
-                        }
-                        Spacer(minLength: 0)
-                        Button {
-                            showsAddAgentSheet = true
-                        } label: {
-                            LightningLabel("添加智能体…", icon: .plus, size: 13)
-                        }
-                        .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
-                        .disabled(workspace.isShuttingDown || workspace.hasPendingExecutionControls)
-                        .help("添加 ACP 智能体（如 Antigravity CLI）")
-                        .accessibilityHint("添加支持 ACP v1 的编程智能体")
-                        .accessibilityIdentifier("settings-add-agent")
-                    }
-                    .padding(.horizontal, horizontalInset).padding(.vertical, 8)
+                    agentSettings(horizontalInset: horizontalInset)
+                } else {
                     ZivviDivider()
-                }
-                if section == .projects, let currentProject {
-                    VStack(alignment: .leading, spacing: 0) {
-                        SettingsProjectPicker(projects: workspace.state.projects, project: currentProject) { projects.selectedID = $0 }
-                            .padding(.vertical, 10)
-                        SettingsDivider()
-                    }
-                    .frame(maxWidth: Self.maximumReadingWidth, alignment: .leading)
-                    .padding(.horizontal, horizontalInset)
-                    .frame(maxWidth: .infinity)
-                }
-                ScrollViewReader { scroll in
-                    ScrollView {
+                    if section == .projects, let currentProject {
                         VStack(alignment: .leading, spacing: 0) {
-                            switch section {
-                            case .general:
-                                GeneralSettingsView(workspace: workspace, settings: settings)
-                            case .projects:
-                                ProjectSettingsView(workspace: workspace, settings: settings, state: projects,
-                                                    worktreesForProject: worktreesForProject, projectDeleted: projectDeleted)
-                            case .archived:
-                                ArchivedSessionsSettings(workspace: workspace, openSession: openArchivedSession)
-                            case .providers:
-                                if let selectedAgentID, let presentation = agentPresentations[selectedAgentID] {
-                                    ACPAgentSettingsView(
-                                        workspace: workspace,
-                                        settings: settings,
-                                        agentID: selectedAgentID,
-                                        presentation: presentation,
-                                        connectionRequest: navigation.connectionRequest, scroll: scroll,
-                                        consumeConnection: consumeConnection
-                                    ) {
-                                        agentPresentations.removeValue(forKey: selectedAgentID)
-                                        navigation.agentRemoved(selectedAgentID)
-                                    }
-                                    .id(selectedAgentID)
-                                }
-                            }
+                            SettingsProjectPicker(projects: workspace.state.projects, project: currentProject) { projects.selectedID = $0 }
+                                .padding(.vertical, 10)
+                            SettingsDivider()
                         }
                         .frame(maxWidth: Self.maximumReadingWidth, alignment: .leading)
                         .padding(.horizontal, horizontalInset)
-                        .padding(.vertical, 24)
                         .frame(maxWidth: .infinity)
-                        .id(ScrollAnchor.top)
                     }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .focusSection()
-                    .onChange(of: currentProject?.id) { _, _ in
-                        if section == .projects { scroll.scrollTo(ScrollAnchor.top, anchor: .top) }
-                    }
-                    .onChange(of: section) { _, selection in
-                        if selection == .archived { scroll.scrollTo(ScrollAnchor.top, anchor: .top) }
-                    }
-                    .onChange(of: providerConnectionRequest) { _, request in
-                        navigation.openConnection(request, agents: settings.acpAgents)
+                    ScrollViewReader { scroll in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 0) {
+                                switch section {
+                                case .general:
+                                    GeneralSettingsView(workspace: workspace, settings: settings)
+                                case .projects:
+                                    ProjectSettingsView(workspace: workspace, settings: settings, state: projects,
+                                                        worktreesForProject: worktreesForProject, projectDeleted: projectDeleted)
+                                case .archived:
+                                    ArchivedSessionsSettings(workspace: workspace, openSession: openArchivedSession)
+                                case .providers: EmptyView()
+                                }
+                            }
+                            .frame(maxWidth: Self.maximumReadingWidth, alignment: .leading)
+                            .padding(.horizontal, horizontalInset)
+                            .padding(.vertical, 24)
+                            .frame(maxWidth: .infinity)
+                            .id(ScrollAnchor.top)
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .focusSection()
+                        .onChange(of: currentProject?.id) { _, _ in
+                            if section == .projects { scroll.scrollTo(ScrollAnchor.top, anchor: .top) }
+                        }
+                        .onChange(of: section) { _, selection in
+                            if selection == .archived { scroll.scrollTo(ScrollAnchor.top, anchor: .top) }
+                        }
                     }
                 }
             }
@@ -244,18 +203,38 @@ struct SettingsPanel: View {
         .environment(\.settingsCompactRows, compactRows)
         .zivviTypography(settings.interfaceFontSize)
         .accessibilityIdentifier("settings-panel")
-        .onChange(of: settings.acpAgents.map(\.id)) { _, ids in
+        .onChange(of: settings.acpAgents.map(\.id)) { oldIDs, ids in
+            if let selected = navigation.selectedAgentID, !ids.contains(selected),
+               let index = oldIDs.firstIndex(of: selected) {
+                navigation.selectedAgentID = ids.isEmpty ? nil : ids[min(index, ids.count - 1)]
+                if let id = navigation.selectedAgentID { agentPresentations[id]?.tab = .connection }
+            }
+            agentOrder = ids
             agentPresentations = Dictionary(uniqueKeysWithValues: ids.map { id in
-                (id, agentPresentations[id] ?? ACPAgentSettingsPresentation())
+                (id, agentPresentations[id] ?? ACPAgentSettingsPresentation(modelDirectory: settings.acpModelDirectory(for: id)))
             })
+        }
+        .onChange(of: settings.acpAgents.isEmpty, initial: true) { _, empty in
+            if empty { agentsExpanded = true }
+        }
+        .onChange(of: section, initial: true) {
+            if section == .providers, navigation.selectedAgentID == nil {
+                navigation.selectedAgentID = selectedAgentID
+            }
+        }
+        .onChange(of: providerConnectionRequest, initial: true) { _, request in
+            navigation.openConnection(request, agents: settings.acpAgents)
+            if navigation.connectionRequest != nil { agentsExpanded = true }
+        }
+        .onDisappear {
+            for agent in settings.acpAgents { settings.cancelACPCheck(agent.id) }
         }
         .onChange(of: settings.interfaceLanguage) { showsRestartPrompt = true }
         .sheet(isPresented: $showsAddAgentSheet) {
-            AddACPAgentSheet(settings: settings, existingAgents: settings.acpAgents) { profile in
-                settings.addACPAgent(profile)
-                workspace.setPreferences(settings.preferences)
-                if agentPresentations[profile.id] == nil { agentPresentations[profile.id] = ACPAgentSettingsPresentation() }
-                navigation.selectedAgentID = profile.id
+            AddACPAgentSheet(settings: settings, existingAgents: settings.acpAgents, missingBindings: missingAgentBindings) { id in
+                if agentPresentations[id] == nil { agentPresentations[id] = ACPAgentSettingsPresentation(modelDirectory: settings.acpModelDirectory(for: id)) }
+                agentsExpanded = true
+                selectAgent(id)
                 showsAddAgentSheet = false
             } onCancel: {
                 showsAddAgentSheet = false
@@ -282,26 +261,166 @@ struct SettingsPanel: View {
         }
     }
 
-    private func agentTabButton(runtimeID: String, name: String, enabled: Bool) -> some View {
-        let selected = selectedAgentID == runtimeID
-        let isDefault = settings.defaultRuntimeID == runtimeID && !settings.acpAgents.isEmpty
+    private func agentSettings(horizontalInset: CGFloat) -> some View {
+        let presentation = selectedAgentID.flatMap { agentPresentations[$0] }
+        return VStack(spacing: 0) {
+            if let presentation {
+                ACPAgentSettingsTabs(presentation: presentation)
+                    .frame(maxWidth: Self.maximumReadingWidth)
+                    .padding(.horizontal, horizontalInset)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            ScrollViewReader { scroll in
+                ScrollView {
+                    Group {
+                        if let id = selectedAgentID, let presentation = agentPresentations[id] {
+                            ACPAgentSettingsView(
+                                workspace: workspace, settings: settings, agentID: id,
+                                presentation: presentation, connectionRequest: navigation.connectionRequest,
+                                scroll: scroll, consumeConnection: consumeConnection
+                            ) {
+                                agentPresentations.removeValue(forKey: id)
+                            }
+                        } else {
+                            VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
+                                Text("暂无智能体").zivviFont(.headline)
+                                Button("添加智能体…") { showsAddAgentSheet = true }
+                                    .buttonStyle(FlatControlButtonStyle(treatment: .prominent))
+                                    .disabled(workspace.isShuttingDown || workspace.hasPendingExecutionControls)
+                            }
+                        }
+                    }
+                    .id(selectedAgentID)
+                    .frame(maxWidth: Self.maximumReadingWidth, alignment: .leading)
+                    .padding(.horizontal, horizontalInset)
+                    .padding(.top, presentation == nil ? 0 : ZivviSpacing.dialogSectionGap)
+                    .padding(.bottom, 20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .id(ScrollAnchor.top)
+                }
+                .onChange(of: selectedAgentID) {
+                    if navigation.connectionRequest == nil { scroll.scrollTo(ScrollAnchor.top, anchor: .top) }
+                }
+                .onChange(of: presentation?.tab) {
+                    if navigation.connectionRequest == nil { scroll.scrollTo(ScrollAnchor.top, anchor: .top) }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .focusSection()
+            }
+        }
+    }
+
+    private var settingsNavigation: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("设置").zivviFont(.title3, weight: .semibold)
+                .padding(.horizontal, 8).padding(.bottom, 8)
+                .accessibilityAddTraits(.isHeader)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        navigationRow(.general)
+                        navigationRow(.projects)
+                        DisclosureGroup(isExpanded: $agentsExpanded) {
+                            ForEach(settings.acpAgents) { agent in
+                                agentListRow(agent)
+                            }
+                            Button {
+                                showsAddAgentSheet = true
+                            } label: {
+                                LightningLabel("添加智能体…", icon: .plus, size: 13)
+                                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                                    .padding(.horizontal, 8)
+                            }
+                            .buttonStyle(FlatControlButtonStyle(inset: false))
+                            .padding(.leading, 12)
+                            .disabled(workspace.isShuttingDown || workspace.hasPendingExecutionControls)
+                            .accessibilityIdentifier("settings-add-agent")
+                        } label: {
+                            Text(SettingsSection.providers.title)
+                                .zivviFont(.body, weight: section == .providers ? .semibold : .regular)
+                                .frame(minHeight: 34)
+                                .padding(.leading, 8)
+                                .padding(.trailing, 3)
+                                .accessibilityHint(section == .providers && !agentsExpanded ? Text("包含当前选中的智能体") : Text(""))
+                                .accessibilityIdentifier("settings-providers")
+                        }
+                        .disclosureGroupStyle(FlatDisclosureStyle())
+                        navigationRow(.archived)
+                    }
+                    .padding(.trailing, 4)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: selectedAgentID) {
+                    if section == .providers, let selectedAgentID { scroll.scrollTo(selectedAgentID) }
+                }
+                .onMoveCommand { direction in
+                    guard direction == .up || direction == .down, let focusedAgentID,
+                          let index = agentOrder.firstIndex(of: focusedAgentID) else { return }
+                    let next = index + (direction == .down ? 1 : -1)
+                    guard agentOrder.indices.contains(next) else { return }
+                    let id = agentOrder[next]
+                    selectAgent(id)
+                    scroll.scrollTo(id)
+                    self.focusedAgentID = id
+                }
+                .focusSection()
+            }
+        }
+        .padding(12)
+    }
+
+    private func selectAgent(_ id: String) {
+        if section != .providers || selectedAgentID != id { agentPresentations[id]?.tab = .connection }
+        navigation.section = .providers
+        navigation.selectedAgentID = id
+    }
+
+    private func navigationRow(_ candidate: SettingsSection) -> some View {
+        Button { navigation.section = candidate } label: {
+            Text(candidate.title)
+                .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                .padding(.horizontal, 8)
+        }
+        .buttonStyle(FlatControlButtonStyle(isSelected: section == candidate, inset: false))
+        .accessibilityAddTraits(section == candidate ? .isSelected : [])
+        .accessibilityIdentifier("settings-\(candidate.rawValue)")
+    }
+
+    private func agentListRow(_ agent: RuntimeAgentProfile) -> some View {
+        let selected = section == .providers && selectedAgentID == agent.id
+        let status = settings.agentAvailability(for: agent).attention
         return Button {
-            navigation.selectedAgentID = runtimeID
+            selectAgent(agent.id)
         } label: {
-            HStack(spacing: 5) {
-                CodingAgentLabel(runtimeID: runtimeID, displayName: name, agents: settings.acpAgents)
-                if isDefault {
-                    Text("新会话默认")
-                        .zivviFont(.caption2, weight: .medium)
-                        .foregroundStyle(ZivviTheme.secondaryText)
+            HStack(spacing: 8) {
+                CodingAgentIcon(runtimeID: agent.id, displayName: agent.name, agents: [agent], side: 16)
+                    .accessibilityHidden(true)
+                Text(verbatim: agent.name).lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let status {
+                    LightningIconView(systemName: status.symbol, size: 11, tint: status.color)
+                        .accessibilityHidden(true)
+                        .help(status.title)
                 }
             }
-            .opacity(enabled ? 1 : 0.55)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
+            .frame(minHeight: 32)
+            .padding(.horizontal, 8)
         }
-        .buttonStyle(FlatControlButtonStyle(isSelected: selected, inset: false, cornerRadius: 8))
+        .buttonStyle(FlatControlButtonStyle(isSelected: selected, hasKeyboardFocus: focusedAgentID == agent.id, inset: false))
+        .focused($focusedAgentID, equals: agent.id)
+        .help(agent.name)
+        .accessibilityValue(status.map { Text($0.title) } ?? Text(""))
         .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("settings-agent-\(agent.id)")
+        .padding(.leading, 12)
+    }
+
+    private var missingAgentBindings: [AddACPAgentSheet.MissingAgentBinding] {
+        var seen = Set(settings.acpAgents.map(\.id))
+        return workspace.state.sessions.reversed().compactMap { session in
+            guard session.isACPRuntime, seen.insert(session.runtimeID).inserted else { return nil }
+            return .init(id: session.runtimeID, sessionTitle: session.displayTitle)
+        }
     }
 
     private func finishRestartPrompt() {
@@ -316,15 +435,17 @@ struct SettingsPanel: View {
 }
 
 private struct SettingsHeader: View {
-    let section: SettingsSection
+    let section: SettingsSection?
     let leadingInset: CGFloat
     let close: () -> Void
 
     var body: some View {
         HStack {
-            Text(section.title)
-                .zivviFont(.title3, weight: .semibold)
-                .accessibilityAddTraits(.isHeader)
+            if let section {
+                Text(section.title)
+                    .zivviFont(.title3, weight: .semibold)
+                    .accessibilityAddTraits(.isHeader)
+            }
             Spacer()
             Button(action: close) {
                 IconButtonLabel(systemName: "xmark", weight: .medium)
@@ -378,43 +499,6 @@ extension View {
     }
 
     func settingsRowInsets() -> some View { padding(.vertical, ZivviSpacing.dialogItemGap) }
-}
-
-private struct SettingsNavigation: View {
-    @Binding var selection: SettingsSection
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("设置").zivviFont(.title3, weight: .semibold).padding(.horizontal, 8).padding(.bottom, 8)
-                .accessibilityAddTraits(.isHeader)
-            ForEach(SettingsSection.allCases) { section in
-                Button { selection = section } label: {
-                    HStack(spacing: 10) {
-                        Group {
-                            switch section {
-                            case .general: LightningBrandIconView(.settings, size: 15)
-                            case .projects: LightningBrandIconView(.files, size: 15)
-                            case .providers: LightningBrandIconView(.model, size: 15)
-                            case .archived: LightningIconView(.archivebox, size: 15)
-                            }
-                        }
-                        .frame(width: 16)
-                        Text(section.title)
-                        Spacer(minLength: 0)
-                    }
-                    .foregroundStyle(selection == section ? ZivviTheme.primaryText : ZivviTheme.secondaryText)
-                    .padding(.vertical, 7)
-                    .padding(.horizontal, 8)
-                }
-                .buttonStyle(FlatControlButtonStyle(isSelected: selection == section, inset: false))
-                .accessibilityAddTraits(selection == section ? .isSelected : [])
-                .accessibilityIdentifier("settings-\(section.rawValue)")
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(12)
-        .focusSection()
-    }
 }
 
 private struct GeneralSettingsView: View {

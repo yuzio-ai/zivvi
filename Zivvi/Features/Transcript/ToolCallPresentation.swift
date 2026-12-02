@@ -97,6 +97,7 @@ struct ToolCallPresentation {
     enum Parameters {
         case command(String)
         case edit(RuntimeTool.EditArguments)
+        case edits(RuntimeTool.EditPreview)
         case read(Read)
         case search(Search)
         case list(Directory)
@@ -122,6 +123,7 @@ struct ToolCallPresentation {
                 return .command(command.command)
             }
         case .edit:
+            if let preview = summary.editPreview { return .edits(preview) }
             if let edit = summary.editArguments ?? (try? RuntimeTool.EditArguments.decodeToolArguments(from: Data(arguments.utf8))),
                edit.path.contains(where: { !$0.isWhitespace }), edit.replacementCount > 0 {
                 return .edit(edit)
@@ -152,7 +154,7 @@ struct ToolCallPresentation {
     var operationLabel: LocalizedStringResource? {
         switch parameters {
         case .command: "运行"
-        case .edit: "编辑"
+        case .edit, .edits: "编辑"
         case .read: "读取"
         case .search: "搜索"
         case .list: "列出目录"
@@ -168,6 +170,8 @@ struct ToolCallPresentation {
             return command.split(maxSplits: 1, whereSeparator: \.isNewline).first.map(String.init) ?? ""
         case .edit(let edit):
             return Self.fileName(edit.path)
+        case .edits(let preview):
+            return String(localized: "\(preview.fileCount) 个文件")
         case .read(let read):
             return Self.fileName(read.path)
         case .list(let directory):
@@ -188,7 +192,7 @@ struct ToolCallPresentation {
 
     var isFileOperation: Bool {
         switch parameters {
-        case .edit, .read, .write, .list: true
+        case .edit, .edits, .read, .write, .list: true
         case .command, .search, .find, .raw: false
         }
     }
@@ -196,6 +200,7 @@ struct ToolCallPresentation {
     var qualifiers: [LocalizedStringResource] {
         switch parameters {
         case .edit(let edit): ["\(edit.replacementCount) 处替换"]
+        case .edits(let preview): ["\(preview.replacementCount) 处替换"]
         case .read(let read): read.rangeLabels
         case .search(let search), .find(let search):
             if let path = search.path, !path.isEmpty { ["在 \(path)"] } else { [] }
@@ -226,6 +231,8 @@ struct ToolCallPresentation {
             return edit.replacementCount > 1
                 ? String(localized: "编辑 \(name) · \(edit.replacementCount) 处替换")
                 : String(localized: "编辑 \(name)")
+        case .edits(let preview):
+            return String(localized: "编辑 \(preview.fileCount) 个文件")
         case .read(let read):
             let name = Self.fileName(read.path)
             if let offset = read.offset, let limit = read.limit, limit > 0 {
@@ -294,6 +301,24 @@ struct ToolCallPresentation {
                 return nil
             }
             return (key, formatted)
+        }
+    }
+
+    func historyFilePath(for edit: RuntimeTool.EditArguments) -> String? {
+        if case .edits = parameters { return edit.path }
+        return summary.editArgumentsFromContent == true ? edit.path : nil
+    }
+
+    func edit(forPath path: String?) -> RuntimeTool.EditArguments? {
+        switch parameters {
+        case .edit(let edit):
+            guard path.map({ edit.path.utf8.elementsEqual($0.utf8) }) ?? true else { return nil }
+            return edit
+        case .edits(let preview):
+            guard let path else { return nil }
+            return preview.files.first { $0.path.utf8.elementsEqual(path.utf8) }
+        default:
+            return nil
         }
     }
 

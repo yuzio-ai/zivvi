@@ -13,12 +13,11 @@ enum InterfaceLanguage: String, CaseIterable {
 
     static let preference = "interface-language"
 
-    static var saved: Self {
-        UserDefaults.standard.string(forKey: preference).flatMap(Self.init(rawValue:)) ?? .system
+    static func saved(in defaults: UserDefaults) -> Self {
+        defaults.string(forKey: preference).flatMap(Self.init(rawValue:)) ?? .system
     }
 
-    func save() {
-        let defaults = UserDefaults.standard
+    func save(to defaults: UserDefaults) {
         defaults.set(rawValue, forKey: Self.preference)
         if self == .system {
             defaults.removeObject(forKey: "AppleLanguages")
@@ -33,11 +32,11 @@ enum ComposerSendShortcut: String, CaseIterable {
 
     static let preference = "composer-send-shortcut"
 
-    static var saved: Self {
-        UserDefaults.standard.string(forKey: preference).flatMap(Self.init(rawValue:)) ?? .commandReturn
+    static func saved(in defaults: UserDefaults) -> Self {
+        defaults.string(forKey: preference).flatMap(Self.init(rawValue:)) ?? .commandReturn
     }
 
-    func save() { UserDefaults.standard.set(rawValue, forKey: Self.preference) }
+    func save(to defaults: UserDefaults) { defaults.set(rawValue, forKey: Self.preference) }
 
     var title: LocalizedStringResource {
         switch self {
@@ -61,6 +60,12 @@ enum ComposerSendShortcut: String, CaseIterable {
     }
 }
 
+struct ACPNewAgentVerification: Sendable {
+    let profile: RuntimeAgentProfile
+    let result: RuntimeConnectionCheckResult
+    let executableIdentity: RuntimeACPExecutableApproval?
+}
+
 @MainActor @Observable final class AppSettings {
     nonisolated static func isValidACPToolSearchPath(_ path: String) -> Bool {
         ACPConfiguration.isValidToolSearchPath(path)
@@ -71,25 +76,28 @@ enum ComposerSendShortcut: String, CaseIterable {
     }
 
     private static let antigravityQuotaPreference = "show-antigravity-quota"
+    private let defaults: UserDefaults
     let notifications: TaskNotifications
     var showsAntigravityQuota: Bool {
-        didSet { UserDefaults.standard.set(showsAntigravityQuota, forKey: Self.antigravityQuotaPreference) }
+        didSet { defaults.set(showsAntigravityQuota, forKey: Self.antigravityQuotaPreference) }
     }
     var composerSendShortcut: ComposerSendShortcut {
-        didSet { composerSendShortcut.save() }
+        didSet { composerSendShortcut.save(to: defaults) }
     }
     var interfaceLanguage: InterfaceLanguage {
-        didSet { interfaceLanguage.save() }
+        didSet { interfaceLanguage.save(to: defaults) }
     }
     var interfaceFontSize: InterfaceFontSize {
-        didSet { interfaceFontSize.save() }
+        didSet { interfaceFontSize.save(to: defaults) }
     }
     var fileOpen: FileOpenConfiguration {
-        didSet { fileOpen.save() }
+        didSet { fileOpen.save(to: defaults) }
     }
     private let detectedProxy: String
     private let launchProxyOverride: String?
     private let initialWorkspace: URL?
+    @ObservationIgnored private let probeACPHandshake: @Sendable (ACPConfiguration) async
+        -> (result: RuntimeConnectionCheckResult, cleanup: ACPProbeCleanupPending?)
     private weak var workspace: WorkspaceController?
     @ObservationIgnored var isWorkbenchForegroundActive: @MainActor () -> Bool = { false }
     private let acpClientPermissions = ACPClientPermissionStore()
@@ -98,9 +106,12 @@ enum ComposerSendShortcut: String, CaseIterable {
     @ObservationIgnored private var acpPoolSequence = 0
     @ObservationIgnored private var acpPoolObserver: Task<Void, Never>?
     @ObservationIgnored private var acpRetirementObserver: Task<Void, Never>?
+    private var liveACPAgentVersions: [String: (status: ACPPoolStatus, version: String)] = [:]
+    private var liveACPAuthentication: [String: (status: ACPPoolStatus, value: RuntimeAgentAuthentication)] = [:]
     var acpPoolStatuses: [String: ACPPoolStatus] { workspace?.agentConnectionStatuses ?? [:] }
     private let loginTerminal = ACPLoginTerminal()
     @ObservationIgnored private var authenticationControl: ACPAgentConnection?
+    @ObservationIgnored private var authenticationCloses: [ObjectIdentifier: Task<Void, Error>] = [:]
     @ObservationIgnored private var historyControls: [ObjectIdentifier: ACPAgentConnection] = [:]
     @ObservationIgnored private var openingAuthenticationControl = false
     @ObservationIgnored private var authenticationShuttingDown = false
@@ -112,7 +123,7 @@ enum ComposerSendShortcut: String, CaseIterable {
             let changed = oldValue.filter { previous in
                 guard let agent = current[previous.id] else { return true }
                 return previous.executablePath != agent.executablePath || previous.arguments != agent.arguments ||
-                    previous.toolSearchPaths != agent.toolSearchPaths || previous.enabled != agent.enabled ||
+                    previous.toolSearchPaths != agent.toolSearchPaths ||
                     previous.clientPermissions != agent.clientPermissions
             }
             scheduleACPConnectionSync(retiring: Set(changed.map(\.id)))
@@ -120,14 +131,29 @@ enum ComposerSendShortcut: String, CaseIterable {
     }
     var defaultRuntimeID: String?
     private enum ACPSettingsOperation: Equatable {
-        case configuration, modelPreferences, authentication
+        case configuration, modelPreferences, authentication, onboardingCompletion
     }
     private var acpSettingsOperations: [String: ACPSettingsOperation] = [:]
+    @ObservationIgnored private var acpModelDirectories: [String: ModelDirectoryState] = [:]
+    private enum ACPProbeScope: Hashable {
+        case adding, configuration(String)
+    }
+    @ObservationIgnored private var acpProbeCleanups: [ACPProbeScope: [UUID: ACPProbeCleanupPending]] = [:]
+    @ObservationIgnored private var acpProbeStops: [UUID: @MainActor () async -> Void] = [:]
     @ObservationIgnored private var acpTerminalCleanups: [String: RuntimeTerminalCleanupPending] = [:]
     private(set) var environmentSaveErrors: [String: String] = [:]
+    private var acpLatestModelOptions: [String: RuntimeConfigurationOptions] = [:]
+    private var acpLatestReasoningOptions: [String: (modelID: String, options: RuntimeConfigurationOptions)] = [:]
+    private var acpUseEvidence: [String: (revision: Int, canUse: Bool, observedAt: Date)] = [:]
+
+    @MainActor private final class ACPEvidenceTicket {
+        var revision: Int
+        init(_ revision: Int) { self.revision = revision }
+    }
     private var acpConfigurationRevisionCounter = 0
     private var acpConfigurationRevisions: [String: Int] = [:]
     private var checkedACPRevisions: [String: Int] = [:]
+    @ObservationIgnored private var observedACPExecutables: [String: RuntimeACPExecutableApproval] = [:]
     private struct ACPCheckRequest {
         let id: UUID
         let task: Task<Void, Never>
@@ -142,57 +168,39 @@ enum ComposerSendShortcut: String, CaseIterable {
     let stateURL: URL
     let launchDirectory: URL
     let launchDirectoryRestored: Bool
-    init(composerSendShortcut: ComposerSendShortcut? = nil) {
-        let defaults = UserDefaults.standard
-        if Bundle.main.bundleIdentifier == "ai.yuzio.zivvi",
-           ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-            Self.migrateLegacyPreferences(in: defaults, to: "ai.yuzio.zivvi")
-        }
-        self.composerSendShortcut = composerSendShortcut ?? .saved
+    init(
+        composerSendShortcut: ComposerSendShortcut? = nil,
+        defaults: UserDefaults = .standard,
+        arguments: [String] = CommandLine.arguments,
+        applicationSupport: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0],
+        probeACPHandshake: @escaping @Sendable (ACPConfiguration) async
+            -> (result: RuntimeConnectionCheckResult, cleanup: ACPProbeCleanupPending?) = ACPRuntime.verifyHandshakeRecordingCleanup
+    ) {
+        self.probeACPHandshake = probeACPHandshake
+        self.defaults = defaults
+        self.composerSendShortcut = composerSendShortcut ?? .saved(in: defaults)
         notifications = TaskNotifications(defaults: defaults)
         showsAntigravityQuota = defaults.bool(forKey: Self.antigravityQuotaPreference)
         launchDirectoryRestored = RelaunchWorkingDirectory.restore()
         launchDirectory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
-        let args = CommandLine.arguments
         let diagnostic = Bundle.main.url(forResource: "DiagnosticsConfiguration", withExtension: "json").flatMap { try? Data(contentsOf: $0) }.flatMap { try? JSONDecoder().decode([String:String].self, from: $0) } ?? [:]
         func option(_ name: String) -> String? {
-            guard let i = args.firstIndex(of: name), args.indices.contains(i+1) else { return diagnostic[name] }
-            return args[i+1]
+            guard let i = arguments.firstIndex(of: name), arguments.indices.contains(i + 1) else { return diagnostic[name] }
+            return arguments[i + 1]
         }
         diagnosticAppearance = diagnostic["--appearance"].flatMap { $0 == "dark" ? .dark : $0 == "light" ? .light : nil }
         diagnosticWindowWidth = diagnostic["--window-width"].flatMap(Double.init).flatMap { $0.isFinite && $0 > 0 ? CGFloat($0) : nil }
-        interfaceLanguage = InterfaceLanguage.saved
-        interfaceFontSize = InterfaceFontSize.saved()
-        fileOpen = .saved
+        interfaceLanguage = InterfaceLanguage.saved(in: defaults)
+        interfaceFontSize = InterfaceFontSize.saved(in: defaults)
+        fileOpen = .saved(in: defaults)
         detectedProxy = ACPConfiguration.detectedProxy()
         launchProxyOverride = option("--proxy")
-        fake = args.contains("--fake") || diagnostic["--fake"] == "true"
+        fake = arguments.contains("--fake") || diagnostic["--fake"] == "true"
         initialWorkspace = option("--workspace").map { URL(fileURLWithPath: $0) }
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let stateDirectory = option("--state-dir").map { URL(fileURLWithPath: $0).standardizedFileURL }
-        stateURL = Self.workspaceStoreURL(stateDirectory: stateDirectory, applicationSupport: support)
-        pastedImagesDirectory = Self.defaultPastedImagesDirectory(stateDirectory: stateDirectory, applicationSupport: support)
-    }
-
-    static func migrateLegacyPreferences(in defaults: UserDefaults, from source: String = "ai.yuzio.pikachu",
-                                         to destination: String) {
-        let marker = "did-import-pikachu-preferences"
-        var current = defaults.persistentDomain(forName: destination) ?? [:]
-        guard current[marker] == nil else { return }
-        let legacy = defaults.persistentDomain(forName: source) ?? [:]
-        if current[InterfaceLanguage.preference] == nil, current["AppleLanguages"] == nil {
-            current[InterfaceLanguage.preference] = legacy[InterfaceLanguage.preference]
-            current["AppleLanguages"] = legacy["AppleLanguages"]
-        }
-        if current[FileOpenConfiguration.preferenceKey] == nil, current[FileOpenConfiguration.commandKey] == nil {
-            current[FileOpenConfiguration.commandKey] = legacy[FileOpenConfiguration.commandKey]
-        }
-        for key in [ComposerSendShortcut.preference, InterfaceFontSize.preferenceKey,
-                   FileOpenConfiguration.preferenceKey, TaskNotifications.preference] where current[key] == nil {
-            current[key] = legacy[key]
-        }
-        current[marker] = true
-        defaults.setPersistentDomain(current, forName: destination)
+        stateURL = Self.workspaceStoreURL(stateDirectory: stateDirectory, applicationSupport: applicationSupport)
+        pastedImagesDirectory = Self.defaultPastedImagesDirectory(stateDirectory: stateDirectory,
+                                                                 applicationSupport: applicationSupport)
     }
 
     nonisolated static func workspaceStoreURL(stateDirectory: URL?, applicationSupport: URL) -> URL {
@@ -202,12 +210,7 @@ enum ComposerSendShortcut: String, CaseIterable {
     }
 
     private nonisolated static func workspaceSupportDirectory(in applicationSupport: URL) -> URL {
-        // Reopen the original store in place, including its WAL, history, and cleanup receipts.
-        let legacy = applicationSupport.appendingPathComponent("Pikachu", isDirectory: true)
-        if FileManager.default.fileExists(atPath: legacy.appendingPathComponent("Workspace/workspace.store").path) {
-            return legacy
-        }
-        return applicationSupport.appendingPathComponent("Zivvi", isDirectory: true)
+        applicationSupport.appendingPathComponent("Zivvi", isDirectory: true)
     }
 
     nonisolated static func defaultPastedImagesDirectory(
@@ -239,10 +242,12 @@ enum ComposerSendShortcut: String, CaseIterable {
         panel.allowsMultipleSelection = true
         return panel.runModal() == .OK ? panel.urls.map(\.standardizedFileURL.path) : []
     }
-    func bootstrap(with lock: WorkspaceLaunchLock) async throws -> WorkspaceController {
+    func bootstrap(with lock: WorkspaceLaunchLock, store providedStore: (any WorkspaceStore)? = nil) async throws -> WorkspaceController {
         let url = lock.storeURL
         let cleanupRoot = url.appendingPathExtension("handoff-cleanup")
-        let store = try await Task.detached { try SwiftDataWorkspaceStore(url: url) }.value
+        let store: any WorkspaceStore
+        if let providedStore { store = providedStore }
+        else { store = try await Task.detached { try SwiftDataWorkspaceStore(url: url) }.value }
         let workspace = WorkspaceController(store: store, validateWorktree: { project, path in
             await GitRepositoryInspector.isUsableWorktree(path, in: project)
         }, verifyHandoffCleanup: { id in
@@ -257,15 +262,28 @@ enum ComposerSendShortcut: String, CaseIterable {
             }
             var config = acpConfiguration(for: agent, workspace: URL(fileURLWithPath: launch.workingDirectory))
             config.expectedSessionID = reference.runtimeSessionID
+            if reference.runtimeSessionID != nil, let directories = reference.approvedAdditionalDirectories {
+                config.setApprovedAdditionalDirectories(directories)
+            }
             config.initialModeID = reference.runtimeModeID
             config.clientPermissions = agent.clientPermissions
             config.permissionStore = acpClientPermissions
             if let id = launch.handoffCleanupID { config.handoffCleanup = .init(root: cleanupRoot, id: id) }
+            let evidence = ACPEvidenceTicket(acpConfigurationRevision(for: agent.id))
             return ACPRuntime(
                 configuration: config,
                 pool: acpPool,
-                authenticationTransaction: acpAuthenticationTransaction(for: agent.id),
-                terminalAuthenticator: trackedACPTerminalAuthenticator(for: agent.id, using: loginTerminal.authenticator)
+                authenticationTransaction: { [weak self] operation in
+                    guard let self else { throw CancellationError() }
+                    let currentRevision = self.acpConfigurationRevision(for: agent.id)
+                    guard evidence.revision == currentRevision else { throw CancellationError() }
+                    try await self.performACPAuthentication(for: agent.id, operation: operation)
+                    evidence.revision = self.acpConfigurationRevision(for: agent.id)
+                },
+                terminalAuthenticator: trackedACPTerminalAuthenticator(for: agent.id, using: loginTerminal.authenticator),
+                observeConnectionEvidence: { [weak self] canUse in
+                    self?.recordACPEvidence(canUse, for: agent.id, revision: evidence.revision)
+                }
             )
         })
         workspace.generateSessionTitle = { [weak self] settings, text in
@@ -283,6 +301,8 @@ enum ComposerSendShortcut: String, CaseIterable {
         let preferences = workspace.state.preferences
         acpAgents = preferences.acpAgents ?? []
         defaultRuntimeID = preferences.resolvedDefaultRuntimeID
+        let initialConfigurations = acpAgents.map { acpConfiguration(for: $0, workspace: url.deletingLastPathComponent()) }
+        invalidateChangedExecutableApprovals(initialConfigurations)
         if workspace.initialized, workspace.storageError == nil, !fake {
             acpReceiptRoot = cleanupRoot
             acpPoolObserver?.cancel()
@@ -290,6 +310,20 @@ enum ComposerSendShortcut: String, CaseIterable {
                 for await (id, status) in acpPool.statuses {
                     guard let self else { return }
                     self.workspace?.setAgentConnectionStatus(status, for: id)
+                    guard let versionedStatus = Self.versionedConnectionStatus(status),
+                          let agent = self.acpAgents.first(where: { $0.id == id && $0.enabled }) else {
+                        self.liveACPAgentVersions[id] = nil
+                        self.liveACPAuthentication[id] = nil
+                        continue
+                    }
+                    let config = self.acpConfiguration(for: agent, workspace: cleanupRoot)
+                    let version = await acpPool.reportedAgentVersion(for: config, status: versionedStatus)
+                    let authentication = await acpPool.reportedAuthentication(for: config, status: versionedStatus)
+                    guard !Task.isCancelled,
+                          let current = self.acpAgents.first(where: { $0.id == id && $0.enabled }),
+                          self.acpConfiguration(for: current, workspace: cleanupRoot) == config else { continue }
+                    self.liveACPAgentVersions[id] = version.map { (versionedStatus, $0) }
+                    self.liveACPAuthentication[id] = authentication.map { (versionedStatus, $0) }
                 }
             }
             acpRetirementObserver?.cancel()
@@ -316,7 +350,7 @@ enum ComposerSendShortcut: String, CaseIterable {
 
     private var titleGenerationAgents: [RuntimeAgentProfile] {
         acpAgents.filter { agent in
-            agent.enabled && (agent.registryID == "claude-acp"
+            agent.eligibleAsDefault && (agent.registryID == "claude-acp"
                 || (agent.executablePath as NSString).lastPathComponent == "claude-agent-acp")
         }
     }
@@ -379,6 +413,7 @@ enum ComposerSendShortcut: String, CaseIterable {
             launchProxyOverride: launchProxyOverride,
             toolSearchPaths: agent.toolSearchPaths
         )
+        config.executableApproval = agent.executableApproval
         config.clientPermissions = agent.clientPermissions
         config.permissionStore = acpClientPermissions
         return config
@@ -394,8 +429,52 @@ enum ComposerSendShortcut: String, CaseIterable {
         guard let receipts = acpReceiptRoot else { return }
         acpPoolSequence += 1
         let directory = receipts.appendingPathComponent("working-directory", isDirectory: true)
-        let configs = acpAgents.filter(\.enabled).map { acpConfiguration(for: $0, workspace: directory) }
-        await acpPool.configure(configs, receipts: receipts, sequence: acpPoolSequence)
+        let configurations = acpAgents.map { acpConfiguration(for: $0, workspace: directory) }
+        if invalidateChangedExecutableApprovals(configurations) { return }
+        let disabled = Set(acpAgents.filter { !$0.enabled }.map(\.id))
+        let enabled = configurations.filter { !disabled.contains($0.runtimeID) }
+        await acpPool.configure(enabled, receipts: receipts, sequence: acpPoolSequence, disabledAgents: disabled)
+    }
+
+    @discardableResult
+    private func invalidateChangedExecutableApprovals(_ configurations: [ACPConfiguration]) -> Bool {
+        let enabled = Set(acpAgents.filter(\.enabled).map(\.id))
+        var changed: [String: String] = [:]
+        for config in configurations {
+            let identity = RuntimeACPExecutableApproval.capture(config.executable)
+            observeACPExecutable(identity, for: config.runtimeID)
+            if let expected = config.executableApproval, expected != identity, enabled.contains(config.runtimeID) {
+                changed[config.runtimeID] = config.executable.path
+            }
+        }
+        guard !changed.isEmpty else { return false }
+        acpAgents = acpAgents.map { profile in
+            guard changed[profile.id] != nil else { return profile }
+            var disabled = profile
+            disabled.enabled = false
+            return disabled
+        }
+        workspace?.setPreferences(preferences)
+        for (id, path) in changed { recordACPVerification(executableChangedResult(for: id, path: path)) }
+        return true
+    }
+
+    func refreshACPExecutableResolution(for agentID: String) async {
+        guard let profile = acpAgents.first(where: { $0.id == agentID }) else { return }
+        let revision = acpConfigurationRevision(for: agentID)
+        let identity = await Task.detached {
+            let executable = ACPExecutableLookup().launchURL(for: profile.executablePath, toolDirectories: profile.toolSearchPaths)
+            return RuntimeACPExecutableApproval.capture(executable)
+        }.value
+        guard !Task.isCancelled, revision == acpConfigurationRevision(for: agentID) else { return }
+        observeACPExecutable(identity, for: agentID)
+    }
+
+    private func observeACPExecutable(_ identity: RuntimeACPExecutableApproval, for agentID: String) {
+        if let previous = observedACPExecutables.updateValue(identity, forKey: agentID), previous != identity {
+            liveACPAgentVersions.removeValue(forKey: agentID)
+            advanceACPConfigurationRevision(for: agentID)
+        }
     }
 
     func retryACPConnection(_ agentID: String) async { await acpPool.retry(agentID) }
@@ -404,7 +483,68 @@ enum ComposerSendShortcut: String, CaseIterable {
         await acpPool.refreshAfterExternalAuthentication(agentID)
     }
 
-    func stopACPConnections(force: Bool = false) async -> Bool { await acpPool.shutdown(force: force) }
+    func stopACPConnections(force: Bool = false) async -> Bool {
+        for stop in Array(acpProbeStops.values) { await stop() }
+        var probesClean = true
+        for scope in Array(acpProbeCleanups.keys) {
+            do { try await confirmACPProbeCleanup(in: scope) }
+            catch { probesClean = false }
+        }
+        let connectionsClean = await acpPool.shutdown(force: force)
+        return connectionsClean && probesClean
+    }
+
+    private func runACPProbe<Value: Sendable>(_ operation: @escaping @MainActor () async throws -> Value) async throws -> Value {
+        guard !authenticationShuttingDown else { throw CancellationError() }
+        try Task.checkCancellation()
+        let request = UUID()
+        let task = Task { try await operation() }
+        acpProbeStops[request] = {
+            task.cancel()
+            _ = await task.result
+        }
+        defer { acpProbeStops.removeValue(forKey: request) }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func confirmACPProbeCleanup(in scope: ACPProbeScope) async throws {
+        for (id, cleanup) in acpProbeCleanups[scope] ?? [:] {
+            do {
+                try await Task.detached { try cleanup.confirm() }.value
+                acpProbeCleanups[scope]?.removeValue(forKey: id)
+                if acpProbeCleanups[scope]?.isEmpty == true { acpProbeCleanups.removeValue(forKey: scope) }
+            } catch {
+                throw cleanup.failure
+            }
+        }
+    }
+
+    private func verifyACPHandshake(_ config: ACPConfiguration, in scope: ACPProbeScope,
+                                    inspectAvailability: Bool = false) async -> RuntimeConnectionCheckResult {
+        do {
+            try await confirmACPProbeCleanup(in: scope)
+            return try await runACPProbe {
+                let verification = if inspectAvailability {
+                    await ACPRuntime.verifyClosableSessionRecordingCleanup(config)
+                } else {
+                    await self.probeACPHandshake(config)
+                }
+                if let cleanup = verification.cleanup {
+                    self.acpProbeCleanups[scope, default: [:]][UUID()] = cleanup
+                }
+                return verification.result
+            }
+        } catch let failure as RuntimeFailure {
+            return .init(runtimeID: config.runtimeID, executablePath: config.executable.path,
+                         cleanupUnconfirmed: true, detail: failure.detail)
+        } catch {
+            return .init(runtimeID: config.runtimeID, executablePath: config.executable.path)
+        }
+    }
 
     func resumeACPConnections() async {
         await acpPool.resume()
@@ -420,8 +560,50 @@ enum ComposerSendShortcut: String, CaseIterable {
         guard let agent = acpAgents.first(where: { $0.id == agentID && $0.enabled }) else {
             throw RuntimeFailure(.setup, String(localized: "所选 ACP Agent 未配置或已停用。请在「设置 → 智能体」中检查。"))
         }
+        let revision = acpConfigurationRevision(for: agentID)
+        let scope = ACPProbeScope.configuration(agentID)
+        try await confirmACPProbeCleanup(in: scope)
+        try Task.checkCancellation()
+        guard acpConfigurationRevision(for: agentID) == revision,
+              !isChangingACPConfiguration(for: agentID) else { throw CancellationError() }
         let configuration = acpConfiguration(for: agent, workspace: FileManager.default.temporaryDirectory)
-        return try await ACPRuntime.inspectModels(configuration, model: model)
+        let identity = RuntimeACPExecutableApproval.capture(configuration.executable)
+        observeACPExecutable(identity, for: agentID)
+        guard acpConfigurationRevision(for: agentID) == revision else {
+            throw RuntimeFailure(.setup, String(localized: "可执行文件在验证期间发生变化，请重新检测。"))
+        }
+        let options: RuntimeConfigurationOptions
+        do {
+            options = try await runACPProbe {
+                do {
+                    return try await ACPRuntime.inspectModels(configuration, model: model)
+                } catch let cleanup as ACPProbeCleanupPending {
+                    self.acpProbeCleanups[scope, default: [:]][UUID()] = cleanup
+                    throw cleanup.failure
+                }
+            }
+        } catch let failure as RuntimeFailure {
+            if !Task.isCancelled, failure.kind == .authentication {
+                recordACPEvidence(false, for: agentID, revision: revision)
+            }
+            throw failure
+        }
+        try Task.checkCancellation()
+        guard acpConfigurationRevision(for: agentID) == revision else { throw CancellationError() }
+        await refreshACPExecutableResolution(for: agentID)
+        guard acpConfigurationRevision(for: agentID) == revision else { throw CancellationError() }
+        if let model { acpLatestReasoningOptions[agentID] = (model.identity, options) }
+        else { acpLatestModelOptions[agentID] = options }
+        recordACPEvidence(true, for: agentID, revision: revision)
+        return options
+    }
+
+    func cachedACPModelOptions(for agentID: String, model: RuntimeModel? = nil) -> RuntimeConfigurationOptions? {
+        if let model {
+            guard let cached = acpLatestReasoningOptions[agentID], cached.modelID == model.identity else { return nil }
+            return cached.options
+        }
+        return acpLatestModelOptions[agentID]
     }
 
     var hasPendingTerminalLogin: Bool { loginTerminal.hasPendingLogin }
@@ -478,20 +660,49 @@ enum ComposerSendShortcut: String, CaseIterable {
                 throw error
             }
         }
+        return try await openACPAuthenticationControl(
+            acpConfiguration(for: agent, workspace: FileManager.default.temporaryDirectory)
+        )
+    }
+
+    func openNewACPAuthenticationControl(_ verification: ACPNewAgentVerification) async throws -> any RuntimeAgentControl {
+        let profile = verification.profile
+        guard verification.result.authRequired, !verification.result.cleanupUnconfirmed,
+              let identity = verification.executableIdentity,
+              !acpAgents.contains(where: { $0.id == profile.id }),
+              RuntimeACPExecutableApproval.capture(URL(fileURLWithPath: profile.executablePath)) == identity else {
+            throw RuntimeFailure(.setup, String(localized: "执行目标已变更，请重新确认添加。"))
+        }
+        try await confirmACPProbeCleanup(in: .adding)
+        var configuration = acpConfiguration(for: profile, workspace: FileManager.default.temporaryDirectory)
+        configuration.executable = URL(fileURLWithPath: profile.executablePath)
+        configuration.executableApproval = identity
+        configuration.environmentOverrides = [:]
+        configuration.clientPermissions = []
+        return try await openACPAuthenticationControl(configuration)
+    }
+
+    private func openACPAuthenticationControl(_ configuration: ACPConfiguration) async throws -> any RuntimeAgentControl {
+        guard !authenticationShuttingDown else { throw CancellationError() }
         guard !openingAuthenticationControl else {
             throw RuntimeFailure(.connection, String(localized: "ACP 登录连接正在打开或关闭，请重试。"))
         }
         openingAuthenticationControl = true
         defer { openingAuthenticationControl = false }
-        if let authenticationControl { try await closeAuthenticationControl(authenticationControl) }
+        if let authenticationControl {
+            guard !(await authenticationControl.isConnected) else {
+                throw RuntimeFailure(.connection, String(localized: "另一项登录操作正在进行，请关闭后重试。"))
+            }
+            try await closeAuthenticationControl(authenticationControl)
+        }
         try Task.checkCancellation()
         guard !authenticationShuttingDown else { throw CancellationError() }
         if loginTerminal.hasUnconfirmedCleanup {
             throw RuntimeFailure(.supervision, String(localized: "ACP 登录终端的进程清理未确认。"))
         }
         let current = ACPAgentConnection(
-            configuration: acpConfiguration(for: agent, workspace: FileManager.default.temporaryDirectory),
-            terminalAuthenticator: trackedACPTerminalAuthenticator(for: agentID, using: loginTerminal.authenticator)
+            configuration: configuration,
+            terminalAuthenticator: trackedACPTerminalAuthenticator(for: configuration.runtimeID, using: loginTerminal.authenticator)
         )
         authenticationControl = current
         do {
@@ -529,11 +740,77 @@ enum ComposerSendShortcut: String, CaseIterable {
     }
 
     private func closeAuthenticationControl(_ control: ACPAgentConnection) async throws {
-        try await control.close()
+        let key = ObjectIdentifier(control)
+        if let closing = authenticationCloses[key] { return try await closing.value }
+        let closing = Task { try await control.close() }
+        authenticationCloses[key] = closing
+        defer { authenticationCloses[key] = nil }
+        try await closing.value
         if authenticationControl === control { authenticationControl = nil }
     }
 
+    func acpModelDirectory(for agentID: String) -> ModelDirectoryState {
+        if let directory = acpModelDirectories[agentID] { return directory }
+        let directory = ModelDirectoryState()
+        acpModelDirectories[agentID] = directory
+        return directory
+    }
+
     func isCheckingACP(_ agentID: String) -> Bool { acpCheckTasks[agentID] != nil }
+
+    func cancelACPCheck(_ agentID: String) {
+        acpCheckTasks[agentID]?.task.cancel()
+    }
+
+    func verifyNewACPAgent(_ profile: RuntimeAgentProfile,
+                           approvedIdentity: RuntimeACPExecutableApproval? = nil,
+                           inspectAvailability: Bool = false) async -> ACPNewAgentVerification {
+        let configuredAgents = acpAgents
+        let executable = URL(fileURLWithPath: profile.executablePath)
+        if let failure = acpTerminalCleanupFailure(for: profile.id) {
+            return .init(profile: profile, result: .init(runtimeID: profile.id, executablePath: executable.path,
+                         cleanupUnconfirmed: true, detail: failure.detail), executableIdentity: nil)
+        }
+        let identity = await Task.detached {
+            let lookup = ACPExecutableLookup()
+            let duplicate = configuredAgents.contains { $0.id == profile.id || lookup.matchesLaunch(profile, $0) }
+            return duplicate ? nil : RuntimeACPExecutableApproval.capture(executable)
+        }.value
+        guard let identity else {
+            return .init(profile: profile, result: .init(runtimeID: profile.id, executablePath: profile.executablePath,
+                                      detail: String(localized: "该启动配置已经添加。请更改可执行文件、参数或工具目录。")),
+                         executableIdentity: nil)
+        }
+        if let approvedIdentity, identity != approvedIdentity {
+            return .init(profile: profile, result: executableChangedResult(for: profile.id, path: profile.executablePath),
+                         executableIdentity: nil)
+        }
+        if fake {
+            return .init(profile: profile, result: .init(runtimeID: profile.id, executablePath: profile.executablePath,
+                                      protocolVersion: .compatible(1)), executableIdentity: identity)
+        }
+        var configuration = acpConfiguration(for: profile, workspace: FileManager.default.temporaryDirectory)
+        configuration.executable = executable
+        configuration.executableApproval = identity
+        configuration.environmentOverrides = [:]
+        let result = await verifyACPHandshake(configuration, in: .adding, inspectAvailability: inspectAvailability)
+        if !result.cleanupUnconfirmed, RuntimeACPExecutableApproval.capture(executable) != identity {
+            return .init(profile: profile, result: executableChangedResult(for: profile.id, path: profile.executablePath), executableIdentity: nil)
+        }
+        return .init(profile: profile, result: result, executableIdentity: identity)
+    }
+
+    private func executableChangedResult(for id: String, path: String) -> RuntimeConnectionCheckResult {
+        .init(runtimeID: id, executablePath: path, dependencyFailure: .executable,
+              detail: String(localized: "可执行文件在验证期间发生变化，请重新检测。"))
+    }
+
+    private func recordACPVerification(_ result: RuntimeConnectionCheckResult) {
+        guard acpAgents.contains(where: { $0.id == result.runtimeID }) else { return }
+        checkedACPRevisions[result.runtimeID] = acpConfigurationRevision(for: result.runtimeID)
+        acpCheckResults[result.runtimeID] = result
+        acpCheckFinishedAt[result.runtimeID] = .now
+    }
 
     func acpConfigurationRevision(for agentID: String) -> Int { acpConfigurationRevisions[agentID] ?? 0 }
 
@@ -553,22 +830,83 @@ enum ComposerSendShortcut: String, CaseIterable {
         if acpSettingsOperations[agentID] == .modelPreferences { acpSettingsOperations[agentID] = nil }
     }
 
-    func performACPAuthentication(for agentID: String, operation: () async throws -> Void) async throws {
-        guard acpAgents.contains(where: { $0.id == agentID && $0.enabled }) else {
+    func performACPAuthentication(for agentID: String, loggingOut: Bool = false, expectedRevision: Int? = nil,
+                                  operation: () async throws -> Void) async throws {
+        guard expectedRevision.map({ $0 == acpConfigurationRevision(for: agentID) }) ?? true else {
+            throw RuntimeFailure(.setup, String(localized: "智能体配置已变更，请重新确认。"))
+        }
+        guard let agent = acpAgents.first(where: { $0.id == agentID && $0.enabled }) else {
             throw RuntimeFailure(.setup, String(localized: "所选 ACP Agent 未配置或已停用。请在「设置 → 智能体」中检查。"))
         }
+        let affected = loggingOut ? probableSharedCredentialProfiles(for: agent) : [agent]
         if let failure = acpTerminalCleanupFailure(for: agentID) { throw failure }
-        guard beginACPSettingsOperation(.authentication, for: agentID) else {
+        guard affected.allSatisfy({ !isWritingACPSettings(for: $0.id) }),
+              beginACPSettingsOperation(.authentication, for: agentID) else {
             throw RuntimeFailure(.setup, String(localized: "智能体设置正在更新，请稍后重试。"))
         }
-        // Login may change credentials before reconnecting succeeds.
-        advanceACPConfigurationRevision(for: agentID)
+        for profile in affected {
+            acpSettingsOperations[profile.id] = .authentication
+            advanceACPConfigurationRevision(for: profile.id)
+        }
         defer {
-            advanceACPConfigurationRevision(for: agentID)
-            acpSettingsOperations[agentID] = nil
+            for profile in affected {
+                advanceACPConfigurationRevision(for: profile.id)
+                acpSettingsOperations[profile.id] = nil
+            }
         }
         try Task.checkCancellation()
         try await operation()
+    }
+
+    private func probableSharedCredentialProfiles(for agent: RuntimeAgentProfile) -> [RuntimeAgentProfile] {
+        let lookup = ACPExecutableLookup()
+        let executable = lookup.launchURL(for: agent.executablePath, toolDirectories: agent.toolSearchPaths).resolvingSymlinksInPath()
+        return acpAgents.filter {
+            let candidate = lookup.launchURL(for: $0.executablePath, toolDirectories: $0.toolSearchPaths).resolvingSymlinksInPath()
+            return $0.id == agent.id || (agent.registryID != nil && agent.registryID == $0.registryID)
+                || (candidate == executable && $0.arguments == agent.arguments)
+        }
+    }
+
+    func acpObservedUse(for agentID: String) -> (canUse: Bool, observedAt: Date)? {
+        guard let evidence = acpUseEvidence[agentID], evidence.revision == acpConfigurationRevision(for: agentID) else { return nil }
+        return (evidence.canUse, evidence.observedAt)
+    }
+
+    private func recordACPEvidence(_ canUse: Bool, for agentID: String, revision: Int) {
+        guard acpConfigurationRevision(for: agentID) == revision,
+              acpSettingsOperations[agentID] != .configuration, acpSettingsOperations[agentID] != .authentication else { return }
+        acpUseEvidence[agentID] = (revision, canUse, .now)
+        if !canUse {
+            acpLatestModelOptions[agentID] = nil
+            acpLatestReasoningOptions[agentID] = nil
+        }
+        if canUse, acpAgents.contains(where: { $0.id == agentID && $0.onboardingStatus != nil }) {
+            Task { await completeACPOnboardingAfterVerifiedUse(agentID, revision: revision) }
+        }
+    }
+
+    func completeACPOnboardingAfterVerifiedUse(_ agentID: String, revision: Int) async {
+        guard acpConfigurationRevision(for: agentID) == revision,
+              let profile = acpAgents.first(where: { $0.id == agentID && $0.onboardingStatus != nil }),
+              let workspace, beginACPSettingsOperation(.onboardingCompletion, for: agentID) else { return }
+        defer { acpSettingsOperations[agentID] = nil }
+        let configuration = acpConfiguration(for: profile, workspace: FileManager.default.temporaryDirectory)
+        let executable = profile.executableApproval ?? observedACPExecutables[agentID] ?? .capture(configuration.executable)
+        let matchesVerifiedTarget: @MainActor () -> Bool = { [self] in
+            let current = ACPExecutableLookup().launchURL(for: profile.executablePath, toolDirectories: profile.toolSearchPaths)
+            return acpConfigurationRevision(for: agentID) == revision
+                && RuntimeACPExecutableApproval.capture(current) == executable
+                && acpAgents.contains(profile)
+        }
+        let completed = await workspace.completeACPAgentOnboarding(profile, executable: executable, canAdmit: {
+            self.acpObservedUse(for: agentID)?.canUse != false && matchesVerifiedTarget()
+        }, matchesVerifiedTarget: matchesVerifiedTarget)
+        guard completed, let index = acpAgents.firstIndex(of: profile) else { return }
+        var updated = profile
+        updated.executableApproval = executable
+        updated.onboardingStatus = nil
+        acpAgents[index] = updated
     }
 
     func acpAuthenticationTransaction(for agentID: String) -> ACPRuntime.AuthenticationTransaction {
@@ -608,17 +946,48 @@ enum ComposerSendShortcut: String, CaseIterable {
         return checked != acpConfigurationRevision(for: agentID)
     }
 
+    private static func versionedConnectionStatus(_ status: ACPPoolStatus?) -> ACPPoolStatus? {
+        switch status {
+        case .ready, .dedicated: status
+        case .needsLogin(let id): id.map(ACPPoolStatus.ready)
+        default: nil
+        }
+    }
+
+    func acpAuthenticationActions(for agentID: String) -> (canLogin: Bool, canLogout: Bool) {
+        if let live = liveACPAuthentication[agentID],
+           Self.versionedConnectionStatus(acpPoolStatuses[agentID]) == live.status {
+            return (!live.value.methods.isEmpty, live.value.canLogout)
+        }
+        guard !acpCheckIsOutdated(agentID), let result = acpCheckResult(for: agentID) else { return (false, false) }
+        return (result.hasLoginMethods, result.canLogout)
+    }
+
+    func acpAuthenticationInProgress(for agentID: String) -> Bool {
+        acpSettingsOperations[agentID] == .authentication
+    }
+
+    func acpAgentVersion(for agentID: String) -> String? {
+        if let live = liveACPAgentVersions[agentID],
+           Self.versionedConnectionStatus(acpPoolStatuses[agentID]) == live.status, !live.version.isEmpty {
+            return live.version
+        }
+        guard !acpCheckIsOutdated(agentID), let version = acpCheckResult(for: agentID)?.agentVersion,
+              !version.isEmpty else { return nil }
+        return version
+    }
+
     func acpCheckResult(for agentID: String) -> RuntimeConnectionCheckResult? { acpCheckResults[agentID] }
 
     func acpCheckFinishedAt(for agentID: String) -> Date? { acpCheckFinishedAt[agentID] }
 
     @discardableResult
     func checkACPConnection(for agent: RuntimeAgentProfile,
-                            probe: @escaping @Sendable (ACPConfiguration) async -> RuntimeConnectionCheckResult = ACPRuntime.checkConnection
+                            probe: (@Sendable (ACPConfiguration) async -> RuntimeConnectionCheckResult)? = nil
     ) -> Task<Void, Never>? {
         let agentID = agent.id
         guard !isCheckingACP(agentID), !isChangingACPConfiguration(for: agentID) else { return nil }
-        let revision = acpConfigurationRevision(for: agentID)
+        let requestedRevision = acpConfigurationRevision(for: agentID)
         let requestID = UUID()
         let task = Task<Void, Never> { [weak self] in
             guard let self, self.acpCheckTasks[agentID]?.id == requestID else { return }
@@ -626,22 +995,35 @@ enum ComposerSendShortcut: String, CaseIterable {
                 if self.acpCheckTasks[agentID]?.id == requestID { self.acpCheckTasks[agentID] = nil }
             }
             guard !Task.isCancelled, !self.isChangingACPConfiguration(for: agentID),
-                  self.acpConfigurationRevision(for: agentID) == revision,
+                  self.acpConfigurationRevision(for: agentID) == requestedRevision,
                   let currentAgent = self.acpAgents.first(where: { $0.id == agentID && $0.enabled }) else { return }
-            self.checkedACPRevisions[agentID] = revision
-            self.acpCheckResults[agentID] = nil
-            self.acpCheckFinishedAt[agentID] = nil
             let configuration = self.acpConfiguration(for: currentAgent, workspace: FileManager.default.temporaryDirectory)
+            let identity = RuntimeACPExecutableApproval.capture(configuration.executable)
+            if self.observedACPExecutables[agentID] != identity {
+                let hadObservation = self.observedACPExecutables.updateValue(identity, forKey: agentID) != nil
+                if hadObservation { self.advanceACPConfigurationRevision(for: agentID, cancelCheck: false) }
+            }
+            let revision = self.acpConfigurationRevision(for: agentID)
             let result: RuntimeConnectionCheckResult
             if let failure = self.acpTerminalCleanupFailure(for: agentID) {
                 result = .init(runtimeID: agentID, executablePath: configuration.executable.path,
                                cleanupUnconfirmed: true, detail: failure.detail)
-            } else {
+            } else if let probe {
                 result = await probe(configuration)
+            } else {
+                result = await self.verifyACPHandshake(configuration, in: .configuration(agentID))
             }
-            guard !Task.isCancelled, self.acpCheckTasks[agentID]?.id == requestID,
+            guard (!Task.isCancelled || result.cleanupUnconfirmed), self.acpCheckTasks[agentID]?.id == requestID,
                   self.acpConfigurationRevision(for: agentID) == revision,
                   !self.isChangingACPConfiguration(for: agentID) else { return }
+            let currentExecutable = ACPExecutableLookup().launchURL(
+                for: currentAgent.executablePath, toolDirectories: currentAgent.toolSearchPaths)
+            let observed = RuntimeACPExecutableApproval.capture(currentExecutable)
+            if observed != identity {
+                self.observeACPExecutable(observed, for: agentID)
+                if !result.cleanupUnconfirmed { return }
+            }
+            self.checkedACPRevisions[agentID] = revision
             self.acpCheckResults[agentID] = result
             self.acpCheckFinishedAt[agentID] = .now
         }
@@ -658,12 +1040,67 @@ enum ComposerSendShortcut: String, CaseIterable {
         }
     }
 
+    func commitNewACPAgent(_ profile: RuntimeAgentProfile, verification: ACPNewAgentVerification) async -> Bool {
+        let result = verification.result
+        let executable = URL(fileURLWithPath: profile.executablePath)
+        var approvedProfile = verification.profile
+        approvedProfile.enabled = profile.enabled
+        approvedProfile.onboardingStatus = profile.onboardingStatus
+        guard approvedProfile == profile, result.runtimeID == profile.id, result.executablePath == profile.executablePath,
+              !result.cleanupUnconfirmed,
+              result.isReady ? profile.enabled && profile.onboardingStatus == nil
+                             : result.authRequired && profile.onboardingStatus == .loginRequired && profile.enabled,
+              let expected = verification.executableIdentity,
+              RuntimeACPExecutableApproval.capture(executable) == expected,
+              !acpAgents.contains(where: { ACPExecutableLookup().matchesLaunch(profile, $0) }),
+              let workspace, !workspace.hasPendingExecutionControls, !workspace.isShuttingDown else { return false }
+        // Commit the configuration before enabling any external execution.
+        var staged = profile
+        staged.enabled = false
+        staged.executableApproval = expected
+        guard await workspace.insertACPAgent(staged) else { return false }
+        var recorded = result
+        if profile.enabled {
+            let activation = await workspace.activateInsertedACPAgent(staged) {
+                !Task.isCancelled && !self.authenticationShuttingDown &&
+                    RuntimeACPExecutableApproval.capture(executable) == expected
+            }
+            switch activation {
+            case .activated:
+                break
+            case .executableChanged:
+                recorded = executableChangedResult(for: profile.id, path: profile.executablePath)
+            case .saveFailed:
+                recorded.detail = String(localized: "配置已添加，启用状态未保存。请重试启用。")
+            }
+        } else if RuntimeACPExecutableApproval.capture(executable) != expected {
+            recorded = executableChangedResult(for: profile.id, path: profile.executablePath)
+        }
+        observeACPExecutable(RuntimeACPExecutableApproval.capture(executable), for: profile.id)
+        acpAgents = workspace.state.preferences.acpAgents ?? []
+        recordACPVerification(recorded)
+        return true
+    }
+
     func updateACPAgent(_ profile: RuntimeAgentProfile) {
         guard !isWritingACPSettings(for: profile.id),
               let index = acpAgents.firstIndex(where: { $0.id == profile.id }) else { return }
-        acpAgents[index] = profile
+        let previous = acpAgents[index]
+        var updated = profile
+        let launchEdited = previous.executablePath != profile.executablePath || previous.arguments != profile.arguments ||
+            previous.toolSearchPaths != profile.toolSearchPaths
+        if updated.onboardingStatus == .loginRequired, launchEdited || previous.clientPermissions != updated.clientPermissions {
+            updated.onboardingStatus = .unconfirmed
+        }
+        if launchEdited {
+            updated.executableApproval = nil
+        } else if !previous.enabled, profile.enabled, let approval = profile.executableApproval {
+            let executable = ACPExecutableLookup().launchURL(for: profile.executablePath, toolDirectories: profile.toolSearchPaths)
+            if RuntimeACPExecutableApproval.capture(executable) != approval { updated.executableApproval = nil }
+        }
+        acpAgents[index] = updated
         if !profile.enabled && defaultRuntimeID == profile.id {
-            defaultRuntimeID = acpAgents.first(where: \.enabled)?.id
+            defaultRuntimeID = acpAgents.first(where: \.eligibleAsDefault)?.id
         }
     }
 
@@ -682,7 +1119,14 @@ enum ComposerSendShortcut: String, CaseIterable {
             environmentSaveErrors[runtimeID] = String(localized: "无法保存环境变量。已保留上次保存的配置。")
             return false
         }
+        if let index = acpAgents.firstIndex(where: { $0.id == runtimeID }),
+           let persisted = workspace.acpAgents.first(where: { $0.id == runtimeID }),
+           acpAgents[index].onboardingStatus != persisted.onboardingStatus {
+            acpAgents[index].onboardingStatus = persisted.onboardingStatus
+        }
         environmentSaveErrors.removeValue(forKey: runtimeID)
+        liveACPAgentVersions.removeValue(forKey: runtimeID)
+        liveACPAuthentication.removeValue(forKey: runtimeID)
         advanceACPConfigurationRevision(for: runtimeID)
         scheduleACPConnectionSync(retiring: [runtimeID])
         return true
@@ -696,8 +1140,15 @@ enum ComposerSendShortcut: String, CaseIterable {
             acpCheckResults.removeValue(forKey: id)
             acpCheckFinishedAt.removeValue(forKey: id)
             checkedACPRevisions.removeValue(forKey: id)
+            observedACPExecutables.removeValue(forKey: id)
+            liveACPAgentVersions.removeValue(forKey: id)
+            liveACPAuthentication.removeValue(forKey: id)
             acpConfigurationRevisions.removeValue(forKey: id)
             environmentSaveErrors.removeValue(forKey: id)
+            acpModelDirectories.removeValue(forKey: id)
+            acpUseEvidence.removeValue(forKey: id)
+            acpLatestModelOptions.removeValue(forKey: id)
+            acpLatestReasoningOptions.removeValue(forKey: id)
         }
         for agent in acpAgents {
             guard let old = oldByID[agent.id] else {
@@ -706,15 +1157,20 @@ enum ComposerSendShortcut: String, CaseIterable {
             }
             if old.executablePath != agent.executablePath || old.arguments != agent.arguments
                 || old.toolSearchPaths != agent.toolSearchPaths || old.enabled != agent.enabled || old.clientPermissions != agent.clientPermissions {
+                liveACPAgentVersions.removeValue(forKey: agent.id)
+                liveACPAuthentication.removeValue(forKey: agent.id)
                 advanceACPConfigurationRevision(for: agent.id)
             }
         }
-        if !acpAgents.contains(where: { $0.id == defaultRuntimeID && $0.enabled }) {
-            defaultRuntimeID = acpAgents.first(where: \.enabled)?.id
+        if !acpAgents.contains(where: { $0.id == defaultRuntimeID && $0.eligibleAsDefault }) {
+            defaultRuntimeID = acpAgents.first(where: \.eligibleAsDefault)?.id
         }
     }
 
-    private func advanceACPConfigurationRevision(for agentID: String) {
+    private func advanceACPConfigurationRevision(for agentID: String, cancelCheck: Bool = true) {
+        if cancelCheck { cancelACPCheck(agentID) }
+        acpLatestModelOptions[agentID] = nil
+        acpLatestReasoningOptions[agentID] = nil
         acpConfigurationRevisionCounter += 1
         acpConfigurationRevisions[agentID] = acpConfigurationRevisionCounter
     }

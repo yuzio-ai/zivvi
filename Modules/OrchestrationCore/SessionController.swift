@@ -70,6 +70,8 @@ public enum TurnLiveStage: Sendable, Equatable {
 public struct TranscriptImage: Identifiable {
     public let id = UUID()
     public let data: Data
+
+    public init(data: Data) { self.data = data }
 }
 
 public enum TranscriptImageFiles {
@@ -138,6 +140,8 @@ public struct TranscriptToolSummary: Equatable {
     public let summary: String?
     public let arguments: String
     public let editArguments: RuntimeTool.EditArguments?
+    public let editArgumentsFromContent: Bool?
+    public let editPreview: RuntimeTool.EditPreview?
     public let writePath: String?
     public let state: ToolState
 
@@ -146,6 +150,8 @@ public struct TranscriptToolSummary: Equatable {
         summary = tool.summary
         arguments = tool.arguments
         editArguments = tool.editArguments
+        editArgumentsFromContent = tool.editArgumentsFromContent
+        editPreview = tool.editPreview
         writePath = tool.writePath
         state = tool.state
     }
@@ -169,8 +175,13 @@ public struct TranscriptToolSummary: Equatable {
     }
     // Let row projection observe the first visible text, not every streamed delta.
     public private(set) var hasVisibleText: Bool
-    public var hasVisibleContent: Bool { hasVisibleText || !images.isEmpty }
+    public var hasVisibleContent: Bool { hasVisibleText || hasMedia }
+    fileprivate var hasMedia: Bool {
+        !images.isEmpty || omittedImageCount > 0 || audio != nil || !resources.isEmpty
+    }
     public var delivery: DeliveryState
+    public var compaction: RuntimeCompaction?
+    public var sessionMessage: RuntimeSessionMessage?
     public var streaming: Bool
     public var sentAt: Date?
     public var messageTimestampMs: Int64?
@@ -178,6 +189,9 @@ public struct TranscriptToolSummary: Equatable {
     public internal(set) var originalText: String?
     public internal(set) var attachedFiles: [URL]
     public fileprivate(set) var images: [TranscriptImage]
+    public internal(set) var omittedImageCount = 0
+    public internal(set) var resources: [RuntimeResourceLink] = []
+    public var audio: RuntimeAudioContent?
     fileprivate var replayAttachmentProof: (files: [URL], imageFiles: [URL])?
     public let expiredInteraction: RuntimeInteraction?
     let submission: UserPrompt?
@@ -190,7 +204,7 @@ public struct TranscriptToolSummary: Equatable {
         guard let replayAttachmentProof, replayAttachmentProof.files == editableFiles else { return nil }
         return replayAttachmentProof.imageFiles
     }
-    public var canRestoreToDraft: Bool { images.isEmpty || confirmedReplayImageFiles != nil }
+    public var canRestoreToDraft: Bool { audio == nil && (images.isEmpty || confirmedReplayImageFiles != nil) }
     public var tool: RuntimeTool? {
         didSet {
             let summary = tool.map(TranscriptToolSummary.init)
@@ -243,6 +257,10 @@ public struct TranscriptToolSummary: Equatable {
     public private(set) var notice: String?
     private var regularPending = false
     private var stopPending = false
+    private(set) var isPreparingACPComposerControls = false
+    @ObservationIgnored private var preparedComposerSubmissionID: UUID?
+    @ObservationIgnored private var awaitingStopSettlement: (failure: RuntimeFailure, turn: TurnRecord?, user: TranscriptItem?)?
+    var isAwaitingStopSettlement: Bool { awaitingStopSettlement != nil }
     public var commandPending: Bool { regularPending || stopPending }
     public var isStopping: Bool { stopPending || phase == .stopping }
     public private(set) var interactions: [RuntimeInteraction] = []
@@ -253,6 +271,15 @@ public struct TranscriptToolSummary: Equatable {
     public private(set) var usageNotice: String?
     public private(set) var extensionStatus: [String: String] = [:]
     public private(set) var plan: [RuntimePlanEntry] = []
+    public private(set) var identifiedPlans: [RuntimePlan] = []
+    public private(set) var subagents: [RuntimeSubagent] = []
+    public private(set) var availableCommands: [RuntimeSlashCommand] = []
+    public private(set) var liveNotices: [RuntimeLiveNotice] = []
+    public var hasTaskPlans: Bool { !plan.isEmpty || !identifiedPlans.isEmpty }
+
+    public func dismissLiveNotice(_ id: UUID) {
+        liveNotices.removeAll { $0.id == id }
+    }
     public private(set) var showingCachedHistory = false
     private var toolFailureTurnID: UUID?
     private var dismissedToolFailureIDs: Set<String> = []
@@ -312,6 +339,8 @@ public struct TranscriptToolSummary: Equatable {
     }
     public var mode: SendMode = .steer { didSet { onControlChanged?() } }
     @ObservationIgnored public var onControlChanged: (@MainActor () -> Void)?
+    @ObservationIgnored var onSessionInfoUpdated: (@MainActor (RuntimeSessionInfoUpdate) -> Void)?
+    @ObservationIgnored private var pendingSessionInfo: RuntimeSessionInfoUpdate?
     @ObservationIgnored var onDraftEdited: (@MainActor () -> Void)?
     @ObservationIgnored var onRuntimeActivityChanged: (@MainActor () -> Void)?
     @ObservationIgnored private var runtimeReads = 0
@@ -354,7 +383,7 @@ public struct TranscriptToolSummary: Equatable {
         session?.capabilities.contains(.modeSelection) == true || !(session?.availableModes.isEmpty ?? true)
     }
     private var acceptsInput: Bool {
-        guard connection == .connected, !commandPending,
+        guard connection == .connected, !commandPending, awaitingStopSettlement == nil,
               phase != .uncertain, phase != .stopping, phase != .waitingInput else { return false }
         if phase.isActive && session?.capabilities.contains(.queuedPrompts) == false {
             return false
@@ -374,9 +403,14 @@ public struct TranscriptToolSummary: Equatable {
     }
     public var canConnect: Bool { connection == .disconnected && !commandPending }
     public init(clock: any RuntimeClock = SystemRuntimeClock()) { self.clock = clock }
-    public func connect(_ newRuntime: any AgentRuntime, history: [HistoryItem] = [], turns: [HistoryTurnInfo] = [], recordedTurns: [RecordedTurnRecord] = [], recordedMessages: [RecordedMessageRecord] = [], historyOnly: Bool = false) async {
+    public func connect(
+        _ newRuntime: any AgentRuntime, history: [HistoryItem] = [], turns: [HistoryTurnInfo] = [],
+        recordedTurns: [RecordedTurnRecord] = [], recordedMessages: [RecordedMessageRecord] = [],
+        historyOnly: Bool = false, composerControlsOnly: Bool = false
+    ) async {
         guard canConnect else { return }
         replayAttachmentRecovery?.cancel()
+        awaitingStopSettlement = nil
         receivedHistoryReplay = false
         let wasShowingCached = showingCachedHistory
         let cachedSegments = history.isEmpty ? Self.replaySegments(from: transcript) : []
@@ -392,6 +426,8 @@ public struct TranscriptToolSummary: Equatable {
         }
         consumer?.cancel()
         runtime = newRuntime; instance = newRuntime.instanceID
+        isPreparingACPComposerControls = composerControlsOnly
+        preparedComposerSubmissionID = nil
         pendingReplayMetadata = cachedSegments.isEmpty ? nil : cachedSegments
         pendingReplayRecordedTurns = recordedTurns
         pendingReplayRecordedMessages = recordedMessages
@@ -399,13 +435,15 @@ public struct TranscriptToolSummary: Equatable {
             transcript = []; rowsByID = [:]
         }
         transcriptTurnStarts = []; queue = .init(); queueIsKnown = true; phase = .idle; session = nil
+        pendingSessionInfo = nil
         lastTurnModel = recordedTurns.last(where: { $0.model != nil })?.model
         activeTurn = nil; activeTurnUser = nil; startingSubmission = nil
         latestExpiredApproval = nil
         sendingSubmission = nil; awaitingUserStarts = []
         activeTurnHadFailure = false; activeTurnHasVisibleOutput = false
         toolFailureTurnID = nil; dismissedToolFailureIDs.removeAll()
-        interactions = []; extensionStatus = [:]; plan = []; usage = nil; usageStale = true; usageLoading = false; usageGeneration = UUID()
+        interactions = []; extensionStatus = [:]; plan = []; identifiedPlans = []; subagents = []; liveNotices = []; usage = nil; usageStale = true; usageLoading = false; usageGeneration = UUID()
+        availableCommands = []
         seedHistory(history, turns: turns, recordedTurns: recordedTurns, recordedMessages: recordedMessages)
         consumer = Task { [weak self] in
             for await envelope in newRuntime.events {
@@ -415,8 +453,12 @@ public struct TranscriptToolSummary: Equatable {
             }
             guard !Task.isCancelled, let self, self.instance == newRuntime.instanceID,
                   self.connection == .connected || self.connection == .connecting else { return }
+            self.awaitingStopSettlement = nil
+            self.discardPreparedComposerControls()
             self.markPendingHandoffUnknown()
             self.failure = .init(.connection, String(localized: "运行时事件流意外结束，进程清理尚未确认。", bundle: #bundle))
+            self.invalidateSubagentActivity()
+            self.availableCommands = []
             self.connection = .blocked; self.phase = .uncertain; self.finishRound(status: .uncertain, confirmedEndTime: false); self.interruptUnfinished()
             self.onControlChanged?()
         }
@@ -431,7 +473,11 @@ public struct TranscriptToolSummary: Equatable {
                 pendingReplayRecordedMessages = []
             }
             acceptSessionSnapshot(opened); connection = .connected
+            if !isPreparingACPComposerControls { publishPendingSessionInfo() }
         } catch {
+            availableCommands = []
+            discardPreparedComposerControls()
+            pendingSessionInfo = nil
             if keepCachedWhileConnecting && !receivedHistoryReplay {
                 showingCachedHistory = !transcript.isEmpty
             }
@@ -452,13 +498,14 @@ public struct TranscriptToolSummary: Equatable {
     }
 
     func send(_ prompt: UserPrompt, continuingAfter recovery: ApprovalTimeoutRecovery?,
-              canSendRecovery: (@MainActor () async -> Bool)? = nil) async {
+              canSendRecovery: (@MainActor () async -> Bool)? = nil,
+              canResumeAfterAuthentication: (@MainActor () -> Bool)? = nil) async {
         guard acceptsInput, prompt.hasContent, let runtime,
               recovery == nil || approvalTimeoutRecovery == recovery else { return }
         let text = prompt.runtimeText
         let origin = runtime.instanceID
         regularPending = true
-        do { try await prepareSubmission?(prompt, recovery != nil) }
+        do { try await prepareSubmission?(prompt, recovery != nil || canResumeAfterAuthentication != nil) }
         catch {
             failure = .init(.setup, String(localized: "发送状态未能持久化，没有发送任务。请先修复本地存储。", bundle: #bundle))
             regularPending = false; onControlChanged?(); return
@@ -472,6 +519,12 @@ public struct TranscriptToolSummary: Equatable {
                 return
             }
         }
+        if let canResumeAfterAuthentication, (Task.isCancelled || instance != origin || !canResumeAfterAuthentication()) {
+            if instance == origin { regularPending = false }
+            await resolveSubmission?(prompt.id, .rejected)
+            onControlChanged?()
+            return
+        }
         let item = TranscriptItem(id: "user:\(prompt.id)", kind: .user, text: text, delivery: .pending, sentAt: clock.now(), submission: prompt, originalText: prompt.text, attachedFiles: prompt.files)
         append(item)
         sendingSubmission = item
@@ -484,6 +537,7 @@ public struct TranscriptToolSummary: Equatable {
         failure = nil
         let before = settledCounter
         var waitsForAcceptance = false
+        if isPreparingACPComposerControls { preparedComposerSubmissionID = prompt.id }
         do {
             let disposition = try await runtime.send(prompt)
             switch disposition {
@@ -506,6 +560,7 @@ public struct TranscriptToolSummary: Equatable {
                 item.delivery = [.outcomeUnknown, .connection, .protocolError, .supervision].contains(problem.kind) ? .unknown : .rejected
             }
             if instance == origin {
+                if preparedComposerSubmissionID == prompt.id { preparedComposerSubmissionID = nil }
                 if connection != .blocked || failure == nil { failure = problem }
                 if item.delivery == .unknown { phase = .uncertain }
             }
@@ -520,16 +575,32 @@ public struct TranscriptToolSummary: Equatable {
     }
     public func stop() async {
         guard canStop, let runtime else { return }
+        let before = settledCounter
+        let awaitsSettlement = runtime.reportsStopSettlement && (activeTurn != nil || phase == .running)
         stopPending = true; phase = .stopping
+        defer { stopPending = false; onControlChanged?() }
         do {
-            try await runtime.stop()
+            var stopError: (any Error)?
+            do { try await runtime.stop() }
+            catch {
+                guard awaitsSettlement else { throw error }
+                stopError = error
+            }
             let until = Date().addingTimeInterval(2)
             let receivesFileChanges = session?.capabilities.contains(.turnFileChanges) == true
             // A runtime may acknowledge abort before its final checkpoint reaches the controller.
-            while (regularPending || (receivesFileChanges && activeTurn != nil)) && Date() < until {
+            while (regularPending || (receivesFileChanges && activeTurn != nil)
+                   || (awaitsSettlement && settledCounter == before && phase != .uncertain && connection == .connected))
+                    && Date() < until {
+                if awaitsSettlement { try Task.checkCancellation() }
                 try? await Task.sleep(for: .milliseconds(10))
             }
             guard !regularPending else { throw RuntimeFailure(.outcomeUnknown, String(localized: "仍有未完成的控制请求，不能确认停止。", bundle: #bundle)) }
+            if awaitsSettlement {
+                guard settledCounter == before, phase != .uncertain, connection == .connected else { return }
+                if let stopError { throw stopError }
+                throw RuntimeFailure(.outcomeUnknown, String(localized: "停止结果尚未确认。请结束受管进程。", bundle: #bundle))
+            }
             awaitingUserStarts.removeAll()
             phase = .idle
             finishRound(status: .stopped, confirmedEndTime: true)
@@ -537,31 +608,48 @@ public struct TranscriptToolSummary: Equatable {
         }
         catch {
             awaitingUserStarts.removeAll()
-            failure = (error as? RuntimeFailure) ?? .init(.outcomeUnknown, String(localized: "停止结果尚未确认。请结束受管进程。", bundle: #bundle))
+            let uncertainty = (error as? RuntimeFailure) ?? .init(.outcomeUnknown, String(localized: "停止结果尚未确认。请结束受管进程。", bundle: #bundle))
+            if awaitsSettlement, connection == .connected, settledCounter == before {
+                awaitingStopSettlement = (uncertainty, activeTurn, activeTurnUser)
+            }
+            failure = uncertainty
             phase = .uncertain
             finishRound(status: .uncertain, confirmedEndTime: false)
         }
-        stopPending = false
-        onControlChanged?()
     }
     @discardableResult public func disconnect(force: Bool = false) async -> Bool {
         guard !commandPending || (force && !stopPending) else { notice = String(localized: "请等待当前控制请求结束。", bundle: #bundle); return false }
+        invalidateSubagentActivity()
+        availableCommands = []
         guard let runtime else { connection = .disconnected; return true }
+        let closingInstance = instance
+        let closingConsumer = consumer
         regularPending = true; connection = .closing
         awaitingUserStarts.removeAll()
         do {
             if phase.isActive && !force { try await runtime.stop() }
             try await runtime.close(force: force)
-        } catch where connection != .disconnected {
-            markPendingHandoffUnknown()
-            failure = (error as? RuntimeFailure) ?? .init(.supervision, String(localized: "进程清理尚未确认，不能继续执行。", bundle: #bundle))
-            connection = .blocked; phase = .uncertain
-            finishRound(status: .uncertain, confirmedEndTime: false)
-            regularPending = false; onControlChanged?(); return false
-        } catch { /* A confirmed disconnect arrived while the close request was outstanding. */ }
+            if runtime.finishesEventStreamOnClose { await closingConsumer?.value }
+        } catch {
+            guard instance == closingInstance else { return connection == .disconnected }
+            if connection != .disconnected {
+                invalidateSubagentActivity()
+                markPendingHandoffUnknown()
+                failure = (error as? RuntimeFailure) ?? .init(.supervision, String(localized: "进程清理尚未确认，不能继续执行。", bundle: #bundle))
+                connection = .blocked; phase = .uncertain
+                awaitingStopSettlement = nil
+                discardPreparedComposerControls()
+                finishRound(status: .uncertain, confirmedEndTime: false)
+                regularPending = false; onControlChanged?(); return false
+            }
+        }
+        guard instance == closingInstance else { return connection == .disconnected }
+        invalidateSubagentActivity()
         markPendingHandoffUnknown()
         connection = .disconnected; phase = .idle; queue = .init(); queueIsKnown = true
         consumer?.cancel(); self.runtime = nil; instance = nil
+        discardPreparedComposerControls()
+        awaitingStopSettlement = nil
         latestExpiredApproval = nil
         interactions = []; usageTask?.cancel(); usageGeneration = UUID(); usageStale = true
         finishRound(status: .uncertain, confirmedEndTime: false)
@@ -776,6 +864,7 @@ public struct TranscriptToolSummary: Equatable {
                     attachedFiles: matchedMessage?.files ?? [],
                     images: item.images ?? []
                 )
+                row.audio = item.audio
                 row.timelineSegmentID = timelineSegmentID
                 row.recordedSubmissionID = matchedMessage?.id
                 row.modelChange = turnByUserID[item.id]?.modelChange
@@ -800,6 +889,11 @@ public struct TranscriptToolSummary: Equatable {
             let row = TranscriptItem(id: item.id, kind: kind, text: item.text, tool: item.tool,
                                      turn: assignedTurn, images: item.images ?? [])
             row.timelineSegmentID = timelineSegmentID
+            row.audio = item.audio
+            row.omittedImageCount = max(0, item.omittedImageCount ?? 0)
+            row.resources = item.resources ?? []
+            row.compaction = item.compaction
+            row.sessionMessage = item.sessionMessage
             return row
         }
     }
@@ -853,6 +947,56 @@ public struct TranscriptToolSummary: Equatable {
             return false
         }
     }
+
+    public func stopSubagent(_ childID: String) async throws {
+        guard connection == .connected, let runtime else {
+            throw RuntimeFailure(.connection, String(localized: "会话尚未连接。", bundle: #bundle))
+        }
+        try await runtime.stopSubagent(childID)
+    }
+
+    public func setBooleanOption(_ id: String, value: Bool) async throws {
+        try await applySessionConfigurationOption { try await $0.setBooleanOption(id, value: value) }
+    }
+
+    public func setSelectOption(_ id: String, value: String) async throws {
+        try await applySessionConfigurationOption { try await $0.setSelectOption(id, value: value) }
+    }
+
+    private func applySessionConfigurationOption(
+        _ apply: (any AgentRuntime) async throws -> RuntimeSession
+    ) async throws {
+        guard connection == .connected, !commandPending, let runtime else {
+            throw RuntimeFailure(.connection, String(localized: "会话尚未连接。", bundle: #bundle))
+        }
+        let source = runtime.instanceID
+        regularPending = true
+        defer {
+            if instance == source, connection != .closing {
+                regularPending = false
+                onControlChanged?()
+            }
+        }
+        let snapshot = try await apply(runtime)
+        guard instance == source, connection == .connected else { throw CancellationError() }
+        acceptSessionSnapshot(snapshot)
+    }
+
+    private func invalidateSubagentActivity() {
+        for index in subagents.indices {
+            Self.clearSubagentActivity(&subagents[index])
+        }
+    }
+
+    private static func clearSubagentActivity(_ child: inout RuntimeSubagent) {
+        if child.state != "idle" { child.state = nil }
+        child.canCancel = false
+        child.booleanOptions = []
+        child.selectOptions = []
+        child.thought = nil
+    }
+
+    private var hasRootInteractions: Bool { interactions.contains { $0.subagentID == nil } }
 
     private func acceptSessionSnapshot(_ snapshot: RuntimeSession) {
         if let session, session.id == snapshot.id, session.configurationRevision > snapshot.configurationRevision { return }
@@ -964,7 +1108,7 @@ public struct TranscriptToolSummary: Equatable {
         }
     }
     private func startRound(startingWith submitted: TranscriptItem? = nil, allowWhileStopping: Bool = false) {
-        guard phase != .uncertain, !isStopping || allowWhileStopping else { return }
+        guard phase != .uncertain, awaitingStopSettlement == nil, !isStopping || allowWhileStopping else { return }
         let user = submitted ?? startingSubmission
         if let turn = activeTurn {
             // An acknowledgement may arrive after the execution-start event.
@@ -1003,13 +1147,17 @@ public struct TranscriptToolSummary: Equatable {
         user.modelChange = change
     }
 
+    private var foregroundOutputTurn: TurnRecord? {
+        activeTurn ?? awaitingStopSettlement?.turn
+    }
+
     private func confirmTurnModel() {
-        guard let turn = activeTurn, turn.model == nil, let current = SessionTurnModel(session) else { return }
+        guard let turn = foregroundOutputTurn, turn.model == nil, let current = SessionTurnModel(session) else { return }
         // Some runtimes announce a run before the request is accepted.
         turn.model = current
         if let previous = lastTurnModel, !previous.matches(current) {
             turn.modelChange = .init(previous: previous, current: current)
-            if let user = activeTurnUser { attachModelChange(turn, to: user) }
+            if let user = activeTurnUser ?? awaitingStopSettlement?.user { attachModelChange(turn, to: user) }
         }
         lastTurnModel = current
     }
@@ -1222,17 +1370,61 @@ public struct TranscriptToolSummary: Equatable {
     }
     /// Public for deterministic contract tests; every event carries its origin.
     public func receive(_ envelope: RuntimeEnvelope) {
-        guard envelope.instanceID == instance else { return }
+        receive(envelope, background: false)
+    }
+
+    private func discardPreparedComposerControls() {
+        guard isPreparingACPComposerControls else { return }
+        isPreparingACPComposerControls = false
+        preparedComposerSubmissionID = nil
+        pendingSessionInfo = nil
+        session = nil
+        notice = nil
+        liveNotices = []
+    }
+
+    private func publishPendingSessionInfo() {
+        guard let info = pendingSessionInfo else { return }
+        pendingSessionInfo = nil
+        if RuntimeConfigurationID.matches(info.sessionID, session?.id) { onSessionInfoUpdated?(info) }
+    }
+
+    private func acceptsComposerDiscoveryEvent(_ event: AgentEvent, background: Bool) -> Bool {
+        switch event {
+        case .phase(.running), .runStarted:
+            // The ACP adapter publishes the turn start after writing the first
+            // user's prompt. Earlier unsolicited output stays outside the draft.
+            guard !background, preparedComposerSubmissionID != nil else { return false }
+            preparedComposerSubmissionID = nil
+            isPreparingACPComposerControls = false
+            publishPendingSessionInfo()
+            return true
+        case .batch, .notice, .liveNotice, .failure, .disconnected, .interaction, .interactionUpdated,
+             .interactionEnded, .sessionUpdated, .sessionInfoUpdated, .availableCommandsUpdated, .usageUpdated:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func receive(_ envelope: RuntimeEnvelope, background: Bool) {
+        guard envelope.instanceID == instance,
+              !isPreparingACPComposerControls || acceptsComposerDiscoveryEvent(envelope.event, background: background)
+        else { return }
         switch envelope.event {
         case .promptAcceptance(let id, let acceptance):
             resolveRuntimeAcceptance(id, as: acceptance)
         case .promptConfirmed(let id):
             if let prompt = rowsByID["user:\(id)"]?.submission { onPromptConfirmed?(prompt) }
         case .batch(let events):
-            for event in events { receive(.init(instanceID: envelope.instanceID, event: event)) }
+            for event in events { receive(.init(instanceID: envelope.instanceID, event: event), background: background) }
+            return
+        case .backgroundOutput(let events):
+            for event in events { receive(.init(instanceID: envelope.instanceID, event: event), background: true) }
             return
         case .phase(let phase):
-            if !interactions.isEmpty && phase != .stopping { phaseBeforeWaiting = phase }
+            guard awaitingStopSettlement == nil else { return }
+            if hasRootInteractions && phase != .stopping { phaseBeforeWaiting = phase }
             else if self.phase != .stopping || phase == .stopping { self.phase = phase }
             if phase == .running { startRound() }
             if phase == .running || phase == .compacting { usageStale = true }
@@ -1246,59 +1438,95 @@ public struct TranscriptToolSummary: Equatable {
         case .userMessageTimestamp(let ts, let text):
             recordUserStart(timestamp: ts, text: text)
         case .assistantStarted(let id):
-            awaitingUserStarts.removeAll()
-            startRound()
-            confirmTurnModel()
+            if !background {
+                awaitingUserStarts.removeAll()
+                startRound()
+                confirmTurnModel()
+            }
             if rowsByID["assistant:\(id)"] == nil {
-                append(.init(id: "assistant:\(id)", kind: .assistant, streaming: true, turn: activeTurn))
-                activeTurnHasVisibleOutput = true
+                append(.init(id: "assistant:\(id)", kind: .assistant, streaming: !background, turn: background ? nil : foregroundOutputTurn))
             }
         case .assistantTimestamp(let id, let ms):
-            if let turn = rowsByID["assistant:\(id)"]?.turn ?? activeTurn {
+            guard !background else { return }
+            let turn = if let row = rowsByID["assistant:\(id)"] { row.turn } else { foregroundOutputTurn }
+            if let turn {
                 if turn.anchorAssistantTimestampMs == nil { turn.anchorAssistantTimestampMs = ms }
                 turn.endAssistantTimestampMs = ms
             }
         case .textDelta(let id, let index, let delta):
-            rowsByID["assistant:\(id)"]?.append(index: index, delta: delta)
-            if delta.contains(where: { !$0.isWhitespace }) { activeTurn?.liveStage = .streaming }
+            if let row = rowsByID["assistant:\(id)"] {
+                row.append(index: index, delta: delta)
+                if !background, row.hasVisibleText {
+                    activeTurnHasVisibleOutput = true
+                    if delta.contains(where: { !$0.isWhitespace }) { activeTurn?.liveStage = .streaming }
+                }
+            }
         case .assistantImage(let id, let data):
             if let row = rowsByID["assistant:\(id)"] {
                 row.images.append(TranscriptImage(data: data))
-                activeTurn?.liveStage = .streaming
+                if !background {
+                    activeTurnHasVisibleOutput = true
+                    activeTurn?.liveStage = .streaming
+                }
+            }
+        case .assistantAudio(let id, let audio):
+            if let row = rowsByID["assistant:\(id)"] {
+                row.audio = audio
+                if !background {
+                    activeTurnHasVisibleOutput = true
+                    activeTurn?.liveStage = .streaming
+                }
+            }
+        case .assistantResource(let id, let link):
+            if let row = rowsByID["assistant:\(id)"], row.resources.count < RuntimeResourceLink.maximumPerMessage {
+                row.resources.append(link)
+                if !background {
+                    activeTurnHasVisibleOutput = true
+                    activeTurn?.liveStage = .streaming
+                }
             }
         case .assistantCompleted(let id, let text):
-            awaitingUserStarts.removeAll()
+            if !background { awaitingUserStarts.removeAll() }
             let key = "assistant:\(id)"
-            if text.isEmpty && rowsByID[key]?.images.isEmpty != false {
+            if text.isEmpty && rowsByID[key]?.hasMedia != true {
                 transcript.removeAll { $0.id == key }; rowsByID.removeValue(forKey: key)
             }
             else if let item = rowsByID[key] {
-                confirmTurnModel()
-                item.text = text; item.streaming = false; activeTurnHasVisibleOutput = true
+                item.text = text
+                item.streaming = false
+                if !background {
+                    confirmTurnModel()
+                    activeTurnHasVisibleOutput = true
+                }
             }
             else {
-                startRound()
-                confirmTurnModel()
-                append(.init(id: key, kind: .assistant, text: text, turn: activeTurn))
-                activeTurnHasVisibleOutput = true
+                if !background {
+                    startRound()
+                    confirmTurnModel()
+                    activeTurnHasVisibleOutput = true
+                }
+                append(.init(id: key, kind: .assistant, text: text, turn: background ? nil : foregroundOutputTurn))
             }
         case .assistantAttemptFailed(let id, let failure):
-            startRound()
+            if !background { startRound() }
             let key = "assistant-attempt-failed:\(id)"
             if rowsByID[key] == nil {
-                append(.init(id: key, kind: .notice, text: failure.detail, turn: activeTurn))
-                activeTurnHasVisibleOutput = true
+                append(.init(id: key, kind: .notice, text: failure.detail, turn: background ? nil : foregroundOutputTurn))
+                if !background { activeTurnHasVisibleOutput = true }
             }
         case .tool(let tool):
-            startRound()
-            confirmTurnModel()
-            if let activeTurn, activeTurn.anchorToolCallID == nil { activeTurn.anchorToolCallID = tool.id }
-            activeTurn?.liveStage = .running
-            activeTurnHasVisibleOutput = true
+            if !background {
+                startRound()
+                confirmTurnModel()
+                if let turn = foregroundOutputTurn, turn.anchorToolCallID == nil { turn.anchorToolCallID = tool.id }
+                activeTurn?.liveStage = .running
+                activeTurnHasVisibleOutput = true
+            }
             let key = "tool:\(tool.id)"
             if let row = rowsByID[key] { if row.tool != tool { row.tool = tool } }
-            else { append(.init(id: key, kind: .tool, tool: tool, turn: activeTurn)) }
+            else { append(.init(id: key, kind: .tool, tool: tool, turn: background ? nil : foregroundOutputTurn)) }
         case .thought(let text):
+            guard !background else { return }
             if let text, !text.isEmpty {
                 startRound()
                 confirmTurnModel()
@@ -1312,14 +1540,24 @@ public struct TranscriptToolSummary: Equatable {
         case .queue(let queue):
             updateQueue(queue)
         case .turnFileChanges(let changes):
-            activeTurn?.fileChanges = changes
+            if !background { foregroundOutputTurn?.fileChanges = changes }
         case .settled(let aborted):
             awaitingUserStarts.removeAll()
+            let wasAwaitingStopSettlement = awaitingStopSettlement != nil
+            if let pending = awaitingStopSettlement {
+                awaitingStopSettlement = nil
+                if failure == pending.failure { failure = nil }
+                if activeTurn == nil, let turn = pending.turn {
+                    activeTurn = turn
+                    activeTurnUser = pending.user
+                    turn.failure = nil
+                }
+            }
             if let activeTurn, latestExpiredApproval?.turn === activeTurn {
-                activeTurn.interruptedByApprovalTimeout = aborted && !isStopping
+                activeTurn.interruptedByApprovalTimeout = aborted && !isStopping && !wasAwaitingStopSettlement
                 if !activeTurn.interruptedByApprovalTimeout { latestExpiredApproval = nil }
             }
-            settledCounter += 1; phaseBeforeWaiting = .idle; phase = interactions.isEmpty ? .idle : .waitingInput
+            settledCounter += 1; phaseBeforeWaiting = .idle; phase = hasRootInteractions ? .waitingInput : .idle
             let status: TurnStatus = aborted ? .stopped : (activeTurnHadFailure ? .failed : .completed)
             finishRound(status: status, confirmedEndTime: true)
             interruptUnfinished(); scheduleUsage()
@@ -1327,17 +1565,63 @@ public struct TranscriptToolSummary: Equatable {
             if recoveredOperations.insert(operation).inserted {
                 recoveredDrafts.append(contentsOf: recoverQueuedDrafts(drafts))
             }
+        case .identifiedPlan(let update):
+            if let index = identifiedPlans.firstIndex(where: { $0.id == update.id }) {
+                identifiedPlans[index] = update
+            } else {
+                identifiedPlans.append(update)
+            }
+        case .identifiedPlanRemoved(let id):
+            identifiedPlans.removeAll { $0.id == id }
+        case .contextCompaction(let update):
+            if let row = rowsByID[update.id] {
+                row.compaction = update
+            } else {
+                let row = TranscriptItem(id: update.id, kind: .notice, turn: background ? nil : foregroundOutputTurn)
+                row.compaction = update
+                append(row)
+            }
+        case .sessionMessage(let update):
+            if let row = rowsByID[update.id] {
+                row.sessionMessage = update
+            } else {
+                let row = TranscriptItem(id: update.id, kind: .notice, turn: background ? nil : foregroundOutputTurn)
+                row.sessionMessage = update
+                append(row)
+            }
+        case .subagentUpdated(var update):
+            if connection == .closing || connection == .disconnected || connection == .blocked {
+                Self.clearSubagentActivity(&update)
+            }
+            if let index = subagents.firstIndex(where: { $0.id == update.id }) {
+                subagents[index] = update
+            } else {
+                subagents.append(update)
+            }
+        case .subagentsDiscarded:
+            subagents.removeAll()
+        case .subagentElicitationCompleted(let id):
+            let name = subagents.first { $0.id == Data(id.utf8) }?.title ?? id
+            notice = String(localized: "子会话「\(name)」已完成外部交互。")
+        case .liveNotice(let update):
+            liveNotices.append(update)
+            if liveNotices.count > 12 { liveNotices.removeFirst() }
         case .notice(let text): notice = text
         case .failure(let failure):
             self.failure = failure
             activeTurnHadFailure = true
             if failure.kind.leavesTurnOutcomeUnknown {
+                awaitingStopSettlement?.turn?.failure = failure
                 phase = .uncertain
                 awaitingUserStarts.removeAll()
                 finishRound(status: .uncertain, confirmedEndTime: false)
                 interruptUnfinished()
             }
         case .disconnected(let confirmed):
+            discardPreparedComposerControls()
+            awaitingStopSettlement = nil
+            invalidateSubagentActivity()
+            availableCommands = []
             markPendingHandoffUnknown()
             awaitingUserStarts.removeAll()
             latestExpiredApproval = nil
@@ -1347,7 +1631,13 @@ public struct TranscriptToolSummary: Equatable {
             interruptUnfinished()
         case .interaction(let request):
             guard request.instanceID == instance, !interactions.contains(where: { $0.id == request.id }) else { return }
-            if interactions.isEmpty { phaseBeforeWaiting = phase }
+            if request.subagentID != nil {
+                interactions.append(request)
+                if request.isPermissionApproval { onApprovalRequested?(request) }
+                onControlChanged?()
+                return
+            }
+            if !hasRootInteractions { phaseBeforeWaiting = phase }
             interactions.append(request)
             if phase != .stopping {
                 phase = .waitingInput
@@ -1362,7 +1652,9 @@ public struct TranscriptToolSummary: Equatable {
                   interactions[index].permissionContext?.awaitingToolDetails == true else { return }
             interactions[index] = request
         case .interactionEnded(let id, let reason):
-            if reason == .expired, let request = interactions.first(where: { $0.id == id }) {
+            if reason == .expired, isPreparingACPComposerControls {
+                notice = Self.expiredInteractionNotice
+            } else if reason == .expired, let request = interactions.first(where: { $0.id == id }) {
                 // Record the request, not any prefilled or user-entered reply.
                 let expired = RuntimeInteraction(instanceID: request.instanceID, requestID: request.requestID,
                                                  kind: request.kind, title: request.title, message: request.message,
@@ -1371,6 +1663,14 @@ public struct TranscriptToolSummary: Equatable {
                                                  toolApproval: request.toolApproval,
                                                  permissionOptions: request.permissionOptions,
                                                  permissionContext: request.permissionContext)
+                if let childID = request.subagentID {
+                    let label = subagents.first { $0.id == Data(childID.utf8) }?.title ?? childID
+                    liveNotices.append(.init(severity: "warning", title: label, detail: Self.expiredInteractionNotice))
+                    if liveNotices.count > 12 { liveNotices.removeFirst() }
+                    interactions.removeAll { $0.id == id }
+                    onControlChanged?()
+                    return
+                }
                 let summary = Self.expiredInteractionNotice
                 let row = TranscriptItem(id: Self.expiryRowID(id), kind: .notice, text: "\(summary) \(request.title)",
                                          turn: activeTurn, expiredInteraction: expired)
@@ -1382,7 +1682,7 @@ public struct TranscriptToolSummary: Equatable {
                 notice = summary
             }
             interactions.removeAll { $0.id == id }
-            if interactions.isEmpty && phase == .waitingInput { phase = phaseBeforeWaiting }
+            if !hasRootInteractions && phase == .waitingInput { phase = phaseBeforeWaiting }
         case .suggestedDraft(let text):
             recoveredDrafts.append(.init(text: text, mode: .steer)); notice = String(localized: "扩展提供的输入已保留为草稿，没有覆盖编辑框。", bundle: #bundle)
         case .extensionStatus(let key, let value):
@@ -1390,6 +1690,16 @@ public struct TranscriptToolSummary: Equatable {
             else if extensionStatus.count < 32 || extensionStatus[key] != nil { extensionStatus[key] = value }
         case .sessionUpdated(let updated):
             acceptSessionSnapshot(updated)
+        case .sessionInfoUpdated(let info):
+            if connection == .connecting || isPreparingACPComposerControls {
+                if let session, !RuntimeConfigurationID.matches(info.sessionID, session.id) { return }
+                if pendingSessionInfo == nil { pendingSessionInfo = info }
+                else { pendingSessionInfo?.merge(info) }
+            } else if connection == .connected, RuntimeConfigurationID.matches(info.sessionID, session?.id) {
+                onSessionInfoUpdated?(info)
+            }
+        case .availableCommandsUpdated(let commands):
+            if connection == .connected || connection == .connecting { availableCommands = commands }
         case .historyReplayed(let items):
             // Replay from session/load replaces any offline display cache without triggering live turn notifications.
             guard !receivedHistoryReplay, activeTurn == nil, !items.isEmpty else { return }

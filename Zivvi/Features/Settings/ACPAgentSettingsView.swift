@@ -4,14 +4,150 @@ import AgentRuntimeCore
 import OrchestrationCore
 
 private enum ACPConfigurationField: Hashable {
-    case executable, arguments, tools, enabled, environment
+    case executable, arguments, tools, environment
+}
+
+enum ACPAgentSettingsTab: CaseIterable {
+    case connection, models, configuration
+
+    var title: LocalizedStringKey {
+        switch self {
+        case .connection: "连接"
+        case .models: "模型"
+        case .configuration: "配置"
+        }
+    }
+}
+
+enum ACPAgentAvailability: Equatable {
+    case disabled, checking, authenticating, connecting, unchecked, unconfirmed, usable, loginRequired, connectionFailed, invalidConfiguration
+
+    init(enabled: Bool, checking: Bool, authenticating: Bool, check: RuntimeConnectionCheckResult?,
+         live: ACPPoolStatus?, requiresLogin: Bool, hasUsableEvidence: Bool) {
+        if !enabled { self = .disabled }
+        else if authenticating { self = .authenticating }
+        else if checking { self = .checking }
+        else if check?.cleanupUnconfirmed == true { self = .connectionFailed }
+        else if let check, Self.hasConfigurationError(check) { self = .invalidConfiguration }
+        else if case .failed = live { self = .connectionFailed }
+        else if case .needsLogin = live { self = .loginRequired }
+        else if requiresLogin || check?.authRequired == true { self = .loginRequired }
+        else if let check, !check.isReady { self = .connectionFailed }
+        else if live == .starting || live == .reconnecting { self = .connecting }
+        else if hasUsableEvidence { self = .usable }
+        else if check?.isReady == true || live?.hasHandshake == true { self = .unconfirmed }
+        else { self = .unchecked }
+    }
+
+    private static func hasConfigurationError(_ check: RuntimeConnectionCheckResult) -> Bool {
+        if case .unsupported = check.protocolVersion { return true }
+        switch check.dependencyFailure {
+        case .executable, .tools, .environment: return true
+        case nil, .supervisor: return false
+        }
+    }
+
+    var title: LocalizedStringKey {
+        switch self {
+        case .disabled: "已停用"
+        case .checking: "正在检查连接…"
+        case .authenticating: "正在处理认证…"
+        case .connecting: "正在连接…"
+        case .unchecked: "未检查"
+        case .unconfirmed: "可用性未确认"
+        case .usable: "可使用"
+        case .loginRequired: "需要登录"
+        case .connectionFailed: "连接失败"
+        case .invalidConfiguration: "配置有误"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .disabled: "pause"
+        case .usable: "checkmark.circle"
+        case .loginRequired: "exclamationmark.triangle"
+        case .connectionFailed, .invalidConfiguration: "exclamationmark.circle"
+        default: "minus.circle"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .usable: ZivviTheme.runningText
+        case .loginRequired: ZivviTheme.warningText
+        case .connectionFailed, .invalidConfiguration: ZivviTheme.errorText
+        default: ZivviTheme.secondaryText
+        }
+    }
+
+    var attention: Self? {
+        switch self {
+        case .disabled, .loginRequired, .connectionFailed, .invalidConfiguration: self
+        default: nil
+        }
+    }
+}
+
+private extension ACPPoolStatus {
+    var hasHandshake: Bool {
+        switch self {
+        case .ready, .dedicated: true
+        default: false
+        }
+    }
+}
+
+extension AppSettings {
+    func agentAvailability(for agent: RuntimeAgentProfile) -> ACPAgentAvailability {
+        let revision = acpConfigurationRevision(for: agent.id)
+        let directory = acpModelDirectory(for: agent.id)
+        let observed = acpObservedUse(for: agent.id)
+        let observedUse = observed?.canUse
+        var check = acpCheckIsOutdated(agent.id) ? nil : acpCheckResult(for: agent.id)
+        if let observed, observed.canUse, let checkedAt = acpCheckFinishedAt(for: agent.id), observed.observedAt > checkedAt,
+           check?.cleanupUnconfirmed != true {
+            check = nil
+        }
+        return ACPAgentAvailability(
+            enabled: agent.enabled,
+            checking: isCheckingACP(agent.id),
+            authenticating: acpAuthenticationInProgress(for: agent.id),
+            check: check,
+            live: acpPoolStatuses[agent.id],
+            requiresLogin: observedUse == false || (observedUse == nil && (agent.onboardingStatus == .loginRequired || directory.needsAuthentication(for: revision))),
+            hasUsableEvidence: observedUse == true || (observedUse == nil
+                && (check?.sessionUseVerified == true || directory.loadStatus(for: revision) == .ready))
+        )
+    }
 }
 
 @MainActor @Observable final class ACPAgentSettingsPresentation {
     var environmentDraft = ACPEnvironmentDraft()
-    var showsAdvanced = false
+    var tab: ACPAgentSettingsTab = .connection
+    var showsTools = false
+    var showsPermissions = false
     var showsEnvironment = false
-    let modelDirectory = ModelDirectoryState()
+    var showsDiagnostics = false
+    var hasLoadedLaunchDraft = false
+    var argumentsDraft = ""
+    var executableDraft = ""
+    let modelDirectory: ModelDirectoryState
+
+    init(modelDirectory: ModelDirectoryState = ModelDirectoryState()) {
+        self.modelDirectory = modelDirectory
+    }
+}
+
+struct ACPAgentSettingsTabs: View {
+    @Bindable var presentation: ACPAgentSettingsPresentation
+
+    var body: some View {
+        FlatSegmentedControl(title: "智能体设置", values: ACPAgentSettingsTab.allCases, selection: $presentation.tab) {
+            Text($0.title)
+        }
+        .accessibilityIdentifier("acp-agent-tabs")
+    }
 }
 
 struct ACPAgentSettingsView: View {
@@ -24,8 +160,8 @@ struct ACPAgentSettingsView: View {
     let consumeConnection: (ProviderConnectionRequest) -> Bool
     let onRemoved: () -> Void
 
-    @State private var argumentsDraft = ""
-    @State private var showsAuthentication = false
+    @State private var authenticationMode: ACPAuthenticationMode?
+    @State private var resumeModels = 0
     @State private var revealsValues = false
     @State private var hasInvalidToolPath = false
     @State private var showsRemoveConfirmation = false
@@ -38,8 +174,22 @@ struct ACPAgentSettingsView: View {
         settings.acpAgents.first { $0.id == agentID }
     }
 
+    private var modelProbeNeedsAuthentication: Bool {
+        presentation.modelDirectory.needsAuthentication(for: settings.acpConfigurationRevision(for: agentID))
+    }
+
+    private var showsKnownAuthenticationIssue: Bool {
+        if case .needsLogin = settings.acpPoolStatuses[agentID] { return true }
+        return modelProbeNeedsAuthentication
+    }
+
     private var editingDisabled: Bool {
         workspace.isShuttingDown || workspace.hasPendingExecutionControls || settings.isWritingACPSettings(for: agentID)
+    }
+
+    private var hasUnsavedLaunch: Bool {
+        guard let agent else { return false }
+        return presentation.executableDraft != agent.executablePath || ACPArgumentsParser.parse(presentation.argumentsDraft) != agent.arguments
     }
 
     private var hasUnsavedEnvironment: Bool {
@@ -50,33 +200,24 @@ struct ACPAgentSettingsView: View {
 
     var body: some View {
         if let agent {
-            VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
-                ProviderConnectionGroup(runtimeID: agent.id, request: connectionRequest, scroll: scroll,
-                                        consume: consumeConnection, title: "连接状态") { heading in
-                    ACPConnectionCheckView(heading: heading, settings: settings, agent: agent,
-                                           hasUnsavedEnvironment: hasUnsavedEnvironment,
-                                           showConfiguration: revealConfiguration,
-                                           authenticate: editingDisabled ? nil : { showsAuthentication = true })
-                        .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
-                        .disabled(workspace.isShuttingDown)
-                }
-
-                if agent.enabled {
-                    SettingsDivider()
-                    ACPRuntimeModelSettingsView(
-                        workspace: workspace,
-                        settings: settings,
-                        runtimeID: agent.id,
-                        directory: presentation.modelDirectory,
-                        scroll: scroll
-                    )
-                    .id(agent.id)
-                }
-
-                SettingsDivider()
-                DisclosureGroup(isExpanded: $presentation.showsAdvanced) {
+            VStack(alignment: .leading, spacing: ZivviSpacing.dialogSectionGap) {
+                switch presentation.tab {
+                case .connection:
+                    connection(agent)
+                case .models:
+                    if agent.enabled {
+                        ACPRuntimeModelSettingsView(
+                            workspace: workspace, settings: settings, runtimeID: agent.id,
+                            directory: presentation.modelDirectory, scroll: scroll,
+                            authenticate: editingDisabled ? nil : { authenticationMode = .login },
+                            resumeAfterLogin: resumeModels
+                        )
+                        .id(agent.id)
+                    } else {
+                        Text("启用智能体后可以读取模型。").settingsDetailLines()
+                    }
+                case .configuration:
                     advancedSettings(agent)
-                        .padding(.top, ZivviSpacing.dialogSectionGap)
                         .task(id: repairTarget) {
                             guard let target = repairTarget else { return }
                             await Task.yield()
@@ -86,33 +227,38 @@ struct ACPAgentSettingsView: View {
                             accessibleField = target
                             repairTarget = nil
                         }
-                } label: {
-                    VStack(alignment: .leading, spacing: ZivviSpacing.dialogLabelGap) {
-                        Text("高级设置").zivviFont(.headline)
-                        Text("运行环境、环境变量与管理").settingsDetailLines()
-                    }
                 }
-                .disclosureGroupStyle(FlatDisclosureStyle(chevronEdge: .trailing))
-                .onChange(of: presentation.showsAdvanced) { _, expanded in
-                    if !expanded { repairTarget = nil }
+            }
+            .onChange(of: connectionRequest, initial: true) { _, request in
+                if request?.runtimeID == agent.id { presentation.tab = .connection }
+            }
+            .onChange(of: agentID, initial: true) {
+                guard !presentation.hasLoadedLaunchDraft else { return }
+                presentation.hasLoadedLaunchDraft = true
+                presentation.executableDraft = agent.executablePath
+                presentation.argumentsDraft = ACPArgumentsParser.format(agent.arguments)
+            }
+            .sheet(item: $authenticationMode) { mode in
+                ACPAuthenticationView(settings: settings, agentID: agent.id, agentName: agent.name, mode: mode) {
+                    authenticationMode = nil
+                    if mode == .login, presentation.tab == .models { resumeModels += 1 }
+                    else { settings.checkACPConnection(for: agent) }
+                } onCancel: {
+                    authenticationMode = nil
                 }
-                .accessibilityIdentifier("acp-advanced-settings")
-            }
-            .task(id: agentID) {
-                argumentsDraft = ACPArgumentsParser.format(agent.arguments)
-            }
-            .sheet(isPresented: $showsAuthentication) {
-                ACPAuthenticationView(settings: settings, agentID: agent.id)
-                    .flatPanelContent()
+                .padding(22)
+                .frame(width: 520)
+                .flatPanelContent()
             }
             .sheet(isPresented: $showsRemoveConfirmation) {
                 FlatConfirmation(
                     request: ConfirmationRequest(
                         title: "移除「\(agent.name)」？",
-                        message: "将从 Zivvi 中移除该 ACP Agent 及其环境变量配置。",
+                        message: "将移除运行配置和环境变量。历史仍可查看。关联的运行时会在当前任务结束后释放，无法恢复的会话须另行确认。",
                         confirmTitle: "移除",
                         destructive: true,
-                        cancelTitle: "取消"
+                        cancelTitle: "取消",
+                        defaultsToCancel: true
                     ) {
                         showsRemoveConfirmation = false
                         Task {
@@ -128,68 +274,176 @@ struct ACPAgentSettingsView: View {
         }
     }
 
+    private func connection(_ agent: RuntimeAgentProfile) -> some View {
+        VStack(alignment: .leading, spacing: ZivviSpacing.dialogSectionGap) {
+            HStack(spacing: 10) {
+                CodingAgentIcon(runtimeID: agent.id, displayName: agent.name, agents: [agent], side: 28)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: agent.name).zivviFont(.title3, weight: .semibold)
+                        .lineLimit(2).help(agent.name).accessibilityAddTraits(.isHeader)
+                    if let version = settings.acpAgentVersion(for: agent.id) {
+                        Text("版本 \(version)").settingsDetailLines().textSelection(.enabled)
+                    } else {
+                        Text("版本未知").settingsDetailLines()
+                    }
+                }
+                Spacer(minLength: 8)
+                agentMenu(agent)
+            }
+
+            SettingsDivider()
+            ProviderConnectionGroup(runtimeID: agent.id, request: connectionRequest, scroll: scroll,
+                                    consume: consumeConnection, title: "连接状态") { heading in
+                ACPConnectionCheckView(heading: heading, settings: settings, agent: agent,
+                                       hasUnsavedEnvironment: hasUnsavedEnvironment,
+                                       showConfiguration: revealConfiguration,
+                                       authenticate: { authenticationMode = .login },
+                                       enable: { update(agent) { $0.enabled = true } },
+                                       editingDisabled: editingDisabled)
+                    .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
+            }
+            SettingsDivider()
+            SettingsControlRow {
+                Text("默认智能体")
+            } control: {
+                if settings.defaultRuntimeID == agent.id {
+                    Text("当前默认").settingsDetailLines()
+                } else {
+                    Button("设为默认") {
+                        settings.defaultRuntimeID = agent.id
+                        workspace.setPreferences(settings.preferences)
+                    }
+                    .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
+                    .disabled(editingDisabled || !agent.eligibleAsDefault || showsKnownAuthenticationIssue)
+                    .help("用于新会话")
+                }
+            }
+            .accessibilityIdentifier("acp-agent-default")
+
+            SettingsDivider()
+            DisclosureGroup("能力与诊断", isExpanded: $presentation.showsDiagnostics) {
+                diagnostics(agent)
+                    .padding(.top, ZivviSpacing.dialogItemGap)
+            }
+            .disclosureGroupStyle(FlatDisclosureStyle())
+            if let removalError { FeedbackBanner(text: removalError, warning: true) }
+        }
+    }
+
+    private func agentMenu(_ agent: RuntimeAgentProfile) -> some View {
+        let actions = settings.acpAuthenticationActions(for: agent.id)
+        return FlatMenu(width: 200) {
+            IconButtonLabel(systemName: "ellipsis")
+        } content: { select in
+            let check = FlatMenuItem(id: "check", title: Text("重新检查"),
+                                     enabled: agent.enabled && !settings.isCheckingACP(agent.id)) {
+                select { settings.checkACPConnection(for: agent) }
+            }
+            let enabled = FlatMenuItem(id: "enabled", title: Text(agent.enabled ? "停用智能体" : "启用智能体")) {
+                select { update(agent) { $0.enabled.toggle() } }
+            }
+            let login = FlatMenuItem(id: "login", title: Text("登录…")) {
+                select { authenticationMode = .login }
+            }
+            let logout = FlatMenuItem(id: "logout", title: Text("登出…")) {
+                select { authenticationMode = .logout }
+            }
+            let remove = FlatMenuItem(id: "remove", title: Text("移除智能体…"), dividerBefore: true) {
+                select { removalError = nil; showsRemoveConfirmation = true }
+            }
+            FlatMenuItems(items: [check, enabled]
+                          + (agent.enabled && actions.canLogin ? [login] : [])
+                          + (agent.enabled && actions.canLogout ? [logout] : []) + [remove])
+        }
+        .disabled(editingDisabled)
+        .help("智能体操作")
+        .accessibilityLabel("智能体操作")
+        .accessibilityIdentifier("acp-agent-actions")
+    }
+
+    private func diagnostics(_ agent: RuntimeAgentProfile) -> some View {
+        VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
+            if let live = settings.acpPoolStatuses[agent.id] {
+                LabeledContent("共享运行时") { Text(live.label) }
+                if case .dedicated(let reason) = live {
+                    Text(reason == .missingSessionClose
+                         ? "此智能体未声明会话关闭能力。每个会话将启动独立进程。"
+                         : "此配置的共享连接出现协议不兼容。新会话将启动独立进程。")
+                    .settingsDetailLines()
+                }
+            }
+            if let result = settings.acpCheckResult(for: agent.id), !settings.acpCheckIsOutdated(agent.id) {
+                ACPConnectionCheckDetails(result: result, configuredName: agent.name,
+                                          configuredExecutable: agent.executablePath,
+                                          observedAuthenticationRequired: showsKnownAuthenticationIssue || agent.onboardingStatus == .loginRequired)
+            } else {
+                Text("完成连接检查后可查看握手和能力信息。").settingsDetailLines()
+            }
+            let directory = presentation.modelDirectory
+            if directory.loadStatus(for: settings.acpConfigurationRevision(for: agent.id)) == .ready {
+                Text("探测会话").zivviFont(.headline).accessibilityAddTraits(.isHeader)
+                if let modes = directory.sampleModeCount {
+                    LabeledContent("会话模式") { Text("\(modes) 个") }
+                } else {
+                    LabeledContent("会话模式") { Text("未声明") }
+                }
+                LabeledContent("模型选择") {
+                    if directory.modelSelectionDeclared == false { Text("未提供") }
+                    else { Text("\(directory.models.count) 个模型") }
+                }
+            }
+        }
+    }
+
     private func revealConfiguration(_ field: ACPConfigurationField) {
-        presentation.showsAdvanced = true
+        presentation.tab = .configuration
         if field == .environment { presentation.showsEnvironment = true }
+        if field == .tools { presentation.showsTools = true }
         repairTarget = field
     }
 
     private func advancedSettings(_ agent: RuntimeAgentProfile) -> some View {
-        VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
-            Text("运行环境").zivviFont(.headline).accessibilityAddTraits(.isHeader)
+        VStack(alignment: .leading, spacing: ZivviSpacing.dialogSectionGap) {
             acpConfigurationRows(agent).disabled(editingDisabled)
-
             SettingsDivider()
+            DisclosureGroup("工具搜索目录", isExpanded: $presentation.showsTools) {
+                toolDirectories(agent).padding(.top, ZivviSpacing.dialogItemGap).disabled(editingDisabled)
+            }
+            .disclosureGroupStyle(FlatDisclosureStyle())
             DisclosureGroup(isExpanded: $presentation.showsEnvironment) {
                 ACPEnvironmentEditor(settings: settings, agentID: agent.id, draft: $presentation.environmentDraft.rows,
                                      revealsValues: $revealsValues, validationError: $presentation.environmentDraft.validationError)
                     .padding(.top, ZivviSpacing.dialogItemGap)
                     .disabled(editingDisabled)
             } label: {
-                Text("环境变量").zivviFont(.headline)
-                    .accessibilityFocused($accessibleField, equals: .environment)
+                Text("环境变量").accessibilityFocused($accessibleField, equals: .environment)
             }
-            .disclosureGroupStyle(FlatDisclosureStyle(chevronEdge: .trailing))
+            .disclosureGroupStyle(FlatDisclosureStyle())
             .focused($focusedField, equals: .environment)
             .id(ACPConfigurationField.environment)
 
-            if agent.enabled {
-                SettingsDivider()
+            DisclosureGroup("客户端权限", isExpanded: $presentation.showsPermissions) {
                 VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
-                    Text("客户端权限").zivviFont(.headline).accessibilityAddTraits(.isHeader)
                     clientPermissionToggle("读取项目文件", agent: agent, permission: .readFiles)
                     clientPermissionToggle("写入项目文件", agent: agent, permission: .writeFiles)
                     clientPermissionToggle("运行终端命令", agent: agent, permission: .terminals)
-                    Text("命令以当前 macOS 用户权限运行。项目目录只决定启动位置。")
+                    Text("这些权限只约束 Zivvi 提供的能力。智能体仍可按当前 macOS 用户权限访问系统。终端命令也以当前用户权限运行，工作目录只决定启动位置。")
                         .settingsDetailLines()
                 }
-                .disabled(workspace.isShuttingDown || settings.isWritingACPSettings(for: agentID))
+                .padding(.top, ZivviSpacing.dialogItemGap)
+                .disabled(!agent.enabled || editingDisabled)
             }
-
-            SettingsDivider()
-            Text("管理").zivviFont(.headline).accessibilityAddTraits(.isHeader)
-            SettingsControlRow {
-                Text("移除后不会删除已有会话记录，但该会话将无法继续运行，除非重新添加同 ID 配置。")
-                    .settingsDetailLines()
-            } control: {
-                Button("移除 Agent…", role: .destructive) {
-                    removalError = nil
-                    showsRemoveConfirmation = true
-                }
-                .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
-                .disabled(editingDisabled)
-                .accessibilityIdentifier("remove-acp-agent-\(agent.id)")
-            }
-            if let removalError { FeedbackBanner(text: removalError, warning: true) }
+            .disclosureGroupStyle(FlatDisclosureStyle())
         }
     }
 
     private func acpConfigurationRows(_ agent: RuntimeAgentProfile) -> some View {
         VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
             SettingsControlRow {
-                Text("显示名称").accessibilityHidden(true)
+                Text("名称").accessibilityHidden(true)
             } control: {
-                TextField("显示名称", text: Binding(
+                TextField("名称", text: Binding(
                     get: { agent.name },
                     set: { newValue in
                         update(agent) { $0.name = newValue }
@@ -206,22 +460,12 @@ struct ACPAgentSettingsView: View {
                 Text("可执行文件").accessibilityHidden(true)
             } control: {
                 HStack(spacing: 8) {
-                    TextField("可执行文件路径", text: Binding(
-                        get: { agent.executablePath },
-                        set: { newValue in
-                            update(agent) { $0.executablePath = newValue }
-                        }
-                    ))
+                    TextField("可执行文件路径", text: $presentation.executableDraft)
                     .flatInputSurface()
                     .focused($focusedField, equals: .executable)
                     .accessibilityFocused($accessibleField, equals: .executable)
                     .accessibilityIdentifier("acp-agent-executable")
-                    Button("选择文件…") {
-                        if let path = settings.chooseACPExecutable(currentPath: agent.executablePath) {
-                            update(agent) { $0.executablePath = path }
-                        }
-                    }
-                    .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
+                    ACPExecutablePickerButton(settings: settings, path: $presentation.executableDraft)
                 }
                 .frame(maxWidth: 480)
             }
@@ -232,26 +476,41 @@ struct ACPAgentSettingsView: View {
             SettingsControlRow {
                 Text("启动参数").accessibilityHidden(true)
             } control: {
-                TextField("例如 acp", text: $argumentsDraft)
+                TextField("例如 acp", text: $presentation.argumentsDraft)
                     .flatInputSurface()
                     .frame(maxWidth: 480)
                     .focused($focusedField, equals: .arguments)
                     .accessibilityFocused($accessibleField, equals: .arguments)
                     .accessibilityIdentifier("acp-agent-arguments")
-                    .onChange(of: argumentsDraft) { _, newValue in
-                        let parsed = ACPArgumentsParser.parse(newValue)
-                        if parsed != agent.arguments {
-                            update(agent) { $0.arguments = parsed }
-                        }
-                    }
             }
             .id(ACPConfigurationField.arguments)
+            if ACPArgumentsParser.parse(presentation.argumentsDraft) == nil {
+                Text("请闭合参数引号，并检查末尾的转义符。").foregroundStyle(ZivviTheme.warningText)
+            }
+            if hasUnsavedLaunch {
+                Button(agent.enabled ? "保存并连接" : "保存运行配置") {
+                    let executable = presentation.executableDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !executable.isEmpty, !executable.utf8.contains(0),
+                          let arguments = ACPArgumentsParser.parse(presentation.argumentsDraft) else { return }
+                    update(agent) {
+                        $0.executablePath = executable
+                        $0.arguments = arguments
+                    }
+                    presentation.executableDraft = executable
+                    presentation.argumentsDraft = ACPArgumentsParser.format(arguments)
+                }
+                .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
+                .disabled(presentation.executableDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                          || presentation.executableDraft.utf8.contains(0) || ACPArgumentsParser.parse(presentation.argumentsDraft) == nil)
+            }
 
-            SettingsDivider()
+        }
+    }
 
-            SettingsControlRow {
-                Text("工具搜索目录")
-            } control: {
+    private func toolDirectories(_ agent: RuntimeAgentProfile) -> some View {
+        VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
+            HStack {
+                Spacer()
                 Button("添加工具目录…") { addToolDirectories(to: agent) }
                     .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
                     .fixedSize(horizontal: true, vertical: false)
@@ -279,61 +538,6 @@ struct ACPAgentSettingsView: View {
                 FeedbackBanner(text: String(localized: "工具目录必须是绝对路径，且不能包含冒号。"), warning: true)
             }
 
-            SettingsDivider()
-
-            Toggle(isOn: Binding(
-                get: { agent.enabled },
-                set: { enabled in
-                    update(agent) { $0.enabled = enabled }
-                }
-            )) {
-                VStack(alignment: .leading, spacing: ZivviSpacing.dialogLabelGap) {
-                    Text("启用此 Agent").zivviFont(.body, weight: .medium)
-                    Text("停用后将不能用于新建会话，也不能继续启动关联会话。")
-                        .zivviFont(.caption)
-                        .foregroundStyle(ZivviTheme.secondaryText)
-                }
-            }
-            .toggleStyle(FlatToggleStyle())
-            .focused($focusedField, equals: .enabled)
-            .accessibilityFocused($accessibleField, equals: .enabled)
-            .id(ACPConfigurationField.enabled)
-            .accessibilityIdentifier("acp-agent-enabled")
-
-            SettingsDivider()
-
-            Toggle(isOn: Binding(
-                get: { settings.defaultRuntimeID == agent.id },
-                set: { isDefault in
-                    guard isDefault else { return }
-                    settings.defaultRuntimeID = agent.id
-                    workspace.setPreferences(settings.preferences)
-                }
-            )) {
-                VStack(alignment: .leading, spacing: ZivviSpacing.dialogLabelGap) {
-                    Text("设为新会话默认 Agent").zivviFont(.body, weight: .medium)
-                    Text("新建会话将默认使用此 Agent，已有会话不受影响。")
-                        .zivviFont(.caption)
-                        .foregroundStyle(ZivviTheme.secondaryText)
-                }
-            }
-            .toggleStyle(FlatToggleStyle())
-            .disabled(!agent.enabled || settings.defaultRuntimeID == agent.id)
-            .accessibilityIdentifier("acp-agent-default")
-
-            Button("登录与登出") { showsAuthentication = true }
-                .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
-                .disabled(!agent.enabled)
-
-            if agent.isAntigravityPreset {
-                Text("认证复用本机 Antigravity CLI 登录态；如需重新登录，请在终端执行 agy acp --login。")
-                    .zivviFont(.caption)
-                    .foregroundStyle(ZivviTheme.secondaryText)
-            } else {
-                Text("权限审批由该 ACP Agent 在运行时通过 ACP 协议弹窗确认。")
-                    .zivviFont(.caption)
-                    .foregroundStyle(ZivviTheme.secondaryText)
-            }
         }
     }
 
@@ -376,145 +580,113 @@ private struct ACPConnectionCheckView: View {
     let agent: RuntimeAgentProfile
     let hasUnsavedEnvironment: Bool
     let showConfiguration: (ACPConfigurationField) -> Void
-    let authenticate: (() -> Void)?
-    @State private var showsDetails = false
+    let authenticate: () -> Void
+    let enable: () -> Void
+    let editingDisabled: Bool
 
-    private var isChecking: Bool { settings.isCheckingACP(agent.id) }
-    private var isOutdated: Bool { settings.acpCheckIsOutdated(agent.id) }
-    private var finishedAt: Date? { settings.acpCheckFinishedAt(for: agent.id) }
-    private var result: RuntimeConnectionCheckResult? { settings.acpCheckResult(for: agent.id) }
-    private var configurationWriteInProgress: Bool { settings.isChangingACPConfiguration(for: agent.id) }
+    private var result: RuntimeConnectionCheckResult? {
+        settings.acpCheckIsOutdated(agent.id) ? nil : settings.acpCheckResult(for: agent.id)
+    }
 
     var body: some View {
+        let state = settings.agentAvailability(for: agent)
         VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
             SettingsControlRow {
-                HStack(spacing: 12) {
-                    heading.fixedSize()
-                    summary
-                }
+                heading
             } control: {
-                if agent.enabled {
-                    Button {
-                        settings.checkACPConnection(for: agent)
-                    } label: {
-                        Text(finishedAt == nil && !isOutdated ? "检查连接" : "重新检查")
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .disabled(isChecking || configurationWriteInProgress)
-                    .accessibilityIdentifier("check-acp-connection-\(agent.id)")
-                } else {
-                    Button("查看配置") { showConfiguration(.enabled) }
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-            }
-
-            if let live = settings.acpPoolStatuses[agent.id] {
                 HStack(spacing: 8) {
-                    Text("运行时连接").foregroundStyle(.secondary)
-                    Text(live.label)
-                    Spacer(minLength: 0)
-                    if case .failed = live {
-                        Button("重试连接") { Task { await settings.retryACPConnection(agent.id) } }
-                    } else if case .needsLogin = live, let authenticate {
-                        Button("登录与登出", action: authenticate)
+                    switch state {
+                    case .checking, .authenticating, .connecting: FlatProgressView(state.title)
+                    default:
+                        LightningIconView(systemName: state.symbol, size: 11, tint: state.color)
+                        Text(state.title)
                     }
+                    action(for: state)
                 }
                 .zivviFont(.callout)
-                if case .failed(let detail) = live {
-                    Text(detail).settingsDetailLines()
-                } else if case .dedicated(let reason) = live {
-                    if reason == .missingSessionClose {
-                        Text("此智能体未声明会话关闭能力。每个会话将启动独立进程。").settingsDetailLines()
-                    } else {
-                        Text("此配置的共享连接出现协议不兼容。新会话将启动独立进程。").settingsDetailLines()
-                    }
+                .foregroundStyle(state.color)
+            }
+            if let finishedAt = settings.acpCheckFinishedAt(for: agent.id), result != nil {
+                LabeledContent("上次检查") { Text(finishedAt, format: .dateTime.month().day().hour().minute()) }
+                    .zivviFont(.callout).foregroundStyle(ZivviTheme.secondaryText)
+            }
+            if state == .unconfirmed {
+                Text("连接正常").settingsDetailLines()
+            }
+            if state == .connectionFailed {
+                if case .failed(let detail) = settings.acpPoolStatuses[agent.id] {
+                    Text(verbatim: detail).settingsDetailLines().textSelection(.enabled)
+                } else if let detail = result?.detail {
+                    Text(verbatim: detail).settingsDetailLines().textSelection(.enabled)
                 }
             }
-
+            if state == .invalidConfiguration, let detail = result?.detail {
+                Text(verbatim: detail).settingsDetailLines().textSelection(.enabled)
+            }
+            if state == .loginRequired, agent.isAntigravityPreset {
+                Text("认证复用本机 Antigravity CLI 登录态；如需重新登录，请在终端执行 agy acp --login。")
+                    .settingsDetailLines()
+            }
             if hasUnsavedEnvironment {
-                Text("环境变量有未保存的编辑。自检使用已保存的值。")
-                    .zivviFont(.caption)
-                    .foregroundStyle(ZivviTheme.secondaryText)
-            }
-
-            if agent.enabled, !isChecking, !isOutdated, let result {
-                if result.isReady {
-                    DisclosureGroup(isExpanded: $showsDetails) {
-                        details(result).padding(.top, ZivviSpacing.dialogItemGap)
-                    } label: {
-                        Text("检查详情").zivviFont(.callout)
-                    }
-                    .disclosureGroupStyle(FlatDisclosureStyle())
-                } else {
-                    details(result)
-                    if let field = repairField(result) {
-                        Button("查看配置") { showConfiguration(field) }
-                    }
-                    if result.authRequired {
-                        Button("登录与登出") { authenticate?() }
-                            .disabled(authenticate == nil)
-                    }
-                }
+                Text("环境变量有未保存的编辑。自检使用已保存的值。").settingsDetailLines()
             }
         }
         .accessibilityIdentifier("acp-connection-check")
-    }
-
-    @ViewBuilder private var summary: some View {
-        if !agent.enabled {
-            status("已停用", tone: .neutral)
-        } else if isChecking {
-            FlatProgressView("正在检查连接…").controlSize(.small)
-        } else if isOutdated {
-            status("配置已变更，请重新检查。", tone: .warning)
-        } else if let result {
-            status(result.isReady ? "检查通过" : "检查发现问题", tone: result.isReady ? .passed : .warning)
-        } else {
-            status("尚未检查", tone: .neutral)
+        .task(id: settings.acpConfigurationRevision(for: agent.id)) {
+            await settings.refreshACPExecutableResolution(for: agent.id)
         }
     }
 
-    private func status(_ text: LocalizedStringKey, tone: ACPCheckTone) -> some View {
-        HStack(spacing: 6) {
-            LightningIconView(systemName: tone == .neutral ? "circle.fill" : tone.icon, size: 11)
-            Text(text).zivviFont(.callout).fixedSize(horizontal: false, vertical: true)
-        }
-        .foregroundStyle(tone.color)
-    }
-
-    private func details(_ result: RuntimeConnectionCheckResult) -> some View {
-        VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
-            if let finishedAt {
-                Text("检查于 \(finishedAt, format: .dateTime.hour().minute())")
-                    .zivviFont(.caption).foregroundStyle(ZivviTheme.secondaryText)
+    @ViewBuilder private func action(for state: ACPAgentAvailability) -> some View {
+        switch state {
+        case .disabled:
+            Button("启用智能体", action: enable).disabled(editingDisabled)
+        case .checking:
+            Button("取消检查") { settings.cancelACPCheck(agent.id) }
+        case .unchecked:
+            Button("检查连接") { settings.checkACPConnection(for: agent) }
+                .disabled(editingDisabled)
+                .accessibilityIdentifier("check-acp-connection-\(agent.id)")
+        case .loginRequired:
+            Button("登录…", action: authenticate).disabled(editingDisabled)
+        case .connectionFailed:
+            Button("重试连接") {
+                Task {
+                    await settings.retryACPConnection(agent.id)
+                    settings.checkACPConnection(for: agent)
+                }
             }
-            ACPConnectionCheckDetails(result: result)
-        }
-    }
-
-    private func repairField(_ result: RuntimeConnectionCheckResult) -> ACPConfigurationField? {
-        switch result.dependencyFailure {
-        case .executable: return .executable
-        case .tools: return .tools
-        case .environment: return .environment
-        case .supervisor, nil: break
-        }
-        switch result.protocolVersion {
-        case .unsupported: return .executable
-        case .timedOut, .failed: return result.authRequired ? nil : .arguments
-        case .notChecked, .compatible: return nil
+            .disabled(editingDisabled)
+        case .invalidConfiguration:
+            Button("修改配置") {
+                let field: ACPConfigurationField = switch result?.dependencyFailure {
+                case .tools: .tools
+                case .environment: .environment
+                default: .executable
+                }
+                showConfiguration(field)
+            }
+            .disabled(editingDisabled)
+        default:
+            EmptyView()
         }
     }
 }
 
 private struct ACPConnectionCheckDetails: View {
     let result: RuntimeConnectionCheckResult
+    let configuredName: String
+    let configuredExecutable: String
+    let observedAuthenticationRequired: Bool
+
+    private var authenticationRequired: Bool { result.authRequired || observedAuthenticationRequired }
 
     var body: some View {
         ZivviDivider()
-        ACPCheckRow(title: "可执行文件与环境", status: dependencyStatus, tone: result.dependencyFailure == nil ? .passed : .warning) {
-            if !result.executablePath.isEmpty {
-                Text(verbatim: result.executablePath)
+        ACPCheckRow(title: "启动检查", status: dependencyStatus, tone: result.dependencyFailure == nil ? .passed : .warning) {
+            if !result.executablePath.isEmpty,
+               result.executablePath != (configuredExecutable.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath {
+                Text("实际执行路径：\(result.executablePath)")
                     .zivviFont(.caption, design: .monospaced)
                     .foregroundStyle(ZivviTheme.secondaryText)
                     .textSelection(.enabled)
@@ -522,26 +694,24 @@ private struct ACPConnectionCheckDetails: View {
         }
         ZivviDivider()
         ACPCheckRow(title: "ACP 协议握手", status: protocolStatus, tone: protocolTone) {
-            if let name = result.agentName, !name.isEmpty {
-                let versionText = result.agentVersion.map { " \($0)" } ?? ""
-                Text(verbatim: "\(name)\(versionText)")
-                    .zivviFont(.caption, design: .monospaced)
-                    .foregroundStyle(ZivviTheme.secondaryText)
+            if let name = result.agentName, !name.isEmpty, name != configuredName {
+                Text("运行端名称：\(name)").settingsDetailLines().textSelection(.enabled)
             }
         }
         if case .compatible = result.protocolVersion {
             ZivviDivider()
             ACPCheckRow(title: "协商能力", status: capabilitiesStatus, tone: .passed) {
                 let summary = result.capabilitiesSummary
-                Text("会话恢复：\(summary.loadSession ? String(localized: "支持") : String(localized: "不支持")) · 图片附件：\(summary.imagePrompt ? String(localized: "支持") : String(localized: "不支持")) · 模式 \(summary.modesCount) 个 · 模型 \(summary.modelsCount) 个")
-                    .zivviFont(.caption)
-                    .foregroundStyle(ZivviTheme.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    LabeledContent("会话恢复") { capability(summary.sessionRestoreDeclaration) }
+                    LabeledContent("图片附件") { capability(summary.imagePromptDeclaration) }
+                }
             }
         }
-        if result.authRequired {
-            ZivviDivider()
-            ACPCheckRow(title: "认证状态", status: "需要认证", tone: .warning) {
+        ZivviDivider()
+        ACPCheckRow(title: "认证状态", status: authenticationRequired ? "需要认证" : "未确认",
+                    tone: authenticationRequired ? .warning : .neutral) {
+            if result.authRequired {
                 if let hint = result.authHint, !hint.isEmpty {
                     Text(verbatim: hint)
                         .zivviFont(.caption)
@@ -551,18 +721,29 @@ private struct ACPConnectionCheckDetails: View {
                 }
             }
         }
-        if let detail = result.detail, !detail.isEmpty {
-            Text(verbatim: detail)
-                .zivviFont(.caption)
-                .foregroundStyle(result.isReady ? ZivviTheme.secondaryText : ZivviTheme.warningText)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        }
         if result.cleanupUnconfirmed {
             Text("探测进程清理未确认。")
                 .zivviFont(.caption)
                 .foregroundStyle(ZivviTheme.warningText)
         }
+        Button("复制诊断信息", action: copyDiagnostics)
+            .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
+    }
+
+    private func capability(_ value: Bool?) -> Text {
+        switch value {
+        case .some(true): Text("支持")
+        case .some(false): Text("不支持")
+        case nil: Text("未声明")
+        }
+    }
+
+    private func copyDiagnostics() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        var summary = result
+        summary.authRequired = authenticationRequired
+        pasteboard.setString(summary.managementDiagnosticSummary, forType: .string)
     }
 
     private var dependencyStatus: LocalizedStringResource {
@@ -595,7 +776,7 @@ private struct ACPConnectionCheckDetails: View {
     }
 
     private var capabilitiesStatus: LocalizedStringResource {
-        result.capabilitiesSummary.modelsCount > 0 ? "已就绪" : "握手成功"
+        "初始化声明"
     }
 }
 
@@ -752,376 +933,5 @@ private struct ACPEnvironmentEditor: View {
         }
         validationError = nil
         Task { _ = await settings.saveEnvironment(values, for: agentID) }
-    }
-}
-
-private struct ACPRuntimeModelSettingsView: View {
-    let workspace: WorkspaceController
-    let settings: AppSettings
-    let runtimeID: String
-    var directory: ModelDirectoryState
-    let scroll: ScrollViewProxy
-
-    @State private var reload = 0
-    @State private var failureToReveal: ModelDirectoryState.SaveFailure?
-    @FocusState private var focus: Focus?
-
-    private enum Focus: Hashable {
-        case search, hiddenModels, actions(String)
-    }
-
-    private enum DefaultChoice: Hashable {
-        case followAgent, model(String)
-    }
-
-    private struct SaveFailureAnchor: Hashable {
-        let runtimeID: String
-        let source: ModelDirectoryState.SaveSource
-    }
-
-    private var preferences: WorkspaceModelPreferences {
-        workspace.modelPreferences(forRuntime: runtimeID)
-    }
-
-    private var configurationRevision: Int { settings.acpConfigurationRevision(for: runtimeID) }
-    private var loadStatus: ModelDirectoryState.LoadStatus { directory.loadStatus(for: configurationRevision) }
-    private var verified: Bool { loadStatus == .ready }
-    private var configurationWriteInProgress: Bool { settings.isChangingACPConfiguration(for: runtimeID) }
-    private var settingsWriteInProgress: Bool { settings.isWritingACPSettings(for: runtimeID) }
-    private var modelEditsDisabled: Bool {
-        workspace.isShuttingDown || settingsWriteInProgress
-    }
-
-    private var inlineSaveFailure: ModelDirectoryState.SaveFailure? {
-        guard let failure = directory.saveFailure, failure == failureToReveal,
-              case .model = failure.source else { return nil }
-        return failure
-    }
-
-    var body: some View {
-        let catalogue = ModelSettingsCatalogue(models: directory.models, preferences: preferences)
-        VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
-            Text("模型").zivviFont(.headline).accessibilityAddTraits(.isHeader)
-            defaultModel(catalogue)
-            if let saveFailure = directory.saveFailure, inlineSaveFailure == nil {
-                saveFeedback(saveFailure)
-            }
-            SettingsDivider()
-            catalogueBody(catalogue)
-        }
-        .accessibilityIdentifier("model-settings")
-        .task(id: reload) {
-            if !configurationWriteInProgress, reload > 0 || loadStatus == .loading { await loadModels() }
-        }
-        .onChange(of: configurationWriteInProgress) { _, saving in
-            if !saving, loadStatus == .loading { reload += 1 }
-        }
-        .onChange(of: directory.saveFailure) { _, failure in failureToReveal = failure }
-        .task(id: failureToReveal) {
-            guard let failure = failureToReveal else { return }
-            await Task.yield()
-            guard !Task.isCancelled else { return }
-            scroll.scrollTo(SaveFailureAnchor(runtimeID: runtimeID, source: failure.source))
-        }
-        .onChange(of: directory.query) { directory.resetSearchExpansion() }
-    }
-
-    private func defaultModel(_ catalogue: ModelSettingsCatalogue) -> some View {
-        SettingsControlRow {
-            VStack(alignment: .leading, spacing: ZivviSpacing.dialogLabelGap) {
-                Text("新会话默认模型").zivviFont(.body, weight: .medium)
-                if let model = preferences.defaultModel {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) {
-                            Text(verbatim: model.name)
-                            modelIdentifier(model.id)
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: model.name).lineLimit(1).truncationMode(.middle)
-                            modelIdentifier(model.id)
-                        }
-                    }
-                    .help(model.id)
-                    .accessibilityElement(children: .combine)
-                    .contextMenu {
-                        Button("复制模型 ID") { copyModelID(model.id) }
-                    }
-                    .accessibilityAction(named: Text("复制模型 ID")) { copyModelID(model.id) }
-                    if let title = catalogue.rowStatus(for: model.id, verified: verified).availability.title {
-                        Text(title).settingsDetailLines()
-                    }
-                } else {
-                    Text("跟随 Agent 默认").settingsDetailLines()
-                }
-            }
-        } control: {
-            defaultModelMenu(catalogue)
-        }
-    }
-
-    private func defaultModelMenu(_ catalogue: ModelSettingsCatalogue) -> some View {
-        FlatMenu(width: 340, triggerTreatment: .outlined, restoresTriggerFocus: true) {
-            Text("更换默认模型…")
-                .padding(.horizontal, 8).padding(.vertical, 5)
-        } content: { select in
-            let currentID = preferences.defaultModel?.id
-            let followAgent = FlatMenuItem(id: DefaultChoice.followAgent, title: Text("跟随 Agent 默认"),
-                                           selected: currentID == nil, accessibilityID: "clear-default-model") {
-                select { changeDefaultModel(nil, from: .defaultModel) }
-            }
-            let choices = verified ? catalogue.all.filter { catalogue.available.contains($0.id) } : []
-            let items = choices.map { model in
-                FlatMenuItem(id: DefaultChoice.model(model.id), title: Text(verbatim: "\(model.name) · \(model.id)"),
-                             selected: currentID == model.id) {
-                    select { changeDefaultModel(model, from: .defaultModel) }
-                }
-            }
-            FlatMenuItems(items: [followAgent] + items)
-        }
-        .fixedSize(horizontal: true, vertical: false)
-        .disabled(modelEditsDisabled
-                  || (preferences.defaultModel == nil && (!verified || catalogue.available.isEmpty)))
-        .accessibilityIdentifier("change-default-model")
-    }
-
-    private func changeDefaultModel(_ model: RuntimeModel?, from source: ModelDirectoryState.SaveSource,
-                                    afterSaving: @escaping @MainActor () -> Void = {}) {
-        guard preferences.defaultModel?.id != model?.id else { return }
-        save(from: source, requiresAvailableModel: model,
-             { await workspace.setDefaultModel(model, forRuntime: runtimeID) }, afterSaving: afterSaving)
-    }
-
-    private func catalogueBody(_ catalogue: ModelSettingsCatalogue) -> some View {
-        @Bindable var directory = directory
-        let listed = catalogue.all.filter { ModelPresentation.matches($0, query: directory.query) }
-        let groups = ModelListSection.group(listed, favorites: catalogue.favorites, hidden: catalogue.hidden)
-        return VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
-            HStack(spacing: 8) {
-                TextField("搜索模型", text: $directory.search)
-                    .flatInputSurface()
-                    .frame(maxWidth: .infinity)
-                    .focused($focus, equals: .search)
-                    .accessibilityIdentifier("search-model-settings")
-                Button("重新读取") { reload += 1 }
-                    .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
-                    .fixedSize()
-                    .disabled(loadStatus == .loading || modelEditsDisabled)
-            }
-            if settingsWriteInProgress {
-                FlatProgressView("智能体设置正在更新…").controlSize(.small)
-            } else {
-                catalogueStatus(catalogue, listed: listed)
-            }
-
-            if let saveFailure = inlineSaveFailure, case .model(let id) = saveFailure.source,
-               !listed.contains(where: { $0.id == id && (!catalogue.hidden.contains(id) || directory.hiddenExpanded) }) {
-                saveFeedback(saveFailure)
-            }
-
-            LazyVStack(alignment: .leading, spacing: 4) {
-                ForEach(groups, id: \.section) { group in
-                    sectionHeading(group.section, count: group.models.count)
-                    if group.section != .hidden || directory.hiddenExpanded {
-                        ForEach(group.models) { model in
-                            VStack(alignment: .leading, spacing: 4) {
-                                modelRow(model, visible: group.section != .hidden,
-                                         status: catalogue.rowStatus(for: model.id, verified: verified))
-                                if let saveFailure = inlineSaveFailure, saveFailure.source == .model(model.id) {
-                                    saveFeedback(saveFailure)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private func catalogueStatus(_ catalogue: ModelSettingsCatalogue, listed: [RuntimeModel]) -> some View {
-        switch loadStatus {
-        case .loading:
-            FlatProgressView("正在读取模型…").controlSize(.small)
-        case .outdated:
-            FeedbackBanner(text: String(localized: "智能体配置已变更，请重新读取模型。"), warning: true)
-        case .failed(let detail):
-            FeedbackBanner(text: detail, warning: true)
-        case .ready:
-            let favorites = catalogue.favorites.subtracting(catalogue.hidden).count
-            let hidden = catalogue.all.filter { catalogue.hidden.contains($0.id) }.count
-            Text("\(catalogue.all.count) 个模型 · \(favorites) 个收藏 · \(hidden) 个隐藏")
-                .zivviFont(.caption).foregroundStyle(ZivviTheme.secondaryText)
-            if directory.models.isEmpty {
-                Text("此 Agent 未提供可选模型列表，或需先完成认证。").settingsDetailLines()
-            }
-            if listed.isEmpty, !catalogue.all.isEmpty || !directory.query.isEmpty {
-                Text("没有匹配的模型。").settingsDetailLines()
-            }
-        }
-    }
-
-    private func saveFeedback(_ failure: ModelDirectoryState.SaveFailure) -> some View {
-        FeedbackBanner(text: failure.message, warning: true)
-            .id(SaveFailureAnchor(runtimeID: runtimeID, source: failure.source))
-    }
-
-    @ViewBuilder private func sectionHeading(_ section: ModelListSection, count: Int) -> some View {
-        if section == .hidden {
-            Button { directory.toggleHidden() } label: {
-                HStack(spacing: 6) {
-                    FlatDisclosureChevron(expanded: directory.hiddenExpanded)
-                    Text("已从选择器隐藏（\(count)）").zivviFont(.callout, weight: .semibold)
-                    Spacer(minLength: 0)
-                }
-                .padding(.vertical, 4)
-            }
-            .buttonStyle(FlatControlButtonStyle(inset: false))
-            .focused($focus, equals: .hiddenModels)
-            .accessibilityValue(directory.hiddenExpanded ? Text("已展开") : Text("已折叠"))
-            .accessibilityIdentifier("model-settings-hidden")
-            .padding(.top, ZivviSpacing.dialogItemGap)
-        } else {
-            Text(section.title).zivviFont(.caption, weight: .semibold)
-                .foregroundStyle(ZivviTheme.secondaryText)
-                .accessibilityAddTraits(.isHeader)
-                .padding(.top, ZivviSpacing.dialogItemGap)
-        }
-    }
-
-    private func modelRow(_ model: RuntimeModel, visible: Bool, status: ModelSettingsRowStatus) -> some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Text(verbatim: model.name).lineLimit(1).truncationMode(.middle)
-                    if status.favorite {
-                        LightningIconView(.starFill, size: 12)
-                            .accessibilityHidden(false)
-                            .accessibilityLabel("已收藏")
-                    }
-                    if status.isDefault {
-                        Text("默认模型").zivviFont(.caption, weight: .medium)
-                            .foregroundStyle(ZivviTheme.secondaryText)
-                            .fixedSize()
-                    }
-                }
-                modelIdentifier(model.id)
-            }
-            .foregroundStyle(visible ? ZivviTheme.primaryText : ZivviTheme.secondaryText)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .help(model.id)
-            .accessibilityElement(children: .combine)
-
-            if let title = status.availability.title {
-                Text(title).settingsDetailLines()
-            }
-            modelActions(model, visible: visible, status: status)
-        }
-        .padding(.vertical, 2)
-    }
-
-    private func modelActions(_ model: RuntimeModel, visible: Bool, status: ModelSettingsRowStatus) -> some View {
-        let title = Text("模型操作：\(model.name)")
-        return FlatMenu(width: 190, onDismiss: {
-            if focus == nil { restoreModelFocus(model.id) }
-        }) {
-            IconButtonLabel(systemName: "ellipsis")
-        } content: { select in
-            let available = status.availability == .available
-            FlatMenuItems(items: [
-                FlatMenuItem(id: "visibility", title: Text(visible ? "从选择器隐藏" : "启用"),
-                             enabled: !visible || available) {
-                    select {
-                        save(from: .model(model.id), requiresAvailableModel: visible ? model : nil, {
-                            await workspace.setModelVisible(model, isVisible: !visible, forRuntime: runtimeID)
-                        }) {
-                            restoreModelFocus(model.id)
-                        }
-                    }
-                },
-                FlatMenuItem(id: "default", title: Text("设为默认"), enabled: available && !status.isDefault) {
-                    select { changeDefaultModel(model, from: .model(model.id)) { restoreModelFocus(model.id) } }
-                },
-                FlatMenuItem(id: "favorite", title: Text(status.favorite ? "取消收藏" : "收藏模型"),
-                             enabled: available || status.favorite) {
-                    select {
-                        save(from: .model(model.id), requiresAvailableModel: status.favorite ? nil : model, {
-                            await workspace.setFavoriteModel(model, isFavorite: !status.favorite, forRuntime: runtimeID)
-                        }) {
-                            restoreModelFocus(model.id)
-                        }
-                    }
-                },
-                FlatMenuItem(id: "copy-id", title: Text("复制模型 ID"), dividerBefore: true) {
-                    select { copyModelID(model.id) }
-                }
-            ])
-        }
-        .fixedSize()
-        .disabled(modelEditsDisabled)
-        .focused($focus, equals: .actions(model.id))
-        .help(title)
-        .accessibilityLabel(title)
-        .accessibilityIdentifier("model-actions-\(model.id)")
-    }
-
-    private func modelIdentifier(_ id: String) -> some View {
-        Text(verbatim: id).lineLimit(1).truncationMode(.middle)
-            .zivviFont(.caption, design: .monospaced)
-            .foregroundStyle(ZivviTheme.secondaryText)
-    }
-
-    private func copyModelID(_ id: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(id, forType: .string)
-    }
-
-    private func restoreModelFocus(_ id: String) {
-        guard focus == nil || focus == .actions(id) else { return }
-        if !directory.models.contains(where: { $0.id == id }),
-           !preferences.savedModelReferences.contains(where: { $0.id == id }) {
-            focus = .search
-        } else if preferences.hiddenModelIDs.contains(id) && !directory.hiddenExpanded {
-            focus = .hiddenModels
-        } else {
-            focus = .actions(id)
-        }
-    }
-
-    private func save(from source: ModelDirectoryState.SaveSource, requiresAvailableModel model: RuntimeModel?,
-                      _ operation: @escaping @MainActor () async -> Bool,
-                      afterSaving: @escaping @MainActor () -> Void = {}) {
-        guard !workspace.isShuttingDown, settings.beginACPModelPreferencesWrite(for: runtimeID) else { return }
-        directory.saveFailure = nil
-        Task {
-            defer { settings.endACPModelPreferencesWrite(for: runtimeID) }
-            if let model, !verified || !directory.models.contains(where: { $0.id == model.id }) {
-                directory.saveFailure = .init(source: source, message: String(localized: "模型目录尚未确认，请重新读取后重试。"))
-                return
-            }
-            let saved = await operation()
-            if saved {
-                await Task.yield()
-                afterSaving()
-            } else {
-                let message = workspace.storageError ?? String(localized: "无法保存模型设置，请重试。")
-                directory.saveFailure = .init(source: source, message: message)
-            }
-        }
-    }
-
-    private func loadModels() async {
-        let revision = configurationRevision
-        directory.beginLoad(revision: revision)
-        let result: ModelDirectoryState.LoadResult
-        do {
-            result = .models(try await workspace.modelCatalogue(forRuntime: runtimeID))
-        } catch {
-            let message = (error as? RuntimeFailure)?.detail ?? String(localized: "模型目录读取失败，请检查连接设置。")
-            result = .failed(message)
-        }
-        guard !Task.isCancelled else { return }
-        directory.finishLoad(result, requested: revision, current: configurationRevision)
     }
 }

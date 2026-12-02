@@ -36,16 +36,14 @@ struct FileOpenConfiguration: Equatable, Sendable {
     static let preferenceKey = "file-open-preference"
     static let commandKey = "file-open-command"
 
-    static var saved: Self {
-        let defaults = UserDefaults.standard
-        return .init(
+    static func saved(in defaults: UserDefaults = .standard) -> Self {
+        .init(
             preference: defaults.string(forKey: preferenceKey).flatMap(FileOpenPreference.init(rawValue:)) ?? .system,
             customCommand: defaults.string(forKey: commandKey) ?? ""
         )
     }
 
-    func save() {
-        let defaults = UserDefaults.standard
+    func save(to defaults: UserDefaults) {
         defaults.set(preference.rawValue, forKey: Self.preferenceKey)
         if customCommand.isEmpty {
             defaults.removeObject(forKey: Self.commandKey)
@@ -204,7 +202,7 @@ enum TranscriptFileOpener {
     }
 
     @MainActor static func open(_ fileURL: URL, line: Int? = nil, handler: ((URL) -> Void)? = nil,
-                                configuration: FileOpenConfiguration = .saved) {
+                                configuration: FileOpenConfiguration = .saved()) {
         let url = withoutFragment(fileURL)
         if let handler {
             handler(urlWithLine(url, line: line))

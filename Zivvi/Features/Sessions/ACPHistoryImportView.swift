@@ -29,6 +29,22 @@ struct ACPHistoryImportView: View {
     @State private var loadGeneration = 0
     @State private var connectedHostID: UUID?
     @State private var disconnectedHostID: UUID?
+    @State private var importReview: ImportReview?
+    @State private var importTask: Task<Void, Never>?
+
+    private var importing: Bool { importTask != nil }
+
+    private struct ImportReview {
+        enum DirectoryStatus {
+            case checking
+            case ready([String])
+            case unavailable
+        }
+
+        let id = UUID()
+        let session: RuntimeRemoteSession
+        var status: DirectoryStatus = .checking
+    }
 
     private struct Query: Equatable {
         let agent: String?
@@ -69,13 +85,14 @@ struct ACPHistoryImportView: View {
                 Text("请选择").tag(nil as String?)
                 ForEach(agents) { agent in Text(agent.name).tag(Optional(agent.id)) }
             }
+            .disabled(importReview != nil || importing)
             if let request = interactions.first, let elicitation = request.elicitation {
                 ACPElicitationView(request: request, elicitation: elicitation, submitting: replying, reply: reply)
                     .id(request.id)
             } else if needsLogin, let control, let authentication, !authentication.methods.isEmpty {
                 VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
-                    ForEach(authentication.methods) { method in
-                        Button(method.name) {
+                    ForEach(authentication.methods, id: \.identity) { method in
+                        Button(method.displayName(in: authentication.methods)) {
                             guard let agentID, let activeQuery, isCurrent(activeQuery), nextPage == nil else { return }
                             let cursor = blockedCursor
                             let previousConnection = authentication.connectionID
@@ -109,43 +126,51 @@ struct ACPHistoryImportView: View {
             if let visibleError {
                 VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
                     Text(visibleError).foregroundStyle(ZivviTheme.errorText)
-                    if !loading, !needsLogin || offersSettingsLogin { Button("重新读取") { loadGeneration += 1 } }
+                    if !loading, importReview == nil, !importing, !needsLogin || offersSettingsLogin {
+                        Button("重新读取") { loadGeneration += 1 }
+                    }
                     if !loading, offersSettingsLogin, let agentID {
                         Button("在设置中登录") { openAgentSettings(agentID) }
                     }
                 }
             }
-            if loading { FlatProgressView() }
-            if !sessions.isEmpty {
+            if loading || importing { FlatProgressView() }
+            if let importReview {
+                reviewContent(importReview)
+            } else if !sessions.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 3) {
-                        ForEach(sessions) { session in
+                        ForEach(sessions, id: \.idBytes) { session in
                             Button {
-                                guard let agentID, let page, let activeQuery, isCurrent(activeQuery) else { return }
-                                Task {
-                                    let importedID = await workspace.importRemoteSession(session, projectID: projectID, agentID: agentID,
-                                                                                       canRestore: page.canRestore,
-                                                                                       canDelete: page.canDelete)
-                                    guard isCurrent(activeQuery) else { return }
-                                    if importedID != nil {
-                                        imported()
-                                        dismiss()
-                                    } else {
-                                        error = String(localized: "无法导入会话，请重试。")
-                                    }
+                                guard let agentID, let page, !importing else { return }
+                                error = nil
+                                if page.canRestore, !session.additionalDirectories.isEmpty,
+                                   !workspace.hasImportedRemoteSession(session.id, agentID: agentID) {
+                                    importReview = ImportReview(session: session)
+                                } else {
+                                    importSession(session)
                                 }
                             } label: {
-                                FlatMenuRow(title: Text(verbatim: session.title ?? session.id))
+                                HStack(spacing: ZivviSpacing.dialogItemGap) {
+                                    FlatMenuRow(title: Text(verbatim: session.title ?? session.id))
+                                    if let updatedAt = session.updatedAt {
+                                        Text(updatedAt, format: .dateTime.year().month().day().hour().minute())
+                                            .zivviFont(.caption)
+                                            .foregroundStyle(ZivviTheme.secondaryText)
+                                            .layoutPriority(1)
+                                    }
+                                }
                             }
                         }
                     }
                 }
                 .frame(maxHeight: 330)
+                .disabled(loading || authenticating || importing || !interactions.isEmpty)
             } else if page != nil && !loading {
                 Text("此工作目录没有可导入的会话。")
             }
             HStack {
-                if let cursor = page?.nextCursor, let control {
+                if importReview == nil, let cursor = page?.nextCursor, let control {
                     Button("加载更多") {
                         guard let activeQuery, isCurrent(activeQuery), nextPage == nil else { return }
                         nextPage = Task {
@@ -153,13 +178,25 @@ struct ACPHistoryImportView: View {
                             await load(control, cursor: cursor, for: activeQuery)
                         }
                     }
-                    .disabled(loading)
+                    .disabled(loading || importing)
                 }
                 Spacer()
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                if importReview != nil {
+                    Button("返回会话列表") {
+                        importReview = nil
+                        error = nil
+                    }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(importing)
+                } else {
+                    Button("关闭") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(importing)
+                }
             }
         }
         .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
+        .interactiveDismissDisabled(importing)
         .padding(22)
         .frame(width: 560)
         .onAppear { agentID = agents.first?.id }
@@ -170,6 +207,89 @@ struct ACPHistoryImportView: View {
         .onChange(of: connectionStatus) { _, _ in restartHistoryIfReady() }
         .task(id: query) { [query] in await readHistory(query) }
         .onDisappear { resetQuery() }
+    }
+
+    private func reviewContent(_ review: ImportReview) -> some View {
+        VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
+            Text("确认附加工作目录")
+                .zivviFont(.headline)
+                .accessibilityAddTraits(.isHeader)
+            Text(verbatim: review.session.title ?? review.session.id)
+            switch review.status {
+            case .checking:
+                FlatProgressView("正在检查附加目录…")
+            case .ready(let directories):
+                Text("恢复会话时，Agent 可在已启用的权限范围内访问下列目录。")
+                    .foregroundStyle(ZivviTheme.secondaryText)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
+                        ForEach(Array(directories.enumerated()), id: \.offset) { _, path in
+                            Text(verbatim: Self.directoryLabel(path))
+                                .zivviFont(.caption)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .frame(maxHeight: 160)
+                .fixedSize(horizontal: false, vertical: true)
+            case .unavailable:
+                Text("无法确认这组附加目录。可以仅使用主目录导入。")
+                    .foregroundStyle(ZivviTheme.errorText)
+            }
+            HStack {
+                Button("仅使用主目录导入") { importSession(review.session, confirmedDirectories: []) }
+                if case .ready(let directories) = review.status {
+                    Button("允许目录并导入") { importSession(review.session, confirmedDirectories: directories) }
+                }
+            }
+            .disabled(importing || loading || !interactions.isEmpty)
+        }
+        .task(id: review.id) { await checkDirectories(review) }
+    }
+
+    private func checkDirectories(_ review: ImportReview) async {
+        guard case .checking = review.status, let activeQuery, isCurrent(activeQuery) else { return }
+        let directories = await WorkspaceController.reviewableACPDirectories(review.session.additionalDirectories)
+        guard isCurrent(activeQuery), importReview?.id == review.id, sessions.contains(review.session) else { return }
+        importReview?.status = directories.map(ImportReview.DirectoryStatus.ready) ?? .unavailable
+    }
+
+    private static func directoryLabel(_ path: String) -> String {
+        var label = ""
+        for scalar in path.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator:
+                label += "\\u{" + String(scalar.value, radix: 16) + "}"
+            default:
+                label.unicodeScalars.append(scalar)
+            }
+        }
+        return label
+    }
+
+    private func importSession(_ session: RuntimeRemoteSession, confirmedDirectories: [String]? = nil) {
+        guard let agentID, let page, let activeQuery, isCurrent(activeQuery),
+              !importing, sessions.contains(session) else { return }
+        error = nil
+        importTask = Task {
+            let importedID = await workspace.importRemoteSession(
+                session, projectID: projectID, agentID: agentID,
+                canRestore: page.canRestore, canDelete: page.canDelete,
+                confirmedAdditionalDirectories: confirmedDirectories
+            )
+            guard isCurrent(activeQuery) else { return }
+            importTask = nil
+            if importedID != nil {
+                imported()
+                dismiss()
+            } else if importReview != nil {
+                importReview = ImportReview(session: session)
+                error = String(localized: "无法导入会话，请检查目录后重试。")
+            } else {
+                error = String(localized: "无法导入会话，请重试。")
+            }
+        }
     }
 
     private func readHistory(_ query: Query) async {
@@ -234,6 +354,9 @@ struct ACPHistoryImportView: View {
         loading = false
         authenticating = false
         replying = false
+        importReview = nil
+        importTask?.cancel()
+        importTask = nil
     }
 
     private func finishPageAction(_ active: ActiveQuery) {
@@ -250,8 +373,7 @@ struct ACPHistoryImportView: View {
         do {
             let result = try await connection.list(cursor: cursor)
             guard isCurrent(active) else { return }
-            var seen = Set(sessions.map(\.id))
-            sessions.append(contentsOf: result.sessions.filter { seen.insert($0.id).inserted })
+            sessions = Self.appendingHistoryPage(result.sessions, to: sessions)
             page = result
         } catch where isCurrent(active) {
             needsLogin = (error as? RuntimeFailure)?.kind == .authentication
@@ -259,6 +381,12 @@ struct ACPHistoryImportView: View {
             errorMessage(error)
         } catch { return }
         if isCurrent(active) { loading = false }
+    }
+
+    static func appendingHistoryPage(_ incoming: [RuntimeRemoteSession],
+                                     to existing: [RuntimeRemoteSession]) -> [RuntimeRemoteSession] {
+        var seen = Set(existing.map(\.idBytes))
+        return existing + incoming.filter { seen.insert($0.idBytes).inserted }
     }
 
     static func recovery(after previous: UUID?, status: ACPPoolStatus?) -> HistoryRecovery {

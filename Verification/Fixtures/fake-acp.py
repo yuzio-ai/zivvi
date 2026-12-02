@@ -8,7 +8,7 @@ Supports bidirectional JSON-RPC 2.0 over newline-delimited stdin/stdout:
 - session/prompt (streaming thought, text, tool_call, tool_call_update with diff, plan, usage_update)
 - session/request_permission (Agent -> Client JSON-RPC request with int or string ID)
 - session/cancel (notification cancelling in-flight prompt and permission waits)
-- session/set_mode, session/set_model, session/set_config_option
+- session/set_config_option
 - Fault injection: malformed JSON, crash (optional detached worker), auth errors, refusal, max_tokens, slow/cancel.
 """
 
@@ -27,6 +27,8 @@ def parse_args():
     parser.add_argument("--protocol-version", type=int, default=1)
     parser.add_argument("--require-auth", action="store_true")
     parser.add_argument("--require-auth-strict", action="store_true")
+    parser.add_argument("--auth-state", default="")
+    parser.add_argument("--unicode-auth-methods", action="store_true")
     parser.add_argument("--terminal-auth-state", default="")
     parser.add_argument("--terminal-login", action="store_true")
     parser.add_argument("--terminal-reconnect-gate", default="")
@@ -36,8 +38,13 @@ def parse_args():
     parser.add_argument("--receipt-path", default="")
     parser.add_argument("--no-load-session", action="store_true")
     parser.add_argument("--no-image", action="store_true")
-    parser.add_argument("--legacy-models", action="store_true")
-    parser.add_argument("--config-options-only", action="store_true")
+    parser.add_argument("--missing-config-response", action="store_true")
+    parser.add_argument("--keep-current-model", action="store_true")
+    parser.add_argument("--unicode-model-ids", action="store_true")
+    parser.add_argument("--additional-select-config", action="store_true")
+    parser.add_argument("--additional-select-receipt", choices=("removed", "boolean", "withdrawn", "dedicated"))
+    parser.add_argument("--keep-current-mode", action="store_true")
+    parser.add_argument("--session-controls", choices=("legacy", "mixed", "model-only", "empty"))
     parser.add_argument("--empty-config-options", choices=("prompt", "set-response", "load-response", "set-after", "load-after"))
     parser.add_argument("--identified-messages", action="store_true")
     parser.add_argument("--delay-prompt", type=float, default=0.0)
@@ -45,14 +52,23 @@ def parse_args():
     parser.add_argument("--permission-id-type", choices=["int", "string"], default="int")
     parser.add_argument("--state-file", default="")
     parser.add_argument("--v1-extended", action="store_true")
+    parser.add_argument("--optional-session-capabilities", action="store_true")
+    parser.add_argument("--optional-load-failure", action="store_true")
     parser.add_argument("--reject-session-close", action="store_true")
     parser.add_argument("--ignore-session-close", action="store_true")
+    parser.add_argument("--child-close-probe-gate", default="")
+    parser.add_argument("--child-directory-probe", action="store_true")
+    parser.add_argument("--child-scope-change-gate", default="")
+    parser.add_argument("--initialize-gate", default="")
     parser.add_argument("--session-new-gate", default="")
+    parser.add_argument("--session-new-result", choices=("nonstandard-auth-error", "missing-id", "empty-id"))
     parser.add_argument("--session-list-gate", default="")
+    parser.add_argument("--ignore-session-list-cwd", action="store_true")
     parser.add_argument("--request-first-byte-gate", default="")
     parser.add_argument("--exit-on-session-close", action="store_true")
     parser.add_argument("--close-queued-update", action="store_true")
-    parser.add_argument("--session-mutation-result", choices=["object", "null", "array", "number-meta", "null-meta"], default="object")
+    parser.add_argument("--session-mutation-result",
+                        choices=["object", "null", "array", "number-meta", "null-meta", "extra"], default="object")
     parser.add_argument("--worker", action="store_true")
     return parser.parse_args()
 
@@ -74,7 +90,10 @@ class FakeACPServer:
         self.authenticated = not (args.require_auth or args.require_auth_strict or args.terminal_auth_state)
         if args.terminal_auth_state and pathlib.Path(args.terminal_auth_state).exists():
             self.authenticated = True
+        if args.auth_state:
+            self.authenticated = pathlib.Path(args.auth_state).exists()
         self.initialized = False
+        self.client_capabilities = {}
         self.pending_authentication = set()
         self.next_session_num = 0
         self.next_server_req_id = 100
@@ -172,13 +191,19 @@ class FakeACPServer:
         ]
 
     def available_models(self):
-        return [
+        models = [
             {"modelId": "fake/model-alpha", "name": "Fake Alpha", "description": "Primary synthetic ACP model."},
             {"modelId": "fake/model-beta", "name": "Fake Beta", "description": "Secondary synthetic ACP model."},
         ]
+        if self.args.unicode_model_ids:
+            models.extend([
+                {"modelId": "fake/\u00e9", "name": "Composed", "description": "Composed model ID."},
+                {"modelId": "fake/e\u0301", "name": "Decomposed", "description": "Decomposed model ID."},
+            ])
+        return models
 
     def build_config_options(self, session):
-        return [
+        options = [
             {
                 "id": "model",
                 "name": "Model",
@@ -215,20 +240,80 @@ class FakeACPServer:
             },
         ]
 
+        if self.args.additional_select_config:
+            options.append({
+                "id": "context_size", "name": "Context size", "description": "Context window size",
+                "type": "select", "category": "model_config", "currentValue": session.get("context_size", "100k"),
+                "options": [
+                    {"group": "recent", "name": "Recent", "options": [
+                        {"value": "100k", "name": "100K", "description": "Small context window"},
+                    ]},
+                    {"group": "extended", "name": "Extended", "options": [
+                        {"value": "200k", "name": "200K", "description": "Large context window"},
+                    ]},
+                ],
+            })
+        if self.optional_client_capability("session", "configOptions", "boolean"):
+            options.append({
+                "id": "fast", "name": "Fast", "type": "boolean", "category": "speed",
+                "currentValue": session.get("fast", False),
+            })
+        if self.args.additional_select_config:
+            options.append({
+                "id": "secondary_model", "name": "Secondary model", "type": "select", "category": "model",
+                "currentValue": session.get("secondary_model", "a"),
+                "options": [{"value": "a", "name": "A"}, {"value": "b", "name": "B"}],
+            })
+        return options
+
+    def optional_client_capability(self, *path):
+        if not self.args.optional_session_capabilities:
+            return False
+        value = self.client_capabilities
+        for key in path:
+            if not isinstance(value, dict):
+                return False
+            value = value.get(key)
+        return isinstance(value, dict)
+
+    def record_optional_setup(self, method, params):
+        if not self.args.optional_session_capabilities:
+            return
+        cwd = pathlib.Path(params["cwd"])
+        expected = [str(cwd.parent / "Aux"), str(cwd.parent / "Aux2")]
+        self.record_receipt("optional setup", {
+            "method": method, "rootsMatch": params.get("additionalDirectories") == expected,
+            "promptMatches": params.get("systemPrompt") == {
+                "mode": "override", "content": [{"type": "text", "text": "Synthetic system instruction"}],
+            },
+        })
+
     def build_session_metadata(self, session):
-        result = {}
-        if not self.args.legacy_models:
-            result["configOptions"] = self.build_config_options(session)
-        if not self.args.config_options_only:
-            result["modes"] = {
-                "currentModeId": session["modeId"],
-                "availableModes": self.available_modes(),
+        controls = self.args.session_controls
+        metadata = {}
+        if controls:
+            metadata["modes"] = {
+                "currentModeId": session["modeId"] if controls == "legacy" else "legacy",
+                "availableModes": self.available_modes() if controls == "legacy" else [{"id": "legacy", "name": "Legacy"}],
             }
-            result["models"] = {
-                "currentModelId": session["modelId"],
-                "availableModels": self.available_models(),
-            }
-        return result
+        if controls != "legacy":
+            options = self.build_config_options(session)
+            if controls == "model-only":
+                options = [option for option in options if option["category"] == "model"]
+            metadata["configOptions"] = [] if controls == "empty" else options
+        return metadata
+
+    def send_commands(self, session_id, *names):
+        self.send_update(session_id, {
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+                {"name": name, "description": "Synthetic command", "input": {"hint": "argument"}}
+                for name in names
+            ],
+        })
+
+    def send_mode(self, session_id, mode):
+        self.send_update(session_id, {"sessionUpdate": "current_mode_update", "currentModeId": mode})
 
     def check_auth(self, req_id):
         if self.authenticated:
@@ -243,9 +328,12 @@ class FakeACPServer:
 
     def handle_initialize(self, req_id, params):
         self.initialized = True
+        self.client_capabilities = params.get("clientCapabilities", {})
         self.record_receipt("initialize", {
             "protocolVersion": params.get("protocolVersion"), "pid": os.getpid(), "supervisorPID": os.getppid()
         })
+        if self.args.initialize_gate:
+            self.wait_for_gate(self.args.initialize_gate)
         if self.args.terminal_auth_state and pathlib.Path(self.args.terminal_auth_state).exists():
             if self.args.terminal_reconnect_gate:
                 gate = pathlib.Path(self.args.terminal_reconnect_gate)
@@ -267,15 +355,17 @@ class FakeACPServer:
 
             threading.Thread(target=exit_after_gate, daemon=True).start()
         auth_methods = []
+        agent_auth_id = "caf\u00e9" if self.args.unicode_auth_methods else "oauth-browser"
+        terminal_auth_id = "cafe\u0301" if self.args.unicode_auth_methods else "terminal-login"
         if self.args.require_auth or self.args.require_auth_strict:
             auth_methods.append({
-                "id": "oauth-browser",
+                "id": agent_auth_id,
                 "name": "Browser Login",
                 "description": "Sign in interactively with your agent account.",
             })
         if self.args.terminal_auth_state and params.get("clientCapabilities", {}).get("auth", {}).get("terminal") is True:
             auth_methods.append({
-                "id": "terminal-login",
+                "id": terminal_auth_id,
                 "name": "Browser Login",
                 "type": "terminal",
                 "args": ["--terminal-login"],
@@ -312,12 +402,17 @@ class FakeACPServer:
                 {"id": "verify-url", "name": "Verify URL", "type": "agent"},
                 {"id": "verify-cancel", "name": "Verify cancellation", "type": "agent"},
             ])
+        if self.args.optional_session_capabilities:
+            result["agentCapabilities"].setdefault("sessionCapabilities", {}).update({
+                "additionalDirectories": {}, "systemPrompt": {"mode": {"override": {}}},
+            })
         self.send_result(req_id, result)
 
     def handle_authenticate(self, req_id, params):
         method_id = params.get("methodId", "")
         self.record_receipt("authenticate", {"methodId": method_id})
-        if method_id == "terminal-login":
+        terminal_auth_id = "cafe\u0301" if self.args.unicode_auth_methods else "terminal-login"
+        if method_id == terminal_auth_id:
             self.send_error(req_id, -32602, "Terminal login is out of band")
             return
         if self.args.v1_extended and method_id == "verify-cancel":
@@ -330,6 +425,8 @@ class FakeACPServer:
         if self.args.require_auth_strict or not method_id:
             self.send_error(req_id, -32000, "Authentication failed", {"code": "auth_required"})
             return
+        if self.args.auth_state:
+            pathlib.Path(self.args.auth_state).touch()
         self.authenticated = True
         self.send_result(req_id, {})
 
@@ -360,11 +457,57 @@ class FakeACPServer:
                 self.send({"jsonrpc": "2.0", "method": "elicitation/complete", "params": {"elicitationId": item}})
         self.send_result(req_id, {})
 
+    def verify_session_elicitation(self, session_id, child, deferred=False):
+        owner = session_id
+        if child:
+            owner += "/elicitation-child"
+            self.send_update(session_id, {"sessionUpdate": "subagent_update", "sessionId": owner,
+                                          "title": "Elicitation child", "state": {"state": "running"}})
+        invalid = self.send_client_request("elicitation/create", {
+            "sessionId": "unbound-session", "mode": "future", "message": "Unsupported mode",
+        }) or {}
+        params = {"sessionId": owner, "mode": "url", "message": "Open the fixture URL.",
+                  "url": "https://example.test/confirm", "elicitationId": "shared-elicitation"}
+        reply = self.send_client_request("elicitation/create", params, use_string_id=True) or {}
+        duplicate = reply.get("error", {}).get("code") == -32602
+        if duplicate:
+            params["elicitationId"] = "retry-" + owner
+            self.send({"jsonrpc": "2.0", "method": "elicitation/complete",
+                       "params": {"elicitationId": params["elicitationId"]}})
+            reply = self.send_client_request("elicitation/create", params, use_string_id=True) or {}
+        accepted = reply.get("result") == {"action": "accept"}
+        if accepted and not deferred:
+            self.send_elicitation_completion(params["elicitationId"])
+        self.record_receipt("session elicitation", {"owner": owner, "duplicate": duplicate, "accepted": accepted,
+                                                   "invalid": invalid.get("error", {}).get("code")})
+
+    def send_elicitation_completion(self, elicitation_id):
+        for item in ["unknown-id", elicitation_id, elicitation_id]:
+            self.send({"jsonrpc": "2.0", "method": "elicitation/complete", "params": {"elicitationId": item}})
+
     def handle_session_management(self, method, req_id, params):
         if not self.check_auth(req_id):
             return
         session_id = params.get("sessionId")
         self.record_receipt(method, {"sessionId": session_id, "cwd": params.get("cwd")})
+        if method == "session/close" and self.args.child_close_probe_gate:
+            with self.state_lock:
+                scope = self.sessions.get(session_id, {}).copy()
+            if scope.get("closeProbe"):
+                def probe_after_close():
+                    self.wait_for_gate(self.args.child_close_probe_gate)
+                    reply = self.send_client_request("fs/read_text_file", {
+                        "sessionId": session_id + "/close-probe",
+                        "path": str(pathlib.Path(scope["cwd"]) / "fixture.txt"),
+                    })
+                    self.record_receipt("child close probe", {
+                        "rejected": isinstance((reply or {}).get("error"), dict),
+                    })
+
+                threading.Thread(target=probe_after_close, daemon=True).start()
+                if not self.args.ignore_session_close:
+                    self.send_error(req_id, -32603, "Synthetic close rejection")
+                return
         if method == "session/close" and self.args.ignore_session_close:
             return
         if method == "session/close" and self.args.reject_session_close:
@@ -384,8 +527,9 @@ class FakeACPServer:
     def reply_to_session_management(self, method, req_id, params, session_id):
         with self.state_lock:
             if method == "session/list":
+                cwd = None if self.args.ignore_session_list_cwd else params.get("cwd")
                 entries = [{"sessionId": key, "cwd": value["cwd"], "title": key}
-                           for key, value in self.sessions.items() if value["cwd"] == params.get("cwd")]
+                           for key, value in self.sessions.items() if cwd is None or value["cwd"] == cwd]
                 cursor = int(params.get("cursor") or "0")
                 next_cursor = str(cursor + 1) if cursor + 1 < len(entries) else None
                 self.send_result(req_id, {"sessions": entries[cursor:cursor + 1], "nextCursor": next_cursor})
@@ -401,10 +545,19 @@ class FakeACPServer:
             metadata = self.build_session_metadata(self.sessions[session_id]) if method == "session/resume" else {}
         if method in ("session/close", "session/delete"):
             metadata = {"object": {}, "null": None, "array": [], "number-meta": {"_meta": 1},
-                        "null-meta": {"_meta": None}}[self.args.session_mutation_result]
+                        "null-meta": {"_meta": None}, "extra": {"future": True}}[self.args.session_mutation_result]
         if method == "session/close" and self.args.close_queued_update:
             self.send_update(session_id, {"sessionUpdate": "agent_message_chunk",
                                           "content": {"type": "text", "text": "stale-closed-endpoint"}})
+        if method == "session/resume":
+            self.record_optional_setup(method, params)
+            if self.args.session_controls:
+                self.send_commands(session_id, "resumed")
+            if self.optional_client_capability("subagents"):
+                self.send_update(session_id, {
+                    "sessionUpdate": "subagent_update", "sessionId": session_id + "/worker",
+                    "title": "Worker", "capabilities": {"cancel": {}}, "state": {"state": "running"},
+                })
         self.send_result(req_id, metadata)
 
     @staticmethod
@@ -417,10 +570,16 @@ class FakeACPServer:
     def handle_session_new(self, req_id, params):
         if not self.check_auth(req_id):
             return
+        if self.args.session_new_result == "nonstandard-auth-error":
+            self.send_error(req_id, -32603, "Provider returned HTTP 401")
+            return
+        if self.args.session_new_result == "missing-id":
+            self.send_result(req_id, {})
+            return
         cwd = params.get("cwd", os.getcwd())
         with self.state_lock:
             self.next_session_num += 1
-            session_id = f"acp-session-{self.next_session_num}"
+            session_id = "" if self.args.session_new_result == "empty-id" else f"acp-session-{self.next_session_num}"
             session = {
                 "sessionId": session_id,
                 "cwd": cwd,
@@ -432,10 +591,13 @@ class FakeACPServer:
             self.sessions[session_id] = session
             self.save_persisted_state()
         self.record_receipt("session/new", {"sessionId": session_id, "cwd": cwd})
+        self.record_optional_setup("session/new", params)
         if self.args.session_new_gate:
             self.wait_for_gate(self.args.session_new_gate)
         result = {"sessionId": session_id}
         result.update(self.build_session_metadata(session))
+        if self.args.session_controls:
+            self.send_commands(session_id, "opened-" + session_id)
         self.send_result(req_id, result)
 
     def handle_session_load(self, req_id, params):
@@ -445,7 +607,7 @@ class FakeACPServer:
             self.send_error(req_id, -32601, "session/load is not supported by this agent")
             return
         session_id = params.get("sessionId")
-        if not isinstance(session_id, str) or not session_id:
+        if not isinstance(session_id, str):
             self.send_error(req_id, -32602, "Missing sessionId")
             return
 
@@ -465,7 +627,7 @@ class FakeACPServer:
                             "toolCallId": "replay-tool-1",
                             "title": "Edit Demo.swift",
                             "kind": "edit",
-                            "path": "Sources/Demo.swift",
+                            "path": os.path.join(params.get("cwd", os.getcwd()), "Sources/Demo.swift"),
                             "oldText": "let version = 1\n",
                             "newText": "let version = 2\n",
                             "output": "Updated Sources/Demo.swift",
@@ -480,6 +642,11 @@ class FakeACPServer:
             history_snapshot = list(session["history"])
 
         self.record_receipt("session/load", {"sessionId": session_id, "historyCount": len(history_snapshot)})
+        self.record_optional_setup("session/load", params)
+
+        if self.args.child_directory_probe:
+            threading.Thread(target=self.probe_restored_child_directories, args=(req_id, session), daemon=True).start()
+            return
 
         # ACP v1: Replay history via session/update notifications BEFORE returning the session/load response.
         for item in history_snapshot:
@@ -520,6 +687,12 @@ class FakeACPServer:
                     "content": content,
                 })
 
+        self.send_optional_updates(session_id, historical=True)
+        if self.args.session_controls:
+            self.send_commands(session_id, "loaded")
+        if self.args.optional_load_failure:
+            self.send_error(req_id, -32603, "Synthetic replay failure")
+            return
         result = self.build_session_metadata(session)
         if self.args.empty_config_options == "load-response":
             self.send_update(session_id, {
@@ -531,61 +704,63 @@ class FakeACPServer:
             self.send_result_then_clear_config(req_id, session_id, result)
             return
         self.send_result(req_id, result)
+        if self.optional_client_capability("session", "notices"):
+            self.send_update(session_id, {"sessionUpdate": "notice", "severity": "warning", "title": "After load"})
+        if self.optional_client_capability("subagents"):
+            self.send_update(session_id, {
+                "sessionUpdate": "subagent_update", "sessionId": session_id + "/worker",
+                "capabilities": {}, "state": {"state": "unknown"},
+            })
+
+
+    def probe_restored_child_directories(self, req_id, session):
+        parent = session["sessionId"]
+        child = parent + "/directory-probe"
+        cwd = pathlib.Path(session["cwd"])
+        directories = {"cwd": str(cwd / "narrow"), "additionalDirectories": []}
+
+        def declare(**fields):
+            self.send_update(parent, {"sessionUpdate": "subagent_update", "sessionId": child, **fields})
+
+        def read(path):
+            return self.send_client_request("fs/read_text_file", {"sessionId": child, "path": str(cwd / path)}) or {}
+
+        declare(**directories)
+        before = read("fixture.txt")
+        self.send_result(req_id, self.build_session_metadata(session))
+        declare(state={"state": "running"})
+        state_only = read("fixture.txt")
+        declare(cwd=directories["cwd"])
+        incomplete = read("narrow/inside.txt")
+        declare(additionalDirectories=[])
+        outside = read("fixture.txt")
+        inside = read("narrow/inside.txt")
+        self.record_receipt("restored child directory probe", {
+            "before": before.get("error", {}).get("code"),
+            "stateOnly": state_only.get("error", {}).get("code"),
+            "incomplete": incomplete.get("error", {}).get("code"),
+            "outside": outside.get("error", {}).get("code"),
+            "inside": inside.get("result", {}).get("content") == "Scoped note",
+        })
 
     def handle_set_mode(self, req_id, params):
-        session_id = params.get("sessionId")
-        mode_id = params.get("modeId")
-        valid_ids = {m["id"] for m in self.available_modes()}
+        session_id, mode = params.get("sessionId"), params.get("modeId")
         with self.state_lock:
-            session = self.sessions.get(session_id)
-            if session is None:
-                self.send_error(req_id, -32002, "Unknown session")
+            if self.args.session_controls != "legacy" or session_id not in self.sessions:
+                self.send_error(req_id, -32601, "Expected configuration options")
                 return
-            if mode_id not in valid_ids:
-                self.send_error(req_id, -32602, f"Unsupported modeId: {mode_id}")
+            if mode not in {"plan", "default"}:
+                self.send_error(req_id, -32602, "Mode rejected")
                 return
-            session["modeId"] = mode_id
+            self.sessions[session_id]["modeId"] = mode
             self.save_persisted_state()
-            config_options = self.build_config_options(session) if not self.args.legacy_models else None
-
-        self.send_update(session_id, {
-            "sessionUpdate": "current_mode_update",
-            "currentModeId": mode_id,
-        })
-        if config_options is not None:
-            self.send_update(session_id, {
-                "sessionUpdate": "config_option_update",
-                "configOptions": config_options,
-            })
+        if mode == "plan":
+            self.send_mode(session_id, "auto")
         self.send_result(req_id, {})
-
-    def handle_set_model(self, req_id, params):
-        session_id = params.get("sessionId")
-        model_id = params.get("modelId")
-        valid_ids = {m["modelId"] for m in self.available_models()}
-        with self.state_lock:
-            session = self.sessions.get(session_id)
-            if session is None:
-                self.send_error(req_id, -32002, "Unknown session")
-                return
-            if model_id not in valid_ids:
-                self.send_error(req_id, -32602, f"Unsupported modelId: {model_id}")
-                return
-            session["modelId"] = model_id
-            self.save_persisted_state()
-            config_options = self.build_config_options(session) if not self.args.legacy_models else None
-
-        if config_options is not None:
-            self.send_update(session_id, {
-                "sessionUpdate": "config_option_update",
-                "configOptions": config_options,
-            })
-        self.send_result(req_id, {})
+        if mode == "default":
+            self.send_mode(session_id, "auto")
 
     def handle_set_config_option(self, req_id, params):
-        if self.args.legacy_models:
-            self.send_error(req_id, -32601, "Method not found: session/set_config_option")
-            return
         session_id = params.get("sessionId")
         config_id = params.get("configId")
         value = params.get("value")
@@ -599,24 +774,56 @@ class FakeACPServer:
                 if value not in valid:
                     self.send_error(req_id, -32602, f"Invalid model value: {value}")
                     return
-                session["modelId"] = value
+                if not self.args.keep_current_model:
+                    session["modelId"] = value
             elif config_id == "thought_level":
                 if value not in {"low", "medium", "high"}:
                     self.send_error(req_id, -32602, f"Invalid thought_level value: {value}")
                     return
                 session["thoughtLevel"] = value
+            elif config_id == "fast" and self.optional_client_capability("session", "configOptions", "boolean"):
+                if params.get("type") != "boolean" or type(value) is not bool:
+                    self.send_error(req_id, -32602, "Expected a Boolean config value")
+                    return
+                session["fast"] = value
+            elif self.args.additional_select_config and config_id in ("context_size", "secondary_model"):
+                expected = {"100k", "200k"} if config_id == "context_size" else {"a", "b"}
+                if value not in expected:
+                    self.send_error(req_id, -32602, "Invalid additional select value")
+                    return
+                session[config_id] = value
             elif config_id == "mode":
                 valid = {m["id"] for m in self.available_modes()}
                 if value not in valid:
                     self.send_error(req_id, -32602, f"Invalid mode value: {value}")
                     return
-                session["modeId"] = value
+                if not self.args.keep_current_mode:
+                    session["modeId"] = value
             else:
                 self.send_error(req_id, -32602, f"Unknown configId: {config_id}")
                 return
             self.save_persisted_state()
             config_options = self.build_config_options(session)
 
+        if config_id == "context_size" and self.args.additional_select_receipt:
+            index = next(index for index, option in enumerate(config_options) if option["id"] == config_id)
+            option = config_options.pop(index)
+            action = self.args.additional_select_receipt
+            if action == "boolean":
+                config_options.insert(index, {"id": config_id, "name": option["name"],
+                                              "type": "boolean", "currentValue": True})
+            elif action == "withdrawn":
+                option["options"] = option["options"][:1]
+                config_options.insert(index, option)
+            elif action == "dedicated":
+                option["category"] = "model"
+                config_options.insert(0, option)
+            self.send_result(req_id, {"configOptions": config_options})
+            return
+
+        if self.args.missing_config_response:
+            self.send_result(req_id, {})
+            return
         if self.args.empty_config_options == "set-response":
             self.send_result(req_id, {"configOptions": []})
             return
@@ -627,14 +834,10 @@ class FakeACPServer:
             "sessionUpdate": "config_option_update",
             "configOptions": config_options,
         })
-        if config_id == "mode":
-            self.send_update(session_id, {
-                "sessionUpdate": "current_mode_update",
-                "currentModeId": value,
-            })
         self.send_result(req_id, {"configOptions": config_options})
 
-    def send_client_request(self, method, params, use_string_id=False, cancel_event=None, wait_for_response=True):
+    def send_client_request(self, method, params, use_string_id=False, cancel_event=None,
+                            wait_for_response=True, cancel_request=False):
         with self.state_lock:
             self.next_server_req_id += 1
             num = self.next_server_req_id
@@ -651,6 +854,10 @@ class FakeACPServer:
             "method": method,
             "params": params,
         })
+        if cancel_request:
+            cancellation = {"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": req_id}}
+            self.send(cancellation)
+            self.send(cancellation)
         if not wait_for_response:
             return None
 
@@ -687,6 +894,83 @@ class FakeACPServer:
         )
         thread.start()
 
+    def send_optional_updates(self, session_id, historical=False):
+        def text(value):
+            return {"type": "text", "text": value}
+
+        if self.optional_client_capability("plan") and not historical:
+            self.send_update(session_id, {"sessionUpdate": "plan_update", "plan": {
+                "type": "items", "planId": "replace", "entries": [
+                    {"content": "Initial checklist", "priority": "high", "status": "pending"},
+                ],
+            }})
+            self.send_update(session_id, {"sessionUpdate": "plan_update", "plan": {
+                "type": "markdown", "planId": "replace", "content": "# Full replacement",
+            }})
+            self.send_update(session_id, {"sessionUpdate": "plan_removed", "planId": "unknown"})
+        if self.optional_client_capability("session", "compaction"):
+            self.send_update(session_id, {
+                "sessionUpdate": "compaction_update", "compactionId": "compact", "status": "in_progress",
+            })
+            self.send_update(session_id, {
+                "sessionUpdate": "compaction_summary_chunk", "compactionId": "compact", "content": text("Draft"),
+            })
+            self.send_update(session_id, {
+                "sessionUpdate": "compaction_update", "compactionId": "compact", "status": "completed",
+                "summary": [text("Summary")],
+            })
+            self.send_update(session_id, {
+                "sessionUpdate": "compaction_summary_chunk", "compactionId": "compact", "content": text(" retained"),
+            })
+        if self.optional_client_capability("session", "notices"):
+            self.send_update(session_id, {
+                "sessionUpdate": "notice", "severity": "_future",
+                "title": "Ignore replay notice" if historical else "Live optional notice",
+            })
+        if self.optional_client_capability("subagents"):
+            worker, nested = session_id + "/worker", session_id + "/nested"
+            self.send_update(session_id, {
+                "sessionUpdate": "subagent_update", "sessionId": worker, "title": "Worker",
+                "state": {"state": "running"}, "capabilities": {"cancel": {}},
+            })
+            self.send_update(worker, {
+                "sessionUpdate": "subagent_update", "sessionId": nested,
+                "state": {"state": "running"},
+            })
+            self.send_update(nested, {"sessionUpdate": "session_info_update", "title": "Nested"})
+            self.send_update(nested, {"sessionUpdate": "session_info_update", "updatedAt": "2026-01-02T10:00:00Z"})
+            self.send_update(nested, {"sessionUpdate": "session_info_update", "title": False})
+            self.send_update(nested, {"sessionUpdate": "session_info_update", "title": None})
+            self.send_update(worker, {
+                "sessionUpdate": "session_message", "messageId": "delegation",
+                "senderSessionId": session_id, "recipientSessionId": worker, "content": [text("Investigate ")],
+            })
+            self.send_update(worker, {
+                "sessionUpdate": "session_message_chunk", "messageId": "delegation", "content": text("fixture"),
+            })
+            for scope, title in [(session_id, "Root tool"), (worker, "Worker tool"), (nested, "Nested tool")]:
+                self.send_update(scope, {
+                    "sessionUpdate": "tool_call", "toolCallId": "same", "title": title, "status": "in_progress",
+                })
+
+    def verify_optional_child_requests(self, session_id):
+        root = pathlib.Path(self.sessions[session_id]["cwd"]).parent
+        worker = session_id + "/worker"
+        allowed = self.send_client_request("fs/read_text_file", {
+            "sessionId": worker, "path": str(root / "Aux" / "allowed.txt"),
+        })
+        denied = self.send_client_request("fs/read_text_file", {
+            "sessionId": worker, "path": str(root / "Outside" / "hidden.txt"),
+        })
+        self.record_receipt("optional child services", {
+            "allowed": bool(allowed and allowed.get("result", {}).get("content") == "allowed"),
+            "denied": bool(denied and "error" in denied),
+        })
+        self.send_client_request("session/request_permission", {
+            "sessionId": worker, "toolCall": {"toolCallId": "same", "title": "Worker tool"},
+            "options": [{"optionId": "no", "name": "Deny", "kind": "reject_once"}],
+        })
+
     def _run_prompt_turn(self, req_id, session_id, prompt_blocks, cancel_event):
         try:
             texts = []
@@ -703,6 +987,105 @@ class FakeACPServer:
             lower = combined.lower()
             self.record_receipt("session/prompt", {"sessionId": session_id, "images": image_count})
 
+            if combined == "verify extension and cancellation fixture":
+                self.verify_extension_and_cancellation(session_id, cancel_event)
+                self.send_result(req_id, {"stopReason": "end_turn"})
+                return
+
+            if self.args.session_controls and combined == "verify session controls":
+                child = session_id + "/command-child"
+                self.send_update(session_id, {"sessionUpdate": "subagent_update", "sessionId": child,
+                                              "state": {"state": "running"}, "capabilities": {"cancel": {}}})
+                self.send_update(child, {"sessionUpdate": "tool_call", "toolCallId": "command-tool",
+                                         "title": "Child tool", "status": "in_progress"})
+                self.send_commands(child, "child-command")
+                self.send_commands(session_id, "replace")
+                self.send_update(session_id, {"sessionUpdate": "available_commands_update",
+                                              "availableCommands": {"name": "malformed"}})
+                self.send_mode(session_id, "plan")
+                self.send_commands(session_id)
+                self.send_result(req_id, {"stopReason": "end_turn"})
+                return
+
+            if self.args.session_controls and combined == "confirm child cancellation":
+                self.send_update(session_id, {"sessionUpdate": "subagent_update",
+                                              "sessionId": session_id + "/command-child",
+                                              "state": {"state": "idle", "stopReason": "cancelled"}})
+                self.send_result(req_id, {"stopReason": "end_turn"})
+                return
+
+            if self.args.session_controls and combined in {"verify deferred root elicitation", "verify child elicitation"}:
+                self.verify_session_elicitation(session_id, combined == "verify child elicitation",
+                                                deferred=combined == "verify deferred root elicitation")
+                self.send_result(req_id, {"stopReason": "end_turn"})
+                return
+
+            if self.args.session_controls and combined == "complete deferred elicitation":
+                self.send_elicitation_completion("shared-elicitation")
+                self.send_result(req_id, {"stopReason": "end_turn"})
+                return
+
+            if self.args.session_controls and combined == "verify child EOF":
+                child = session_id + "/eof-child"
+                def update_frame(target, update):
+                    return {"jsonrpc": "2.0", "method": "session/update",
+                            "params": {"sessionId": target, "update": update}}
+                frames = [
+                    update_frame(session_id, {"sessionUpdate": "subagent_update", "sessionId": child,
+                                              "capabilities": {"cancel": {}}, "state": {"state": "running"}}),
+                    update_frame(child, {"sessionUpdate": "agent_message_chunk",
+                                         "content": {"type": "text", "text": "Last child output"}}),
+                    update_frame(session_id, {"sessionUpdate": "subagent_update", "sessionId": child,
+                                              "state": {"state": "idle", "stopReason": "completed"}}),
+                ]
+                self.send_raw("\n".join(json.dumps(frame) for frame in frames))
+                os._exit(0)
+
+            if self.args.child_directory_probe and combined == "write scoped fixture":
+                cwd = pathlib.Path(self.sessions[session_id]["cwd"])
+                reply = self.send_client_request("fs/write_text_file", {
+                    "sessionId": session_id, "path": str(cwd / "auxiliary" / "note.txt"), "content": "Updated note",
+                }, cancel_event=cancel_event)
+                self.record_receipt("scoped write probe", {"written": "result" in (reply or {})})
+                self.send_result(req_id, {"stopReason": "end_turn"})
+                return
+
+            if self.args.child_scope_change_gate and combined == "change inherited scope":
+                cwd = pathlib.Path(self.sessions[session_id]["cwd"])
+                parent, nested = session_id + "/scope-parent", session_id + "/scope-nested"
+                self.send_update(session_id, {"sessionUpdate": "subagent_update", "sessionId": parent})
+                self.send_update(parent, {"sessionUpdate": "subagent_update", "sessionId": nested})
+                self.send_client_request("session/request_permission", {
+                    "sessionId": nested,
+                    "toolCall": {"toolCallId": "nested-task", "title": "Confirm synthetic command",
+                                 "kind": "execute", "rawInput": {"command": "/usr/bin/true"}},
+                    "options": [{"optionId": "allow", "kind": "allow_once", "name": "Allow"}],
+                }, wait_for_response=False)
+                self.wait_for_gate(self.args.child_scope_change_gate)
+                self.send_update(session_id, {"sessionUpdate": "subagent_update", "sessionId": parent, "cwd": str(cwd / "narrow")})
+                self.send_result(req_id, {"stopReason": "end_turn"})
+                return
+
+            if self.args.child_close_probe_gate and combined == "register close probe":
+                with self.state_lock:
+                    self.sessions[session_id]["closeProbe"] = True
+                self.send_update(session_id, {
+                    "sessionUpdate": "subagent_update", "sessionId": session_id + "/close-probe",
+                })
+                self.send_result(req_id, {"stopReason": "end_turn"})
+                return
+
+            if self.args.optional_session_capabilities and combined == "optional fixture":
+                self.send_optional_updates(session_id)
+                self.send_result(req_id, {"stopReason": "end_turn"})
+                if self.optional_client_capability("subagents"):
+                    self.send_update(session_id, {
+                        "sessionUpdate": "agent_message_chunk", "messageId": "post-prompt",
+                        "content": {"type": "text", "text": "Background parent message"},
+                    })
+                    self.verify_optional_child_requests(session_id)
+                return
+
             if self.args.empty_config_options == "prompt":
                 self.send_update(session_id, {"sessionUpdate": "config_option_update", "configOptions": []})
                 self.send_result(req_id, {"stopReason": "end_turn"})
@@ -712,6 +1095,18 @@ class FakeACPServer:
                 self.send_result(req_id, {"stopReason": "end_turn"})
                 return
 
+            if "provider-tls-fixture" in lower:
+                self.send_update(session_id, {
+                    "sessionUpdate": "tool_call", "toolCallId": "before-tls-error",
+                    "title": "Read project metadata", "kind": "read", "status": "completed",
+                })
+                self.send_error(req_id, -32603, "Internal error: EPROTO: The TLS handshake failed. "
+                                               "Does the server speak TLS on this port?")
+                return
+            if "provider-error-with-tls-echo-fixture" in lower:
+                self.send_error(req_id, -32603, "Internal error: unexpected failure. "
+                                               "Request echo: EPROTO: The TLS handshake failed.")
+                return
             if "reject-length-fixture" in lower or "unknown-length-fixture" in lower:
                 code = -32602 if "reject-length-fixture" in lower else -32603
                 self.send_error(req_id, code, "Prompt error (401024 input tokens, limit 401 tokens)",
@@ -725,16 +1120,13 @@ class FakeACPServer:
                 self.send_error(req_id, -32602, "401 Unauthorized: fixture-secret",
                                 {"hint": "Input too long: fixture-secret"})
                 return
-            if "reject-auth-code-fixture" in lower:
-                self.send_error(req_id, -32602, "Input too long: 401 tokens; fixture-secret",
-                                {"code": "auth_required"})
+            if "reject-nonlength-echo-fixture" in lower or "unknown-nonlength-echo-fixture" in lower:
+                code = -32602 if "reject-nonlength-echo-fixture" in lower else -32603
+                self.send_error(req_id, code, "HTTP 401 Unauthorized. Request echo: Input too long: fixture-secret")
                 return
-            if "reject-auth-echo-fixture" in lower or "unknown-auth-echo-fixture" in lower:
-                code = -32602 if "reject-auth-echo-fixture" in lower else -32603
-                message = "HTTP 401 Unauthorized: API key invalid. Request echo: Input too long: fixture-secret"
-                if code == -32603:
-                    message = f"Provider request failed ({message})"
-                self.send_error(req_id, code, message)
+            if "auth-required-fixture" in lower:
+                self.send_error(req_id, -32000,
+                                "HTTP 401 Unauthorized. Request echo: Input too long: fixture-secret")
                 return
             if "reject-length-echo-fixture" in lower:
                 self.send_error(req_id, -32602,
@@ -810,6 +1202,23 @@ class FakeACPServer:
                 self.send_result(req_id, {"stopReason": "max_tokens"})
                 return
 
+            if lower in ("wait-for-late-cancel", "wait-for-late-cancel-error"):
+                with self.state_lock:
+                    cwd = self.sessions[session_id]["cwd"]
+                self.send_update(session_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Waiting for cancellation"},
+                })
+                if not cancel_event.wait(timeout=5.0):
+                    self.send_error(req_id, -32603, "Fixture never received cancellation")
+                    return
+                self.wait_for_gate(os.path.join(cwd, "release-stop-response"))
+                if lower.endswith("-error"):
+                    self.send_error(req_id, -32602, "429 Fixture returned a final RPC error")
+                else:
+                    self.send_result(req_id, {"stopReason": "cancelled"})
+                return
+
             if "slow" in lower or "cancel-me" in lower:
                 self.send_update(session_id, {
                     "sessionUpdate": "agent_thought_chunk",
@@ -857,7 +1266,7 @@ class FakeACPServer:
                          "oldText": "let enabled = false\n", "newText": "let enabled = true\n"},
                         {"type": "diff", "path": os.path.join(cwd, "Tests/AppTests.swift"),
                          "oldText": None, "newText": "// Added test file\n"},
-                    ]} if id_only else {"locations": [{"path": "Sources/App.swift", "line": 12}]}),
+                    ]} if id_only else {"locations": [{"path": os.path.join(cwd, "Sources/App.swift"), "line": 12}]}),
                 })
                 use_string_id = (self.args.permission_id_type == "string") or ("permission-string" in lower)
                 reply = self.send_client_request(
@@ -870,11 +1279,11 @@ class FakeACPServer:
                             "kind": "edit",
                             "status": "pending",
                             "rawInput": {"path": "Sources/App.swift"},
-                            "locations": [{"path": "Sources/App.swift", "line": 12}],
+                            "locations": [{"path": os.path.join(cwd, "Sources/App.swift"), "line": 12}],
                             "content": [
                                 {
                                     "type": "diff",
-                                    "path": "Sources/App.swift",
+                                    "path": os.path.join(cwd, "Sources/App.swift"),
                                     "oldText": "let enabled = false\n",
                                     "newText": "let enabled = true\n",
                                 }
@@ -915,7 +1324,7 @@ class FakeACPServer:
                         {"type": "content", "content": {"type": "text", "text": f"Outcome: {option_id}"}},
                         {
                             "type": "diff",
-                            "path": "Sources/App.swift",
+                            "path": os.path.join(cwd, "Sources/App.swift"),
                             "oldText": "let enabled = false\n",
                             "newText": "let enabled = true\n",
                         },
@@ -948,6 +1357,8 @@ class FakeACPServer:
 
             if "diff" in lower or "tool" in lower:
                 tool_id = "edit-tool-1"
+                with self.state_lock:
+                    cwd = self.sessions.get(session_id, {}).get("cwd", os.getcwd())
                 self.send_update(session_id, {
                     "sessionUpdate": "tool_call",
                     "toolCallId": tool_id,
@@ -964,7 +1375,7 @@ class FakeACPServer:
                         {"type": "content", "content": {"type": "text", "text": "Applied edit to Sources/Demo.swift"}},
                         {
                             "type": "diff",
-                            "path": "Sources/Demo.swift",
+                            "path": os.path.join(cwd, "Sources/Demo.swift"),
                             "oldText": "let value = 1\n",
                             "newText": "let value = 2\n",
                         },
@@ -1011,11 +1422,11 @@ class FakeACPServer:
                  "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGPQjer5DwAD3gIT+2LWGAAAAABJRU5ErkJggg=="}
         updates = [
             {"sessionUpdate": "user_message_chunk", "messageId": "user-input", "content": {"type": "text", "text": text}},
-            {"sessionUpdate": "agent_message_chunk", "messageId": "first", "content": {"type": "text", "text": "First"}},
+            {"sessionUpdate": "agent_message_chunk", "messageId": "first", "content": {"type": "text", "text": ""}},
             {"sessionUpdate": "tool_call", "toolCallId": "interleaved", "title": "Inspect", "status": "completed"},
-            {"sessionUpdate": "agent_message_chunk", "messageId": "first", "content": image},
-            {"sessionUpdate": "agent_message_chunk", "messageId": "first", "content": {"type": "text", "text": " reply"}},
             {"sessionUpdate": "agent_message_chunk", "messageId": "second", "content": {"type": "text", "text": "Next reply"}},
+            {"sessionUpdate": "agent_message_chunk", "messageId": "first", "content": image},
+            {"sessionUpdate": "agent_message_chunk", "messageId": "first", "content": {"type": "text", "text": "First reply"}},
             {"sessionUpdate": "agent_message_chunk", "messageId": "image-only", "content": image},
         ]
         for update in updates:
@@ -1024,6 +1435,34 @@ class FakeACPServer:
             self.sessions[session_id]["history"].extend(updates)
             self.save_persisted_state()
 
+    def verify_extension_and_cancellation(self, session_id, cancel_event):
+        def request(method, params, **options):
+            reply = self.send_client_request(method, params, cancel_event=cancel_event, **options)
+            assert reply is not None, method
+            return reply
+
+        scope = {"sessionId": session_id}
+        self.send({"jsonrpc": "2.0", "method": "_com.example/changed", "params": scope})
+        for index, params in enumerate(({}, scope, {"sessionId": "unknown"})):
+            reply = request("_com.example/unknown", params, use_string_id=(index == 1))
+            assert reply["error"] == {"code": -32601, "message": "Method not found"}, reply
+
+        cancelled = {"code": -32800, "message": "Request cancelled"}
+        path = pathlib.Path(self.sessions[session_id]["cwd"]) / "AGENTS.md"
+        write = request("fs/write_text_file", {**scope, "path": str(path), "content": "Synthetic write"})
+        assert write["error"] == cancelled, write
+        terminal = request("terminal/create", {**scope, "command": "/bin/sleep", "args": ["100"]})
+        target = {**scope, "terminalId": terminal["result"]["terminalId"]}
+        wait = request("terminal/wait_for_exit", target, use_string_id=True, cancel_request=True)
+        assert wait["error"] == cancelled, wait
+        item = {"type": "terminal", "terminalId": target["terminalId"]}
+        self.send_update(session_id, {"sessionUpdate": "tool_call", "toolCallId": "terminal-tool",
+                                      "title": "Run fixture", "status": "in_progress", "content": [item]})
+        assert request("terminal/release", target)["result"] == {}
+        self.send_update(session_id, {"sessionUpdate": "tool_call_update", "toolCallId": "terminal-tool",
+                                      "status": "completed", "content": [item]})
+        self.record_receipt("extension and cancellation verified")
+
     def verify_client_services(self, session_id):
         def request(method, session=session_id, **params):
             response = self.send_client_request(method, {"sessionId": session, **params})
@@ -1031,10 +1470,27 @@ class FakeACPServer:
             self.record_receipt(method, {"error": response.get("error"), "result": response.get("result")})
             return response
 
+        def run_terminal(command, **params):
+            terminal_id = request("terminal/create", command=command, **params)["result"]["terminalId"]
+            assert request("terminal/wait_for_exit", terminalId=terminal_id)["result"]["exitCode"] == 0
+            output = request("terminal/output", terminalId=terminal_id)["result"]
+            assert request("terminal/release", terminalId=terminal_id)["result"] == {}
+            return output
+
         workspace = pathlib.Path(self.sessions[session_id]["cwd"]).resolve()
         path = str(workspace / "fixture.txt")
         assert request("fs/write_text_file", path=path, content="first\r\nsecond\n")["result"] == {}
         assert request("fs/read_text_file", path=path, line=2, limit=1)["result"] == {"content": "second\n"}
+        max_line_count = 2**32 - 1
+        assert request("fs/read_text_file", path=path, line=max_line_count)["result"] == {"content": ""}
+        full_content = {"content": "first\r\nsecond\n"}
+        assert request("fs/read_text_file", path=path, limit=max_line_count)["result"] == full_content
+        assert request("fs/read_text_file", path=path, line=None, limit=None)["result"] == full_content
+        assert request("fs/read_text_file", path=path, limit=0)["result"] == {"content": ""}
+        assert request("fs/read_text_file", path=path, line=0)["error"]["code"] == -32602
+        for field in ("line", "limit"):
+            invalid = request("fs/read_text_file", path=path, **{field: max_line_count + 1})
+            assert invalid["error"]["code"] == -32602, invalid
         assert "error" in request("fs/read_text_file", session="unrelated", path=path)
         assert "error" in request("fs/read_text_file", path=str(workspace / "escape" / "outside.txt"))
         config = str(workspace / "AGENTS.md")
@@ -1047,6 +1503,74 @@ class FakeACPServer:
         assert output["output"] == "END" and output["truncated"], output
         assert request("terminal/release", terminalId=terminal_id)["result"] == {}
         assert "error" in request("terminal/output", terminalId=terminal_id)
+        for limit in (-1, True, 1.5, "1", 2**64):
+            invalid = request("terminal/create", command="/usr/bin/printf", args=["invalid"], outputByteLimit=limit)
+            assert invalid["error"]["code"] == -32602, invalid
+        for params, expected, truncated in (({}, "abc", False), ({"outputByteLimit": None}, "abc", False),
+                                            ({"outputByteLimit": 0}, "", True)):
+            terminal_id = request("terminal/create", command="/usr/bin/printf", args=["abc"],
+                                  **params)["result"]["terminalId"]
+            assert request("terminal/wait_for_exit", terminalId=terminal_id)["result"]["exitCode"] == 0
+            output = request("terminal/output", terminalId=terminal_id)["result"]
+            assert output["output"] == expected and output["truncated"] == truncated, output
+            assert request("terminal/release", terminalId=terminal_id)["result"] == {}
+        for limit in (2**63, 2**64 - 1):
+            terminal_id = request("terminal/create", command="/usr/bin/awk",
+                                  args=["BEGIN { for (i=0; i<524288; i++) printf \"a\"; printf \"END\" }"],
+                                  outputByteLimit=limit)["result"]["terminalId"]
+            assert request("terminal/wait_for_exit", terminalId=terminal_id)["result"]["exitCode"] == 0
+            reply = self.send_client_request("terminal/output", {"sessionId": session_id, "terminalId": terminal_id})
+            assert reply is not None and "result" in reply
+            output = reply["result"]
+            size = len(output["output"].encode("utf-8"))
+            assert size == 512 * 1024 and output["truncated"] and output["output"].endswith("END"), size
+            self.record_receipt("terminal output limit verified", {"requestedBytes": limit, "retainedBytes": size})
+            assert request("terminal/release", terminalId=terminal_id)["result"] == {}
+        terminal_fixture = workspace / "terminal-validation.py"
+        launch_marker = terminal_fixture.with_suffix(".started")
+        terminal_fixture.write_text(
+            "#!/usr/bin/python3\n"
+            "import json, os, pathlib, sys\n"
+            "pathlib.Path(__file__).with_suffix('.started').touch()\n"
+            "print(json.dumps([sys.argv[1:], os.getenv('ACP_SYNTHETIC_PARAMETER_TEST'), os.getcwd()]))\n",
+            encoding="utf-8",
+        )
+        terminal_fixture.chmod(0o700)
+        for malformed in (
+            {"args": "argument"}, {"args": ["argument", None]},
+            {"env": {"NAME": "value"}}, {"env": [{"name": "NAME", "value": "value"}, None]},
+            {"env": [{"name": "NAME", "value": True}]},
+            {"cwd": 1}, {"cwd": []},
+        ):
+            invalid = request("terminal/create", command=str(terminal_fixture), **malformed)
+            assert invalid["error"]["code"] == -32602, invalid
+            assert not launch_marker.exists(), malformed
+        assert request("terminal/create", command=str(terminal_fixture), cwd=str(workspace.parent))["error"]["code"] == -32001
+        assert not launch_marker.exists()
+
+        defaults = run_terminal(str(terminal_fixture), args=None, env=None, cwd=None)
+        assert launch_marker.is_file()
+        arguments, _, working_directory = json.loads(defaults["output"])
+        assert arguments == [] and pathlib.Path(working_directory).resolve() == workspace
+        directory = workspace / "terminal-validation"
+        directory.mkdir()
+        overrides = run_terminal(
+            str(terminal_fixture), args=["one", "two"], cwd=str(directory),
+            env=[{"name": "ACP_SYNTHETIC_PARAMETER_TEST", "value": "value"}],
+        )
+        arguments, environment_value, working_directory = json.loads(overrides["output"])
+        assert arguments == ["one", "two"] and environment_value == "value"
+        assert pathlib.Path(working_directory).resolve() == directory
+
+        for raw, limit, expected, truncated in (
+            (r"\377\377\377\377", 4, "�", True),
+            (r"\200\200\200\200\200\200\200\200", 7, "��", True),
+            (r"\377END", 6, "�END", False),
+            ("🌱END", 4, "END", True),
+        ):
+            output = run_terminal("/usr/bin/printf", args=[raw], outputByteLimit=limit)
+            assert output["output"] == expected and output["truncated"] == truncated, output
+
         long_running = request("terminal/create", command="/bin/sleep", args=["100"])["result"]["terminalId"]
         assert request("terminal/kill", terminalId=long_running)["result"] == {}
         assert request("terminal/output", terminalId=long_running)["result"]["exitStatus"] is not None
@@ -1082,6 +1606,30 @@ class FakeACPServer:
         if self.args.ignore_cancel:
             return
         session_id = params.get("sessionId")
+        if self.args.session_controls and isinstance(session_id, str) and session_id.endswith("/command-child"):
+            self.send_update(session_id, {"sessionUpdate": "agent_message_chunk",
+                                          "content": {"type": "text", "text": "Cancellation requested"}})
+            return
+        if self.args.optional_session_capabilities and isinstance(session_id, str) and session_id.endswith("/worker"):
+            self.record_receipt("optional child cancel", {"sessionId": session_id})
+
+            def finish_child():
+                reply = self.send_client_request("session/request_permission", {
+                    "sessionId": session_id,
+                    "toolCall": {"toolCallId": "late-after-stop", "title": "Late approval"},
+                    "options": [{"optionId": "no", "name": "Deny", "kind": "reject_once"}],
+                })
+                outcome = (reply or {}).get("result", {}).get("outcome", {}).get("outcome")
+                self.record_receipt("optional child late approval", {"cancelled": outcome == "cancelled"})
+                if outcome == "cancelled":
+                    self.send_update(session_id[:-len("/worker")], {
+                        "sessionUpdate": "subagent_update", "sessionId": session_id,
+                        "state": {"state": "idle", "stopReason": "cancelled"},
+                    })
+
+            threading.Thread(target=finish_child, daemon=True).start()
+            return
+        self.record_receipt("session/cancel", {"sessionId": session_id})
         with self.state_lock:
             event = self.active_cancel_events.get(session_id)
         if event is not None:
@@ -1157,6 +1705,8 @@ class FakeACPServer:
             elif method == "authenticate":
                 self.handle_authenticate(req_id, params)
             elif self.args.v1_extended and method == "logout":
+                if self.args.auth_state:
+                    pathlib.Path(self.args.auth_state).unlink(missing_ok=True)
                 self.authenticated = False
                 self.send_result(req_id, {})
             elif self.args.v1_extended and method in ("session/list", "session/resume", "session/delete", "session/close"):
@@ -1167,12 +1717,10 @@ class FakeACPServer:
                 self.handle_session_load(req_id, params)
             elif method == "session/prompt":
                 self.handle_session_prompt(req_id, params)
-            elif method == "session/set_mode":
-                self.handle_set_mode(req_id, params)
-            elif method == "session/set_model":
-                self.handle_set_model(req_id, params)
             elif method == "session/set_config_option":
                 self.handle_set_config_option(req_id, params)
+            elif method == "session/set_mode":
+                self.handle_set_mode(req_id, params)
             else:
                 self.send_error(req_id, -32601, f"Method not found: {method}")
 

@@ -22,14 +22,27 @@ public struct JSONLDecoder {
     }
 
     public mutating func feed(_ bytes: Data) throws -> [Record] {
-        let frames = try framer.feed(bytes)
-        decodedSizes = frames.map(\.count)
-        return try frames.map { frame in
-            guard let value = try JSONSerialization.jsonObject(with: frame) as? Record else {
-                throw ProbeError.failure("Protocol record is not an object")
+        let batch = feedBatch(bytes)
+        if let failure = batch.failure { throw failure }
+        return batch.records
+    }
+
+    mutating func feedBatch(_ bytes: Data) -> (records: [Record], failure: (any Error)?) {
+        let batch = framer.feed(bytes)
+        var records: [Record] = []
+        decodedSizes = []
+        for frame in batch.frames {
+            do {
+                guard let value = try JSONSerialization.jsonObject(with: frame) as? Record else {
+                    throw ProbeError.failure("Protocol record is not an object")
+                }
+                records.append(value)
+                decodedSizes.append(frame.count)
+            } catch {
+                return (records, ProbeError.failure("Malformed protocol record"))
             }
-            return value
         }
+        return (records, batch.failure)
     }
 }
 
@@ -37,11 +50,9 @@ public struct JSONLDecoder {
 /// adapter opts into bounded streaming. Blocking reads use dedicated threads.
 public final class RPCProcess: @unchecked Sendable {
     public let process = Process()
-    public let instanceID = UUID().uuidString
     private let input = Pipe(), output = Pipe(), diagnostic = Pipe()
     private let lock = NSCondition(), writeLock = NSLock()
     private var records: [Record] = []
-    private var timeline: [Record] = []
     private var protocolFailure: String?
     private var stderrBytes = Data()
     private var stdoutFinished = false
@@ -58,7 +69,6 @@ public final class RPCProcess: @unchecked Sendable {
               let record = try? JSONSerialization.jsonObject(with: data) as? Record else { return [:] }
         return record
     }
-    public let started = Date()
     public init(executable: String, arguments: [String], cwd: URL, environment: [String: String],
                 supervised: Bool = false, streaming: Bool = false, supervisionRoot: URL? = nil,
                 oneShot: Bool = false, inputFile: FileHandle? = nil) throws {
@@ -105,28 +115,26 @@ public final class RPCProcess: @unchecked Sendable {
                     data = Data(buffer.prefix(size))
                 } else { data = output.fileHandleForReading.availableData }
                 if data.isEmpty { break }
-                do {
-                    let values = try decoder.feed(data)
-                    lock.withLock {
-                        for (index, value) in values.enumerated() {
-                            receivedCount += 1
-                            if streaming {
-                                if timeline.count >= 1_024 { timeline.removeFirst(512) }
-                                let size = decoder.decodedSizes[index]
-                                while !streamClosing && !records.isEmpty && (records.count >= 128 || eventBytes + size > 8 * 1_024 * 1_024) { lock.wait() }
-                                if streamClosing { continue }
-                                eventBytes += size; eventSizes.append(size)
-                            }
-                            timeline.append(["direction": "receive", "elapsedSeconds": Date().timeIntervalSince(started),
-                                             "recordIndex": records.count, "type": value["type"] ?? "unknown",
-                                             "id": value["id"] ?? NSNull()])
-                            records.append(value)
+                let batch = decoder.feedBatch(data)
+                lock.withLock {
+                    for (index, value) in batch.records.enumerated() {
+                        receivedCount += 1
+                        if streaming {
+                            let size = decoder.decodedSizes[index]
+                            while !streamClosing && !records.isEmpty && (records.count >= 128 || eventBytes + size > 8 * 1_024 * 1_024) { lock.wait() }
+                            if streamClosing { continue }
+                            eventBytes += size; eventSizes.append(size)
                         }
+                        records.append(value)
                     }
-                } catch { lock.withLock { protocolFailure = "Malformed protocol record" }; break }
+                    if let failure = batch.failure { protocolFailure = String(describing: failure) }
+                }
+                if batch.failure != nil { break }
             }
             lock.withLock {
-                if !decoder.pending.isEmpty { protocolFailure = "Incomplete protocol record at EOF" }
+                if protocolFailure == nil, !decoder.pending.isEmpty {
+                    protocolFailure = "Incomplete protocol record at EOF"
+                }
                 stdoutFinished = true
             }
         }
@@ -192,10 +200,6 @@ public final class RPCProcess: @unchecked Sendable {
         var data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
         data.append(10)
         try raw(data)
-        lock.withLock {
-            if streaming && timeline.count >= 1_024 { timeline.removeFirst(512) }
-            timeline.append(["direction": "send", "elapsedSeconds": Date().timeIntervalSince(started),
-                                          "type": value["type"] ?? "unknown", "id": value["id"] ?? NSNull()]) }
     }
     public func wait(after: Int = 0, timeout: Double = 5, where match: (Record) -> Bool) throws -> Record {
         let until = Date().addingTimeInterval(timeout)
@@ -232,17 +236,6 @@ public final class RPCProcess: @unchecked Sendable {
     public func crash() {
         if supervisionStatusURL != nil { _ = runtimeIdentity?.signal(SIGKILL) }
         else { kill(process.processIdentifier, SIGKILL) }
-    }
-    public func summary() -> Record {
-        var types: [String: Int] = [:]
-        for r in allRecords { types[r["type"] as? String ?? "unknown", default: 0] += 1 }
-        return ["instanceID": instanceID, "events": types, "stderrBytes": stderrCount, "supervision": supervisionStatus,
-                "elapsedSeconds": Date().timeIntervalSince(started)]
-    }
-    public func trace() -> Record {
-        let report = supervisionStatus
-        return lock.withLock { ["instanceID": instanceID, "timeline": timeline,
-                                "lastSupervisorReport": report, "supervisorRunning": process.isRunning] }
     }
     public var bufferStatus: (events: Int, eventBytes: Int) { lock.withLock { (records.count, eventBytes) } }
 }

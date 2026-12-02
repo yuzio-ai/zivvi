@@ -2,6 +2,12 @@ import Foundation
 import Observation
 import AgentRuntimeCore
 
+private struct RuntimeSessionBindingKey: Hashable {
+    let projectID: UUID
+    let runtimeID: String
+    let remoteIDBytes: Data
+}
+
 public struct ProjectOperationFeedback: Sendable {
     public let message: String
     public let warning: Bool
@@ -21,6 +27,11 @@ public struct RemoteHistoryDeletionTarget: Equatable, Sendable {
     public let directory: String
     public let remoteID: String
     fileprivate let segmentID: UUID
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sessionID == rhs.sessionID && lhs.agentID == rhs.agentID && lhs.directory == rhs.directory &&
+            lhs.segmentID == rhs.segmentID && sameRemoteSessionID(lhs.remoteID, rhs.remoteID)
+    }
 }
 
 @MainActor @Observable public final class SessionPresentation: Identifiable {
@@ -218,17 +229,22 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                   state.sessions.allSatisfy({ s in state.projects.contains { $0.id == s.projectID } }) else { throw RuntimeFailure(.setup, String(localized: "本地索引不一致。", bundle: #bundle)) }
             let runtimeKeys = state.sessions.flatMap { session in
                 let segments = session.frozenSegments ?? []
-                let frozen = segments.compactMap { segment in
-                    segment.runtimeSessionID.map { session.projectID.uuidString + ":" + segment.runtimeID + ":" + $0 }
+                let frozen = segments.compactMap { segment -> RuntimeSessionBindingKey? in
+                    segment.runtimeSessionID.map {
+                        .init(projectID: session.projectID, runtimeID: segment.runtimeID, remoteIDBytes: Data($0.utf8))
+                    }
                 }
-                let active = session.runtimeSessionID.map { [session.projectID.uuidString + ":" + session.runtimeID + ":" + $0] } ?? []
-                return frozen + active
+                let active = session.runtimeSessionID.map {
+                    RuntimeSessionBindingKey(projectID: session.projectID, runtimeID: session.runtimeID, remoteIDBytes: Data($0.utf8))
+                }
+                return frozen + (active.map { [$0] } ?? [])
             }
             guard Set(runtimeKeys).count == runtimeKeys.count else { throw RuntimeFailure(.setup, String(localized: "本地会话绑定重复。", bundle: #bundle)) }
             let frozenIDs = state.sessions.flatMap { ($0.frozenSegments ?? []).map(\.id) }
             guard Set(frozenIDs).count == frozenIDs.count else {
                 throw RuntimeFailure(.setup, String(localized: "本地索引不一致。", bundle: #bundle))
             }
+            state.migrateLegacyACPThinking()
             for i in state.sessions.indices {
                 initializeSidebarMetadata(at: i)
                 state.sessions[i].file = nil
@@ -381,17 +397,61 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         return await createSession(in: projectID, runtimeID: runtimeID)
     }
 
-    @discardableResult public func createSession(in projectID: UUID, runtimeID: String) async -> UUID? {
-        guard await waitForSessionDefaults(for: { runtimeID }), canManageProjects,
-              acpAgents.contains(where: { $0.id == runtimeID && $0.enabled }),
-              state.projects.contains(where: { $0.id == projectID }) else { return nil }
+    @discardableResult public func createSession(
+        in projectID: UUID, runtimeID: String,
+        validateProject: (@MainActor (ProjectRecord) async -> Bool)? = nil
+    ) async -> UUID? {
+        repeat {
+            guard await waitForSessionDefaults(for: { runtimeID }), canManageProjects, isRuntimeAvailable(runtimeID),
+                  let project = state.projects.first(where: { $0.id == projectID }) else { return nil }
+            if let validateProject {
+                guard await validateProject(project), canManageProjects, isRuntimeAvailable(runtimeID),
+                      state.projects.contains(where: { $0.id == projectID && $0.path == project.path }) else { return nil }
+            }
+            // A new default-model save may have started during project validation.
+        } while defaultModelSaves[runtimeID] != nil
         let id = appendNewSession(to: projectID, runtimeID: runtimeID)
         await select(id); _ = await flush()
         return id
     }
+    public nonisolated static func reviewableACPDirectories(_ directories: [String]) async -> [String]? {
+        let validation = Task.detached(priority: .userInitiated) { () -> [String]? in
+            let maximumCount = 64
+            let maximumBytes = 16 * 1_024
+            guard directories.count <= maximumCount else { return nil }
+            var inputRemaining = maximumBytes
+            for path in directories {
+                let bytes = path.utf8
+                let count = bytes.prefix(min(inputRemaining, Int(MAXPATHLEN) - 1) + 1).count
+                guard bytes.first == 47, count <= inputRemaining, count < Int(MAXPATHLEN),
+                      !bytes.contains(0) else { return nil }
+                inputRemaining -= count
+            }
+            var resolved: [String] = []
+            var outputRemaining = maximumBytes
+            for path in directories {
+                guard !Task.isCancelled, let physical = realpath(path, nil) else { return nil }
+                defer { free(physical) }
+                guard let canonical = String(validatingCString: physical) else { return nil }
+                outputRemaining -= canonical.utf8.count
+                var isDirectory: ObjCBool = false
+                guard outputRemaining >= 0, FileManager.default.fileExists(atPath: canonical, isDirectory: &isDirectory),
+                      isDirectory.boolValue else { return nil }
+                resolved.append(canonical)
+            }
+            return resolved
+        }
+        return await withTaskCancellationHandler { await validation.value } onCancel: { validation.cancel() }
+    }
+
+    public func hasImportedRemoteSession(_ remoteID: String, agentID: String) -> Bool {
+        state.sessions.contains { $0.containsRuntimeSession(agent: agentID, id: remoteID) }
+    }
+
     @discardableResult
     public func importRemoteSession(_ remote: RuntimeRemoteSession, projectID: UUID, agentID: String,
-                                    canRestore: Bool, canDelete: Bool) async -> UUID? {
+                                    canRestore: Bool, canDelete: Bool,
+                                    confirmedAdditionalDirectories: [String]? = nil) async -> UUID? {
         guard canManageProjects, RuntimeAgentProfile.isACPRuntimeID(agentID),
               let project = state.projects.first(where: { $0.id == projectID }) else { return nil }
         if let existing = state.sessions.first(where: { $0.containsRuntimeSession(agent: agentID, id: remote.id) }) {
@@ -403,18 +463,32 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         if root != directory {
             guard await validateWorktree(project.path, directory) else { return nil }
         }
-        var reference = SessionReference(projectID: projectID, runtimeID: agentID,
-                                         title: remote.title ?? "历史会话")
+        // A nonempty Agent proposal needs an explicit choice before import.
+        // An empty confirmation grants the primary working directory alone.
+        let approved = confirmedAdditionalDirectories ?? []
+        if canRestore && !remote.additionalDirectories.isEmpty && confirmedAdditionalDirectories == nil { return nil }
+        if !approved.isEmpty {
+            guard canRestore, let current = await Self.reviewableACPDirectories(remote.additionalDirectories),
+                  current.elementsEqual(approved, by: { $0.utf8.elementsEqual($1.utf8) }) else { return nil }
+        }
+        var reference = SessionReference(projectID: projectID, runtimeID: agentID, title: "历史会话")
         reference.runtimeSessionID = remote.id
+        reference.agentInfoSessionID = remote.id
+        reference.agentTitle = remote.title
+        reference.agentUpdatedAt = remote.updatedAt
         reference.resumableSession = canRestore
         reference.canDeleteRemoteHistory = canDelete
         reference.boundWorkingDirectory = directory
+        reference.approvedAdditionalDirectories = approved.isEmpty ? nil : approved
         if directory != root { reference.worktreePath = directory }
         let imported = reference
-        guard await saveSnapshot(applying: { snapshot in
-            guard snapshot.projects.contains(where: { $0.id == projectID && Self.canonicalPath($0.path) == root }),
-                  !snapshot.sessions.contains(where: { $0.containsRuntimeSession(agent: agentID, id: remote.id) })
-            else { return }
+        func ownsImport(_ snapshot: WorkspaceSnapshot) -> Bool {
+            snapshot.projects.contains(where: { $0.id == projectID && $0.path.utf8.elementsEqual(project.path.utf8) }) &&
+                !snapshot.sessions.contains(where: { $0.containsRuntimeSession(agent: agentID, id: remote.id) })
+        }
+        guard await saveSnapshot(validating: { [self] in canManageProjects && !Task.isCancelled && ownsImport(state) },
+                                 applying: { snapshot in
+            guard ownsImport(snapshot) else { return }
             snapshot.sessions.append(imported)
         }), state.sessions.contains(where: { $0.id == imported.id }) else { return nil }
         await select(imported.id)
@@ -787,6 +861,25 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         return await openExecution(id)
     }
 
+    public func canActivateACPComposerControls(for id: UUID) -> Bool {
+        guard initialized, !isShuttingDown, storageError == nil, !isOperating(on: id),
+              isReadyViewedSession(id),
+              let reference = state.sessions.first(where: { $0.id == id && $0.archivedAt == nil }),
+              reference.isACPRuntime, isRuntimeAvailable(reference.runtimeID),
+              !reference.hasBoundRuntime, reference.handoff == nil,
+              !reference.submissions.contains(where: \.needsReview),
+              let view = presentations[id], view.executionIssue == nil else { return false }
+        return view.controller.canConnect
+    }
+
+    /// Discover this draft's Agent controls without sending a prompt or prompting for login.
+    @discardableResult public func activateACPComposerControls(for id: UUID) async -> Bool {
+        guard canActivateACPComposerControls(for: id) else { return false }
+        sessionOperations.insert(id)
+        defer { endOperation(id) }
+        return await openExecution(id, purpose: .composerControls)
+    }
+
     private func endOperation(_ id: UUID) {
         if presentations[id]?.controller.connection == .disconnected {
             activeExecutionIDs.remove(id)
@@ -872,7 +965,9 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         return directoryPath
     }
 
-    private func openExecution(_ id: UUID, historyOnly: Bool = false) async -> Bool {
+    private enum ExecutionPurpose { case execution, history, composerControls }
+
+    private func openExecution(_ id: UUID, purpose: ExecutionPurpose = .execution) async -> Bool {
         recheckHandoffCleanup(id)
         guard let reference = state.sessions.first(where: { $0.id == id && $0.archivedAt == nil }),
               let project = state.projects.first(where: { $0.id == reference.projectID }) else { return false }
@@ -892,6 +987,12 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         let active = execution(for: id)
         if let controller = active {
             if matchesLaunchConfiguration(id, directory: directoryPath) || controller.phase.isActive || !controller.queue.isEmpty {
+                if controller.isPreparingACPComposerControls {
+                    guard purpose == .execution else { return true }
+                    guard matchesLaunchConfiguration(id, directory: directoryPath), isIdle(controller),
+                          await applyInitialExecutionConfiguration(reference, to: view, afterDiscovery: true) else { return false }
+                    return await persistExecution(id)
+                }
                 if isIdle(controller), let desired = reference.pendingSelection { return await applySelection(desired, to: id) }
                 return true
             }
@@ -957,37 +1058,54 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         )
         executionLaunches[id] = launch
         view.controller.reconnectingACPHistory = current.isACPRuntime && current.runtimeSessionID != nil
+        let runtime = runtimeFactory(currentProject, current, launch)
         await view.controller.connect(
-            runtimeFactory(currentProject, current, launch),
+            runtime,
             recordedTurns: current.recordedTurns ?? [],
             recordedMessages: current.recordedMessages ?? [],
-            historyOnly: historyOnly
+            historyOnly: purpose != .execution,
+            composerControlsOnly: purpose == .composerControls
         )
         guard view.controller.connection == .connected else {
             view.executionError = view.controller.failure?.detail ?? String(localized: "连接失败。", bundle: #bundle)
             return false
         }
-        if let expected = current.runtimeSessionID, view.controller.session?.id != expected {
+        if let expected = current.runtimeSessionID, !sameRemoteSessionID(view.controller.session?.id, expected) {
             view.executionError = String(localized: "执行会话标识与历史绑定不一致，没有发送任务。", bundle: #bundle)
             _ = await closeExecution(id, force: await view.controller.sharedConnectionImpact() == nil)
             return false
         }
         await view.controller.reconcileLoadedSessionHistory()
-        if historyOnly { return true }
+        switch purpose {
+        case .history: return true
+        case .composerControls: return await persistExecution(id)
+        case .execution:
+            guard await applyInitialExecutionConfiguration(current, to: view) else { return false }
+            return await persistExecution(id)
+        }
+    }
+
+    private func applyInitialExecutionConfiguration(_ current: SessionReference, to view: SessionPresentation,
+                                                    afterDiscovery: Bool = false) async -> Bool {
+        let id = current.id
         if current.isACPRuntime,
            let desiredMode = current.runtimeModeID,
-           view.controller.session?.modeID != desiredMode,
+           !RuntimeConfigurationID.matches(view.controller.session?.modeID, desiredMode),
            view.controller.supportsModeSelection,
            view.controller.session?.availableModes.isEmpty == true ||
-               view.controller.session?.availableModes.contains(where: { $0.id == desiredMode }) == true {
-            _ = await view.controller.setRuntimeMode(desiredMode)
+               view.controller.session?.availableModes.contains(where: { RuntimeConfigurationID.matches($0.id, desiredMode) }) == true {
+            let applied = await view.controller.setRuntimeMode(desiredMode)
+            if afterDiscovery, !applied {
+                view.executionError = view.controller.failure?.detail ?? String(localized: "模式切换暂时无法应用。", bundle: #bundle)
+                return false
+            }
         }
         if let pending = current.pendingSelection { return await applySelection(pending, to: id) }
         if let saved = current.selection, !matchesSelection(saved, session: view.controller.session) {
             if !current.isACPRuntime { return await applySelection(saved, to: id) }
             if view.controller.session?.capabilities.contains(.modelConfiguration) == true,
                let available = try? await view.controller.configurationOptions(),
-               available.models.contains(where: { $0.provider == saved.provider && $0.modelID == saved.modelID }) {
+               available.models.contains(where: { $0.identity == saved.modelIdentity }) {
                 let modelOnly = RuntimeSelection(provider: saved.provider, modelID: saved.modelID)
                 let changingModel = !matchesSelection(modelOnly, session: view.controller.session)
                 if changingModel, !(await applySelection(modelOnly, to: id)) { return false }
@@ -995,10 +1113,14 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                    !matchesSelection(saved, session: view.controller.session) {
                     // The advertised reasoning levels can change when the Agent selects the saved model.
                     let levels = changingModel ? (try? await view.controller.thinkingLevels()) : available.thinkingLevels
-                    if levels?.contains(thinking) == true { return await applySelection(saved, to: id) }
+                    if levels?.contains(where: { RuntimeConfigurationID.matches($0, thinking) }) == true { return await applySelection(saved, to: id) }
                 }
             }
         }
+        return true
+    }
+
+    private func persistExecution(_ id: UUID) async -> Bool {
         synchronize(id)
         guard await flush() else { _ = await closeExecution(id); return false }
         return true
@@ -1091,7 +1213,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         guard targetIsCurrent(), controller.approvalTimeoutRecovery == recovery else { return }
         acknowledgeUnreadCompletion(for: id)
         let text = String(localized: "请从审批超时中断处继续任务。先核对已完成的工作与当前状态，再处理剩余事项。需要审批时，请重新发起审批。", bundle: #bundle)
-        await submit(.init(text: text, mode: .followUp), to: controller, in: id, continuingAfter: recovery) {
+        await submit(.init(text: text, mode: .followUp), to: controller, in: id, continuingAfter: recovery, canSendRecovery: {
             if let worktree = reference.worktreePath {
                 guard targetIsCurrent() else { return false }
                 guard await self.validateWorktree(project.path, directory) else {
@@ -1102,10 +1224,12 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                 }
             }
             return targetIsCurrent()
-        }
+        })
     }
 
-    public func send(_ id: UUID, submitted: UserPrompt? = nil) async {
+    public func send(_ id: UUID, submitted: UserPrompt? = nil,
+                     canResumeAfterAuthentication: (@MainActor () -> Bool)? = nil,
+                     authenticationRequiredBeforeSubmission: (() -> Void)? = nil) async {
         guard initialized, !isOperating(on: id), storageError == nil,
               let reference = state.sessions.first(where: { $0.id == id && $0.archivedAt == nil }) else { return }
         let view = presentation(id)
@@ -1133,6 +1257,9 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             endOperation(id)
         }
         guard await openExecution(id), !isShuttingDown, let controller = execution(for: id) else {
+            if !isShuttingDown, !Task.isCancelled, view.controller.failure?.kind == .authentication {
+                authenticationRequiredBeforeSubmission?()
+            }
             if !isShuttingDown, let handoff = reference.handoff, !handoff.delivered,
                let index = state.sessions.firstIndex(where: { $0.id == id && $0.handoff?.id == handoff.id }),
                state.sessions[index].handoff?.firstSubmissionID == nil {
@@ -1141,16 +1268,19 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             }
             return
         }
+        if let canResumeAfterAuthentication, (Task.isCancelled || !canResumeAfterAuthentication()) { return }
         let context = reference.handoff.flatMap { $0.delivered ? nil : $0.context }
         let message = UserPrompt(id: submitted.id, text: submitted.text, mode: submitted.mode,
                                  files: submitted.files, handoffContext: context)
-        await submit(message, to: controller, in: id)
+        await submit(message, to: controller, in: id, canResumeAfterAuthentication: canResumeAfterAuthentication)
     }
 
     private func submit(_ prompt: UserPrompt, to controller: SessionController, in id: UUID,
                         continuingAfter recovery: ApprovalTimeoutRecovery? = nil,
+                        canResumeAfterAuthentication: (@MainActor () -> Bool)? = nil,
                         canSendRecovery: (@MainActor () async -> Bool)? = nil) async {
-        await controller.send(prompt, continuingAfter: recovery, canSendRecovery: canSendRecovery)
+        await controller.send(prompt, continuingAfter: recovery, canSendRecovery: canSendRecovery,
+                              canResumeAfterAuthentication: canResumeAfterAuthentication)
         synchronize(id)
         _ = await flush()
     }
@@ -1282,6 +1412,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         }
         if needsFreshACP {
             state.sessions[i].runtimeSessionID = nil
+            state.sessions[i].clearAgentSessionInfo()
             state.sessions[i].resumableSession = nil
             state.sessions[i].canDeleteRemoteHistory = nil
             state.sessions[i].cachedHistoryItems = nil
@@ -1352,7 +1483,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         let controller = view.controller
         let reloading = reference.isACPRuntime && controller.connection == .disconnected && reference.resumableSession == true &&
             reference.runtimeSessionID != nil && reference.remoteHistoryDeleted != true && isRuntimeAvailable(reference.runtimeID)
-        if reloading { _ = await openExecution(id, historyOnly: true) }
+        if reloading { _ = await openExecution(id, purpose: .history) }
         var snapshot: SessionHistorySnapshot
         do {
             if controller.connection == .disconnected && controller.transcript.isEmpty { await refreshHistory(id) }
@@ -1518,8 +1649,15 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         return row
     }
 
+    private func canReleaseDraftRuntime(_ id: UUID) -> Bool {
+        guard let active = execution(for: id) else {
+            return (presentations[id]?.controller.connection ?? .disconnected) == .disconnected
+        }
+        return active.isPreparingACPComposerControls && active.canReclaimIdleRuntime && active.transcript.isEmpty
+    }
+
     public func canSwitchDraftAgent(for reference: SessionReference) -> Bool {
-        !reference.hasBoundRuntime && reference.archivedAt == nil && execution(for: reference.id) == nil &&
+        !reference.hasBoundRuntime && reference.archivedAt == nil && canReleaseDraftRuntime(reference.id) &&
             availableRuntimeIDs.contains { $0 != reference.runtimeID }
     }
 
@@ -1529,12 +1667,17 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         guard initialized, !isOperating(on: id),
               isRuntimeAvailable(runtimeID),
               let reference = state.sessions.first(where: { $0.id == id && $0.archivedAt == nil }),
-              !reference.hasBoundRuntime,
-              execution(for: id) == nil,
-              (presentations[id]?.controller.connection ?? .disconnected) == .disconnected else { return false }
+              !reference.hasBoundRuntime, canReleaseDraftRuntime(id) else { return false }
         if reference.runtimeID == runtimeID { return true }
         sessionOperations.insert(id)
         defer { endOperation(id) }
+        if execution(for: id) != nil {
+            guard await closeExecution(id) else {
+                presentation(id).executionError = presentation(id).controller.failure?.detail
+                return false
+            }
+        }
+        guard !isShuttingDown, isRuntimeAvailable(runtimeID) else { return false }
         let saved = await saveSnapshot { snapshot in
             guard let index = snapshot.sessions.firstIndex(where: { $0.id == id }),
                   !snapshot.sessions[index].hasBoundRuntime else { return }
@@ -1584,6 +1727,16 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
     public func modelPreferences(forRuntime runtimeID: String) -> WorkspaceModelPreferences {
         state.modelPreferences(forRuntime: runtimeID)
     }
+    public func connectedSessionModelCatalogue(for id: UUID) async throws -> [RuntimeModel]? {
+        guard let active = try metadataRuntime(for: id, model: nil) else { return nil }
+        return try await active.modelCatalogue()
+    }
+
+    public func connectedSessionThinkingLevels(for id: UUID, model: RuntimeModel) async throws -> [String]? {
+        guard let active = try metadataRuntime(for: id, model: model) else { return nil }
+        return try await active.thinkingLevels()
+    }
+
     public func modelCatalogue(for id: UUID) async throws -> [RuntimeModel] {
         if let active = try metadataRuntime(for: id, model: nil) {
             return try await active.modelCatalogue()
@@ -1605,7 +1758,10 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         guard initialized, !isShuttingDown, defaultModelSaves[runtimeID] == nil else { return false }
         let save = Task {
             defer { defaultModelSaves[runtimeID] = nil }
-            return await updateModelPreferences(forRuntime: runtimeID) { $0.defaultModel = model }
+            return await updateModelPreferences(forRuntime: runtimeID, allowing: {
+                guard let model else { return true }
+                return !$0.hiddenModelIdentities.contains(model.identity)
+            }) { $0.defaultModel = model }
         }
         defaultModelSaves[runtimeID] = save
         return await save.value
@@ -1613,34 +1769,37 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
 
     @discardableResult public func setFavoriteModel(_ model: RuntimeModel, isFavorite: Bool, forRuntime runtimeID: String) async -> Bool {
         await updateModelPreferences(forRuntime: runtimeID) {
-            $0.favorites.removeAll { $0.id == model.id }
+            $0.favorites.removeAll { $0.identity == model.identity }
             if isFavorite { $0.favorites.append(model) }
         }
     }
 
     @discardableResult public func setModelVisible(_ model: RuntimeModel, isVisible: Bool, forRuntime runtimeID: String) async -> Bool {
-        await updateModelPreferences(forRuntime: runtimeID) {
-            if isVisible {
-                $0.hiddenModelIDs.remove(model.id)
-                $0.hiddenModelReferences?.removeValue(forKey: model.id)
-                if $0.hiddenModelReferences?.isEmpty == true { $0.hiddenModelReferences = nil }
-            } else {
-                $0.hiddenModelIDs.insert(model.id)
-                if $0.hiddenModelReferences == nil { $0.hiddenModelReferences = [:] }
-                $0.hiddenModelReferences?[model.id] = model
-            }
+        await updateModelPreferences(forRuntime: runtimeID, allowing: {
+            isVisible || $0.defaultModel?.identity != model.identity
+        }) {
+            $0.setVisible(isVisible, model: model)
         }
     }
 
-    private func updateModelPreferences(forRuntime runtimeID: String, _ change: @escaping (inout WorkspaceModelPreferences) -> Void) async -> Bool {
+    private func updateModelPreferences(
+        forRuntime runtimeID: String,
+        allowing canChange: @escaping (WorkspaceModelPreferences) -> Bool = { _ in true },
+        _ change: @escaping (inout WorkspaceModelPreferences) -> Void
+    ) async -> Bool {
         guard acpAgents.contains(where: { $0.id == runtimeID }) else { return false }
-        return await saveSnapshot(applying: {
+        var changed = false
+        let saved = await saveSnapshot(applying: {
+            guard $0.preferences.acpAgents?.contains(where: { $0.id == runtimeID }) == true else { return }
             var byRuntime = $0.modelPreferencesByRuntime ?? [:]
             var preferences = byRuntime[runtimeID] ?? WorkspaceModelPreferences()
+            guard canChange(preferences) else { return }
             change(&preferences)
             byRuntime[runtimeID] = preferences
             $0.modelPreferencesByRuntime = byRuntime
+            changed = true
         })
+        return saved && changed
     }
 
     public func configurationOptions(for id: UUID, model: RuntimeModel? = nil) async throws -> RuntimeConfigurationOptions {
@@ -1668,7 +1827,10 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         let directoryMatches = workingDirectory(for: id).map { matchesLaunchConfiguration(id, directory: $0) } ?? false
         if !isOperating(on: id), directoryMatches,
            let active = execution(for: id), active.connection == .connected,
-           model == nil || (model?.provider == active.session?.provider && model?.modelID == active.session?.modelID) {
+           model == nil || (
+               RuntimeConfigurationID.matches(model?.provider, active.session?.provider) &&
+               RuntimeConfigurationID.matches(model?.modelID, active.session?.modelID)
+           ) {
             return active
         }
         return nil
@@ -1694,8 +1856,9 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         return true
     }
     private func matchesSelection(_ selection: RuntimeSelection, session: RuntimeSession?) -> Bool {
-        session?.provider == selection.provider && session?.modelID == selection.modelID &&
-            (selection.thinking == nil || session?.thinking == selection.thinking)
+        RuntimeConfigurationID.matches(session?.provider, selection.provider)
+            && RuntimeConfigurationID.matches(session?.modelID, selection.modelID)
+            && (selection.thinking == nil || RuntimeConfigurationID.matches(session?.thinking, selection.thinking))
     }
     private func applySelection(_ selection: RuntimeSelection, to id: UUID) async -> Bool {
         guard let active = execution(for: id), let i = state.sessions.firstIndex(where: { $0.id == id }) else { return false }
@@ -1709,6 +1872,9 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         guard let index = state.sessions.firstIndex(where: { $0.id == id }) else { return false }
         state.sessions[index].pendingSelection = nil
         state.sessions[index].pendingModelName = nil
+        if active.isPreparingACPComposerControls, let runtime = active.session {
+            storeRuntimeModel(runtime, at: index)
+        }
         synchronize(id)
         return await flush()
     }
@@ -1732,8 +1898,11 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
     @discardableResult public func setRuntimeEnvironment(_ values: [String: String], for id: String) async -> Bool {
         guard !isShuttingDown else { return false }
         let saved = await saveSnapshot { snapshot in
-            guard snapshot.preferences.acpAgents?.contains(where: { $0.id == id }) == true
-            else { return }
+            guard let index = snapshot.preferences.acpAgents?.firstIndex(where: { $0.id == id }) else { return }
+            if snapshot.preferences.acpAgents?[index].onboardingStatus == .loginRequired,
+               snapshot.runtimeEnvironments?[id] ?? [:] != values {
+                snapshot.preferences.acpAgents?[index].onboardingStatus = .unconfirmed
+            }
             var environments = snapshot.runtimeEnvironments ?? [:]
             environments[id] = values.isEmpty ? nil : values
             snapshot.runtimeEnvironments = environments.isEmpty ? nil : environments
@@ -1741,12 +1910,82 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         return saved && runtimeEnvironment(for: id) == values
     }
 
+    public func insertACPAgent(_ profile: RuntimeAgentProfile) async -> Bool {
+        guard !isShuttingDown, RuntimeAgentProfile.isACPRuntimeID(profile.id) else { return false }
+        var inserted = false
+        let saved = await saveSnapshot { snapshot in
+            var agents = snapshot.preferences.acpAgents ?? []
+            guard !agents.contains(where: { $0.id == profile.id ||
+                $0.executablePath == profile.executablePath && $0.arguments == profile.arguments &&
+                $0.toolSearchPaths == profile.toolSearchPaths
+            }) else { return }
+            agents.append(profile)
+            snapshot.preferences.acpAgents = agents
+            snapshot.preferences.defaultRuntimeID = snapshot.preferences.resolvedDefaultRuntimeID
+            inserted = true
+        }
+        return saved && inserted
+    }
+
+    public enum InsertedAgentActivation {
+        case activated, executableChanged, saveFailed
+    }
+
+    public func activateInsertedACPAgent(
+        _ staged: RuntimeAgentProfile, ifVerified isVerified: @escaping @MainActor () -> Bool
+    ) async -> InsertedAgentActivation {
+        guard !isShuttingDown, !staged.enabled else { return .saveFailed }
+        var attempted = false
+        var applied = false
+        let saved = await saveSnapshot { [self] snapshot in
+            applied = false
+            guard !isShuttingDown, isVerified(),
+                  let index = snapshot.preferences.acpAgents?.firstIndex(of: staged) else { return }
+            snapshot.preferences.acpAgents?[index].enabled = true
+            snapshot.preferences.defaultRuntimeID = snapshot.preferences.resolvedDefaultRuntimeID
+            attempted = true
+            applied = true
+        }
+        guard saved else { return .saveFailed }
+        if applied { return .activated }
+        // The persisted attempt may have outlived its verification while the store was writing.
+        if attempted, !(await saveSnapshot()) { return .saveFailed }
+        return .executableChanged
+    }
+
+    public func completeACPAgentOnboarding(_ profile: RuntimeAgentProfile, executable: RuntimeACPExecutableApproval,
+                                           canAdmit: @MainActor () -> Bool,
+                                           matchesVerifiedTarget: @escaping @MainActor () -> Bool) async -> Bool {
+        guard profile.onboardingStatus != nil else { return false }
+        var attempted = false
+        var applied = false
+        let saved = await saveSnapshot(validating: { !self.isShuttingDown && canAdmit() }) { snapshot in
+            applied = false
+            guard matchesVerifiedTarget(), let index = snapshot.preferences.acpAgents?.firstIndex(of: profile) else { return }
+            // The persisted promotion remains pinned to the tested binary across relaunch, even if the file changes during I/O.
+            snapshot.preferences.acpAgents?[index].executableApproval = executable
+            snapshot.preferences.acpAgents?[index].onboardingStatus = nil
+            snapshot.preferences.defaultRuntimeID = snapshot.preferences.resolvedDefaultRuntimeID
+            attempted = true
+            applied = true
+        }
+        guard saved else { return false }
+        if attempted, !applied { _ = await saveSnapshot() }
+        return applied
+    }
+
+    public func connectedSessionCount(forAgent id: String) -> Int {
+        state.sessions.count { reference in
+            reference.runtimeID == id && execution(for: reference.id)?.connection == .connected
+        }
+    }
+
     @discardableResult public func removeACPAgent(id: String) async -> Bool {
         guard !isShuttingDown, RuntimeAgentProfile.isACPRuntimeID(id) else { return false }
         return await saveSnapshot { snapshot in
             snapshot.preferences.acpAgents?.removeAll { $0.id == id }
             if snapshot.preferences.acpAgents?.isEmpty == true { snapshot.preferences.acpAgents = nil }
-            if snapshot.preferences.defaultRuntimeID == id { snapshot.preferences.defaultRuntimeID = nil }
+            snapshot.preferences.defaultRuntimeID = snapshot.preferences.resolvedDefaultRuntimeID
             snapshot.runtimeEnvironments?.removeValue(forKey: id)
             if snapshot.runtimeEnvironments?.isEmpty == true { snapshot.runtimeEnvironments = nil }
         }
@@ -1779,6 +2018,11 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
 
     /// Apply a staged change to the saved snapshot, then publish it to the live state.
     private func saveSnapshot(applying change: ((inout WorkspaceSnapshot) -> Void)? = nil) async -> Bool {
+        await saveSnapshot(validating: { true }, applying: change)
+    }
+
+    private func saveSnapshot(validating validate: () -> Bool,
+                              applying change: ((inout WorkspaceSnapshot) -> Void)?) async -> Bool {
         guard initialized else { return false }
         if savingSnapshot {
             await withCheckedContinuation { snapshotWaiters.append($0) }
@@ -1789,6 +2033,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             if snapshotWaiters.isEmpty { savingSnapshot = false }
             else { snapshotWaiters.removeFirst().resume() }
         }
+        guard validate() else { return false }
         autosave?.cancel()
         autosave = nil
         for id in dirtyDrafts {
@@ -1850,6 +2095,19 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             }
             self.scheduleSave()
         }
+        view.controller.onSessionInfoUpdated = { [weak self] info in
+            guard let self, !self.deletingSessionIDs.contains(id), self.activeExecutionIDs.contains(id),
+                  let index = self.state.sessions.firstIndex(where: { $0.id == id && $0.isACPRuntime }),
+                  self.state.sessions[index].runtimeSessionID.map({ sameRemoteSessionID($0, info.sessionID) }) != false
+            else { return }
+            if !sameRemoteSessionID(self.state.sessions[index].agentInfoSessionID, info.sessionID) {
+                self.state.sessions[index].clearAgentSessionInfo()
+                self.state.sessions[index].agentInfoSessionID = info.sessionID
+            }
+            self.state.sessions[index].agentTitle = info.title.applying(to: self.state.sessions[index].agentTitle)
+            self.state.sessions[index].agentUpdatedAt = info.updatedAt.applying(to: self.state.sessions[index].agentUpdatedAt)
+            self.scheduleSave()
+        }
         view.controller.onRuntimeActivityChanged = { [weak self] in self?.finishRetirementWhenPossible(id) }
         view.controller.onControlChanged = { [weak self] in
             guard let self else { return }
@@ -1868,7 +2126,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             guard let controller else { return }
             self?.onLiveApprovalRequested?(id, request, controller)
         }
-        view.controller.onTurnFinished = { [weak self] turn in
+        view.controller.onTurnFinished = { [weak self, weak controller = view.controller] turn in
             guard let self, let i = self.state.sessions.firstIndex(where: { $0.id == id }) else { return }
             self.presentations[id]?.handoffPreviewToken = nil
             var record = RecordedTurnRecord(
@@ -1888,20 +2146,22 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             record.modelSubmissionID = turn.modelSubmissionID
             var turns = self.state.sessions[i].recordedTurns ?? []
             let existing = turns.firstIndex(where: { $0.id == record.id })
+            let confirmedAfterTimeout = existing.map { turns[$0].status == .uncertain && record.endedAt != nil } ?? false
+            let publishesOutcome = controller?.isAwaitingStopSettlement != true && (existing == nil || confirmedAfterTimeout)
             if let existing { turns[existing] = record }
-            else {
-                turns.append(record)
+            else { turns.append(record) }
+            self.state.sessions[i].recordedTurns = turns
+            if publishesOutcome {
                 if record.status == .completed && !self.isActivelyViewedInForeground(id) {
                     self.state.sessions[i].unreadCompletionTurnID = record.id
                 }
-            }
-            self.state.sessions[i].recordedTurns = turns
-            if let path = self.workingDirectory(for: id) {
-                self.completedTurnsByDirectory[path, default: 0] += 1
+                if let path = self.workingDirectory(for: id) {
+                    self.completedTurnsByDirectory[path, default: 0] += 1
+                }
             }
             self.synchronize(id)
             self.scheduleSave()
-            if existing == nil { self.onLiveTurnFinished?(id, turn) }
+            if publishesOutcome { self.onLiveTurnFinished?(id, turn) }
         }
         view.controller.onUserMessageTimestamp = { [weak self] promptID, timestampMs in
             guard let self, let promptID, let i = self.state.sessions.firstIndex(where: { $0.id == id }) else { return }
@@ -1969,6 +2229,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                     let reference = self.state.sessions[i]
                     if reference.recordedMessages?.isEmpty != false && (!reference.isACPRuntime || reference.resumableSession == true) {
                         self.state.sessions[i].runtimeSessionID = nil
+                        self.state.sessions[i].clearAgentSessionInfo()
                     }
                 default: break
                 }
@@ -2035,6 +2296,13 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         }
     }
 
+    private func storeRuntimeModel(_ runtime: RuntimeSession, at index: Int) {
+        if let provider = runtime.provider, let model = runtime.modelID {
+            state.sessions[index].selection = .init(provider: provider, modelID: model, thinking: runtime.thinking)
+            state.sessions[index].modelName = runtime.model
+        }
+    }
+
     private func synchronize(_ id: UUID) {
         guard let view = presentations[id], let i = state.sessions.firstIndex(where: { $0.id == id }) else { return }
         let controller = view.controller
@@ -2052,9 +2320,13 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             let hasActiveSubmissions = state.sessions[i].submissions.contains { $0.delivery != .rejected }
             let hasTranscript = controller.transcript.contains { $0.kind != .user || $0.delivery != .rejected }
             let hasRecordedHistory = state.sessions[i].recordedMessages?.isEmpty == false
-            let hasActivity = hasActiveSubmissions || hasTranscript || hasRecordedHistory
+            let hasActivity = hasActiveSubmissions || hasRecordedHistory ||
+                (!controller.isPreparingACPComposerControls && hasTranscript)
             let expected = state.sessions[i].runtimeSessionID
-            if expected == nil || expected == runtime.id {
+            if expected == nil || sameRemoteSessionID(expected, runtime.id) {
+                if let infoID = state.sessions[i].agentInfoSessionID, !sameRemoteSessionID(infoID, runtime.id) {
+                    state.sessions[i].clearAgentSessionInfo()
+                }
                 if hasActivity || expected != nil {
                     state.sessions[i].runtimeSessionID = runtime.id
                     state.sessions[i].file = nil
@@ -2066,15 +2338,12 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                     state.sessions[i].resumableSession = nil
                 }
             }
-            if let modeID = runtime.modeID {
-                state.sessions[i].runtimeModeID = modeID
+            if !controller.isPreparingACPComposerControls {
+                if let modeID = runtime.modeID { state.sessions[i].runtimeModeID = modeID }
+                storeRuntimeModel(runtime, at: i)
             }
-            if !controller.showingCachedHistory && !controller.transcript.isEmpty {
+            if !controller.isPreparingACPComposerControls && !controller.showingCachedHistory && !controller.transcript.isEmpty {
                 state.sessions[i].cachedHistoryItems = Self.cachedHistorySnapshot(from: controller.transcript)
-            }
-            if let provider = runtime.provider, let model = runtime.modelID {
-                state.sessions[i].selection = .init(provider: provider, modelID: model, thinking: runtime.thinking)
-                state.sessions[i].modelName = runtime.model
             }
         }
         if state.sessions[i].title == "新会话", let first = controller.transcript.first(where: { $0.kind == .user }) {
@@ -2112,16 +2381,17 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             if let cleanupID = executionLaunches[id]?.handoffCleanupID, state.sessions[i].handoffCleanupID == cleanupID {
                 state.sessions[i].handoffCleanupID = nil
             }
-            if let closedSessionID = controller.session?.id, closedSessionID == state.sessions[i].runtimeSessionID {
+            if let closedSessionID = controller.session?.id, sameRemoteSessionID(state.sessions[i].runtimeSessionID, closedSessionID) {
                 state.sessions[i].releaseUnacceptedACPBinding()
             }
+            if state.sessions[i].runtimeSessionID == nil { state.sessions[i].clearAgentSessionInfo() }
             view.executionIssue = Self.acpResumeIssue(for: state.sessions[i])
         }
     }
 
     private static func cachedHistorySnapshot(from transcript: [TranscriptItem]) -> [CachedTranscriptItem] {
         let items = transcript.compactMap { item -> CachedTranscriptItem? in
-            if item.kind == .assistant && !item.hasVisibleText { return nil }
+            if item.kind == .assistant && !item.hasVisibleContent { return nil }
             if item.expiredInteraction != nil { return nil }
             if item.kind == .user && item.delivery == .rejected { return nil }
             let kind: HistoryItemKind
@@ -2140,7 +2410,12 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                 endedAt: (item.kind == .assistant || item.kind == .tool) ? item.turn?.endedAt : nil,
                 files: item.kind == .user && !item.attachedFiles.isEmpty ? item.attachedFiles : nil,
                 submissionID: item.kind == .user ? item.submissionID : nil,
-                delivery: item.kind == .user && item.delivery != .accepted ? item.delivery : nil
+                delivery: item.kind == .user && item.delivery != .accepted ? item.delivery : nil,
+                compaction: item.compaction,
+                sessionMessage: item.sessionMessage,
+                audio: item.audio,
+                omittedImageCount: item.kind == .assistant ? item.omittedImageCount + item.images.count : nil,
+                resources: item.kind == .assistant ? item.resources : nil
             )
         }
         if items.count > CachedTranscriptItem.maximumItemCount {

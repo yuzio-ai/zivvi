@@ -32,6 +32,29 @@ import XCTest
         try assertClean(records)
     }
 
+    func testTitleProbeRequiresStringSessionID() async throws {
+        for mode in ["missing-session-id", "numeric-session-id"] {
+            let fixture = try TitleFixture(mode: mode)
+            defer { fixture.remove() }
+            do {
+                _ = try await ACPRuntime.generateSessionTitle(fixture.config, model: nil, rules: "", text: "Local title")
+                XCTFail("Expected the malformed session receipt to prevent title inference")
+            } catch let failure as RuntimeFailure {
+                XCTAssertEqual(failure.kind, .protocolError)
+            }
+            let records = try fixture.records()
+            XCTAssertEqual(records.compactMap { $0["method"] as? String }, ["initialize", "session/new"])
+            XCTAssertTrue(records.allSatisfy { $0["kind"] as? String == "bridge" })
+            try assertClean(records)
+        }
+
+        let fixture = try TitleFixture(mode: "empty-session-id")
+        defer { fixture.remove() }
+        let catalogue = try await ACPRuntime.titleModels(fixture.config)
+        XCTAssertEqual(catalogue?.map(\.modelID), ["agent-default", "chosen"])
+        try assertClean(fixture.records())
+    }
+
     func testHeadlessTitlePinsAgentDefaultOrChosenModelWithoutSendingAnACPPrompt() async throws {
         let choice = RuntimeModel(provider: provider, modelID: "chosen", name: "Chosen")
         let firstMessage = "/command\n" + String(repeating: "上下文🙂", count: 7_500) + "\nFix @search"
@@ -250,8 +273,16 @@ private struct TitleFixture {
             result = {"protocolVersion": 1, "agentInfo": {"name": "@agentclientprotocol/claude-agent-acp",
                       "version": "0.87.0" if mode == "old-bridge" else "0.88.0"}}
         elif kind == "session/new":
-            result = {"sessionId": "title", "models": {"currentModelId": "agent-default", "availableModels": [
-                       {"modelId": "agent-default", "name": "Agent default"}, {"modelId": "chosen", "name": "Chosen"}]}}
+            result = {"sessionId": "title", "configOptions": [{
+                "id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "agent-default",
+                "options": [{"value": "agent-default", "name": "Agent default"}, {"value": "chosen", "name": "Chosen"}]
+            }]}
+            if mode == "missing-session-id":
+                del result["sessionId"]
+            elif mode == "numeric-session-id":
+                result["sessionId"] = 42
+            elif mode == "empty-session-id":
+                result["sessionId"] = ""
         else:
             result = {}
         print(json.dumps({"jsonrpc": "2.0", "id": command["id"], "result": result}), flush=True)

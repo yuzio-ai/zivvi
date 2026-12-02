@@ -247,7 +247,7 @@ struct SwiftUITranscript: View {
     var workspaceDirectory: URL? = nil
     var approvalProjectDirectory: String? = nil
     var onOpenFile: ((URL) -> Void)? = nil
-    var onOpenToolDiff: ((TranscriptItem) -> Void)? = nil
+    var onOpenToolDiff: ((TranscriptItem, String?) -> Void)? = nil
     var onOpenHandoffFile: HandoffFileOpener? = nil
     var onEditUserMessage: ((TranscriptItem) -> Void)? = nil
     var onPreviewImage: ((ImagePreviewSelection) -> Void)? = nil
