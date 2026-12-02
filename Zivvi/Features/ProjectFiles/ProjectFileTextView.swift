@@ -35,6 +35,19 @@ struct ProjectFileTextView: NSViewRepresentable {
     }
 }
 
+private enum ProjectFileLineNumberLayout {
+    static let minimumWidth: CGFloat = 44
+    static let numberInset: CGFloat = 7
+
+    static func font(matching textFont: NSFont) -> NSFont {
+        .monospacedDigitSystemFont(ofSize: textFont.pointSize, weight: .regular)
+    }
+
+    static func textInset(gutterWidth: CGFloat) -> NSSize {
+        NSSize(width: gutterWidth + 11, height: 10)
+    }
+}
+
 final class ProjectFileScrollView: NSScrollView, NSTextViewDelegate {
     private struct Anchor {
         let line: Int
@@ -45,7 +58,7 @@ final class ProjectFileScrollView: NSScrollView, NSTextViewDelegate {
 
     private let reader = ProjectFileReaderTextView()
     private let lineNumbers = ProjectFileLineNumbers()
-    private var gutterWidth: CGFloat = 44
+    private var gutterWidth = ProjectFileLineNumberLayout.minimumWidth
     private var document: ProjectFileDocument?
     private var laidOutWidth: CGFloat?
     private var wrapsLines = true
@@ -96,14 +109,23 @@ final class ProjectFileScrollView: NSScrollView, NSTextViewDelegate {
 
     private func updateGutterIfNeeded(for doc: ProjectFileDocument) {
         guard let font = reader.font else { return }
-        let digits = String(doc.lineStarts.count) as NSString
-        let digitFont = NSFont.monospacedDigitSystemFont(ofSize: font.pointSize, weight: .regular)
-        let needed = max(44, ceil(digits.size(withAttributes: [.font: digitFont]).width) + 14)
+        let needed = requiredGutterWidth(for: doc, font: font)
         if abs(needed - gutterWidth) > 0.5 {
-            gutterWidth = needed
-            reader.textContainerInset = NSSize(width: gutterWidth + 11, height: 10)
-            positionLineNumbers()
+            applyGutterWidth(needed)
         }
+    }
+
+    private func requiredGutterWidth(for doc: ProjectFileDocument, font: NSFont) -> CGFloat {
+        let digits = String(doc.lineStarts.count) as NSString
+        let digitFont = ProjectFileLineNumberLayout.font(matching: font)
+        let digitsWidth = ceil(digits.size(withAttributes: [.font: digitFont]).width)
+        return max(ProjectFileLineNumberLayout.minimumWidth, digitsWidth + 2 * ProjectFileLineNumberLayout.numberInset)
+    }
+
+    private func applyGutterWidth(_ width: CGFloat) {
+        gutterWidth = width
+        reader.textContainerInset = ProjectFileLineNumberLayout.textInset(gutterWidth: width)
+        positionLineNumbers()
     }
 
     func focusReader() {
@@ -178,11 +200,7 @@ final class ProjectFileScrollView: NSScrollView, NSTextViewDelegate {
             reader.font = font
             reader.textColor = NSColor(ZivviTheme.primaryText)
         }
-        let digits = String(next.lineStarts.count) as NSString
-        let digitFont = NSFont.monospacedDigitSystemFont(ofSize: font.pointSize, weight: .regular)
-        gutterWidth = max(44, ceil(digits.size(withAttributes: [.font: digitFont]).width) + 14)
-        reader.textContainerInset = NSSize(width: gutterWidth + 11, height: 10)
-        positionLineNumbers()
+        applyGutterWidth(requiredGutterWidth(for: next, font: font))
         sizeDocument()
         if pendingLineReveal != nil {
             revealPendingLine()
@@ -290,7 +308,7 @@ private final class ProjectFileReaderTextView: NSTextView {
         container.widthTracksTextView = false
         container.heightTracksTextView = false
         container.lineFragmentPadding = 0
-        textContainerInset = NSSize(width: 55, height: 10)
+        textContainerInset = ProjectFileLineNumberLayout.textInset(gutterWidth: ProjectFileLineNumberLayout.minimumWidth)
         isEditable = false
         isSelectable = true
         isRichText = false
@@ -328,7 +346,7 @@ final class ProjectFileLineNumbers: NSView {
         let clipTop = viewport.minY - origin.y
         let visible = NSRect(x: 0, y: clipTop + dirty.minY, width: viewport.width, height: dirty.height)
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: font.pointSize, weight: .regular),
+            .font: ProjectFileLineNumberLayout.font(matching: font),
             .foregroundColor: NSColor(ZivviTheme.secondaryText)
         ]
         let glyphs = layout.glyphRange(forBoundingRect: visible, in: container)
@@ -347,6 +365,7 @@ final class ProjectFileLineNumbers: NSView {
 
     private func drawNumber(_ line: Int, at y: CGFloat, attributes: [NSAttributedString.Key: Any]) {
         let number = NSAttributedString(string: String(line), attributes: attributes)
-        number.draw(at: NSPoint(x: max(2, bounds.width - number.size().width - 7), y: y))
+        let x = max(2, bounds.width - number.size().width - ProjectFileLineNumberLayout.numberInset)
+        number.draw(at: NSPoint(x: x, y: y))
     }
 }

@@ -495,6 +495,26 @@ final class ProjectFilesTests: XCTestCase {
         XCTAssertNil(model.activeEditorTab)
     }
 
+    @MainActor func testFileReaderUsesSameGutterForLocalAndExternalEdits() throws {
+        let scrollView = ProjectFileScrollView()
+        let text = try XCTUnwrap(scrollView.documentView as? NSTextView)
+        let font = NSFont.monospacedSystemFont(ofSize: 20, weight: .regular)
+        let original = ProjectFileDocument("Short file")
+        let expanded = ProjectFileDocument(String(repeating: "Line\n", count: 1000))
+        scrollView.update(document: original, font: font)
+        let originalInset = text.textContainerInset
+
+        text.string = expanded.text
+        scrollView.textDidChange(Notification(name: NSText.didChangeNotification, object: text))
+        let editedInset = text.textContainerInset
+        XCTAssertGreaterThan(editedInset.width, originalInset.width)
+
+        scrollView.update(document: original, font: font)
+        XCTAssertEqual(text.textContainerInset, originalInset)
+        scrollView.update(document: expanded, font: font)
+        XCTAssertEqual(text.textContainerInset, editedInset)
+    }
+
     @MainActor func testNativeReaderPreservesAnchorAcrossInsertionAndResize() throws {
         let reader = ProjectFileScrollView()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 240),

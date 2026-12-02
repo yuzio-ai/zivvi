@@ -1,7 +1,7 @@
 import Observation
 import SwiftUI
 
-/// Timing constants aligned with `design-tokens.json` and `BRAND-IMPLEMENTATION.md`.
+/// Approved brand timing and logo geometry shared by the app's brand presentations.
 enum BrandMotionTiming {
     static let launchDuration: TimeInterval = 0.80
     static let idlePeriod: TimeInterval = 5.0

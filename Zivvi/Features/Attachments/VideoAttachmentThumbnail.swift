@@ -40,15 +40,7 @@ struct VideoAttachmentThumbnail: View {
                 LightningIconView(.playFill, size: 20, tint: ZivviTheme.brandYellow)
                     .shadow(color: .black.opacity(0.35), radius: 2)
             } else {
-                VStack(spacing: 4) {
-                    LightningIconView(.film, size: 15)
-                    Text(file.lastPathComponent)
-                        .zivviFont(.caption2)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .padding(8)
-                .foregroundStyle(.secondary)
+                AttachmentThumbnailPlaceholder(filename: file.lastPathComponent, icon: .film)
             }
         }
         .frame(width: size, height: size)
@@ -86,16 +78,8 @@ struct VideoAttachmentThumbnail: View {
         }
         .overlay(alignment: .topTrailing) {
             if let remove {
-                Button(action: remove) {
-                    LightningIconView(.xmark, size: 11)
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(FlatControlButtonStyle(treatment: .outlined, inset: false, cornerRadius: 11))
-                .focused($removeFocused)
-                .help("移除 \(file.lastPathComponent)")
-                .accessibilityLabel("移除 \(file.lastPathComponent)")
-                .padding(5)
-                .revealedAction(showsRemove)
+                AttachmentThumbnailRemoveButton(filename: file.lastPathComponent,
+                                                isVisible: showsRemove, focus: $removeFocused, action: remove)
             }
         }
         .contentShape(shape)

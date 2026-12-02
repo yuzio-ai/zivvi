@@ -211,7 +211,7 @@ struct WorkbenchView: View {
     private func syncEditorVisibleState(_ visible: Bool) {
         if visible && !projectFiles.isOpen { projectFiles.open() }
         else if !visible && projectFiles.isOpen { projectFiles.close() }
-        if visible && workbenchSize.width > 0 && workbenchSize.width < 1000 && sidebarVisibility != .detailOnly {
+        if visible && shouldCollapseSidebarForEditor {
             sidebarVisibility = .detailOnly
         }
     }
@@ -394,9 +394,17 @@ struct WorkbenchView: View {
 
     private static let minimumConversationWidth: CGFloat = 420
     private static let minimumEditorWidth: CGFloat = 360
+    private static let minimumWindowWidthWithSidebarAndEditor: CGFloat = 1000
+    private static let minimumDetailWidthWithEditor =
+        minimumConversationWidth + minimumEditorWidth + ResizeDividerStyle.restingWidth
+
+    private var shouldCollapseSidebarForEditor: Bool {
+        workbenchSize.width > 0 && workbenchSize.width < Self.minimumWindowWidthWithSidebarAndEditor &&
+            sidebarVisibility != .detailOnly
+    }
 
     private var canFitEditorArea: Bool {
-        detailWidth == 0 || detailWidth >= Self.minimumConversationWidth + Self.minimumEditorWidth + 1
+        detailWidth == 0 || detailWidth >= Self.minimumDetailWidthWithEditor
     }
 
     private var showsEditorArea: Bool {
@@ -405,9 +413,12 @@ struct WorkbenchView: View {
 
     private var resolvedEditorWidth: CGFloat {
         guard detailWidth > 0 else { return 480 }
-        let maxEditor = max(Self.minimumEditorWidth, detailWidth - Self.minimumConversationWidth - 1)
         let target = preferredEditorWidth ?? floor(detailWidth * 0.45)
-        return min(maxEditor, max(Self.minimumEditorWidth, target))
+        return min(maximumEditorWidth, max(Self.minimumEditorWidth, target))
+    }
+
+    private var maximumEditorWidth: CGFloat {
+        max(Self.minimumEditorWidth, detailWidth - Self.minimumConversationWidth - ResizeDividerStyle.restingWidth)
     }
 
     private var filesAreBlocked: Bool {
@@ -441,7 +452,7 @@ struct WorkbenchView: View {
         .onChange(of: detailWidth) { _, width in
             // Give active editor content priority when the detail columns do not fit.
             if tabsModel.isEditorVisible && tabsModel.activeEditorTab != nil &&
-                width > 0 && width < Self.minimumConversationWidth + Self.minimumEditorWidth + 1,
+                width > 0 && width < Self.minimumDetailWidthWithEditor,
                sidebarVisibility != .detailOnly {
                 sidebarVisibility = .detailOnly
             }
@@ -449,7 +460,7 @@ struct WorkbenchView: View {
     }
 
     private var editorDivider: some View {
-        let maxEditor = max(Self.minimumEditorWidth, detailWidth - Self.minimumConversationWidth - 1)
+        let maxEditor = maximumEditorWidth
         let canResize = maxEditor > Self.minimumEditorWidth + 2
         let isDragging = editorDragWidth != nil
         let isHighlighted = canResize && (isHoveringEditorDivider || isDragging)
@@ -461,7 +472,7 @@ struct WorkbenchView: View {
                 .fill(ResizeDividerStyle.color(hovering: isHighlighted, dragging: isDragging))
                 .frame(width: isHighlighted ? ResizeDividerStyle.activeWidth : 0)
         }
-        .frame(width: 1)
+        .frame(width: ResizeDividerStyle.restingWidth)
         .overlay {
             Color.clear
                 .frame(width: ResizeDividerStyle.hitWidth)
@@ -525,21 +536,21 @@ struct WorkbenchView: View {
     }
 
     private func openEditorFile(project: ProjectRecord, entry: ProjectFileEntry) {
-        if workbenchSize.width > 0 && workbenchSize.width < 1000 && sidebarVisibility != .detailOnly {
+        if shouldCollapseSidebarForEditor {
             sidebarVisibility = .detailOnly
         }
         tabsModel.openFile(project: project, entry: entry)
     }
 
     private func openEditorDiff(project: ProjectRecord, change: GitFileChange, checkoutRoot: String) {
-        if workbenchSize.width > 0 && workbenchSize.width < 1000 && sidebarVisibility != .detailOnly {
+        if shouldCollapseSidebarForEditor {
             sidebarVisibility = .detailOnly
         }
         tabsModel.openGitDiff(project: project, change: change, checkoutRoot: checkoutRoot)
     }
 
     private func openEditorCommit(project: ProjectRecord, commit: GitCommitSummary) {
-        if workbenchSize.width > 0 && workbenchSize.width < 1000 && sidebarVisibility != .detailOnly {
+        if shouldCollapseSidebarForEditor {
             sidebarVisibility = .detailOnly
         }
         tabsModel.openCommit(project: project, commit: commit)
@@ -589,7 +600,7 @@ struct WorkbenchView: View {
     }
 
     private func toggleEditorArea() {
-        if !tabsModel.isEditorVisible && workbenchSize.width > 0 && workbenchSize.width < 1000 && sidebarVisibility != .detailOnly {
+        if !tabsModel.isEditorVisible && shouldCollapseSidebarForEditor {
             sidebarVisibility = .detailOnly
         }
         tabsModel.toggleEditorArea()
@@ -823,7 +834,7 @@ struct WorkbenchView: View {
             Text("选择新会话的项目").zivviFont(.title3, weight: .semibold)
                 .accessibilityAddTraits(.isHeader)
             ScrollView {
-                VStack(spacing: 3) {
+                VStack(spacing: ZivviSpacing.menuItemGap) {
                     ForEach(workspace.state.projects) { project in
                         Button {
                             actionAfterSheet = { createSession(in: project.id, fromWorkspaceHome: fromWorkspaceHome) }

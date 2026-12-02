@@ -89,7 +89,7 @@ struct ACPAuthenticationView: View {
         } else if let authentication, !authentication.methods.isEmpty {
             ForEach(authentication.methods, id: \.identity) { method in
                 Button { run(methodID: method.id) } label: {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: ZivviSpacing.dialogLabelGap) {
                         LightningLabel(verbatim: method.displayName(in: authentication.methods),
                                        icon: method.kind == .terminal ? .terminal : .personCropCircle, size: 13)
                         if let description = method.description, !description.isEmpty {

@@ -86,7 +86,7 @@ struct SettingsProjectPicker: View {
                 .frame(width: 220)
             } content: { select in
                 ScrollView {
-                    LazyVStack(spacing: 3) {
+                    LazyVStack(spacing: ZivviSpacing.menuItemGap) {
                         ForEach(projects) { option in
                             ProjectSettingsChoice(title: Text(verbatim: option.displayName), path: option.path,
                                                   selected: option.id == project.id) {
@@ -219,7 +219,7 @@ struct ProjectSettingsView: View {
                         .frame(width: 156)
                     } content: { select in
                         ScrollView {
-                            VStack(spacing: 3) {
+                            VStack(spacing: ZivviSpacing.menuItemGap) {
                                 ProjectSettingsChoice(title: directoryLabel(for: project.path, project: project, worktrees: worktrees),
                                                       path: project.path, selected: target == project.path) {
                                     select { state.selectConfigDirectory(project.path, for: project) }

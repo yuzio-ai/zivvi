@@ -10,6 +10,22 @@ Scripts/run-isolated-verify.sh --tool acp-compat-probe -- --suite fake
 
 `runtime-verify` 通过 FakeRuntime 验证连接和清理。`--baseline` 测量领域事件投影耗时。
 
+## 设计系统审查
+
+修改生产 UI 时可从仓库根目录运行报告型扫描，并结合[组件索引](../docs/design/design-system-components.md)和[界面审查 Skill](../.agents/skills/minimal-desktop-ui-review/SKILL.md)核对候选。
+
+```sh
+python3 Scripts/audit-design-system.py
+python3 Scripts/audit-design-system.py --baseline HEAD~1 Zivvi/Features/Settings Zivvi/App/ZivviApp.swift
+python3 Verification/Fixtures/check-design-system-audit.py
+```
+
+脚本扫描 `Zivvi/` 中的生产 Swift 源码，跳过常见生成源码文件名以及测试目录。规则覆盖直接 RGB／灰度颜色字面量、直接固定字号和系统图标构造调用。TSV 区分当前候选在基线中已存在还是新增，优先匹配忽略空白和注释后相同的行，其余按同一文件内的规则及调用内容匹配。相邻且无上下文差异的重复调用按同签名计数。换文件、调整调用结构或重命名可能报告为新增。结果定位到行，标注人工核对理由及已知的集中回退或主题定义。
+
+扫描使用轻量词法识别注释、文本及带 `#` 分隔符的 Swift 正则，包括转义的终止符。字符串插值、裸正则、间接调用、别名、复杂 Swift 表达式和外部资产仍需人工核对。人工复核包括局部几何、命中区、原生控件和专项样式。命中只产生报告，运行失败使用非零退出码。视觉及交互按[现行验收要求](../DESIGN.md#视觉与交互验收)取证。
+
+修改扫描规则时，运行上述夹具复验词法屏蔽、数字字面量、路径筛选、基线归属及退出码。固定颜色和字号支持带分隔符的数字、科学记数和 Swift 进制字面量。夹具使用临时 Git 仓库和合成 Swift 源码。 [审查脚本夹具](Fixtures/check-design-system-audit.py)
+
 ## 单元测试
 
 按测试方法选择纯逻辑用例，例如目录分页和额度投影。可重复传入 `--only-testing`。

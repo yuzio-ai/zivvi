@@ -821,7 +821,6 @@ private struct TranscriptMarkerAnchor: PreferenceKey {
 struct TurnHeaderView: View {
     let turn: TurnRecord
     var locale = TranscriptTimestampFormatter.displayLocale
-    @Environment(\.displayScale) private var displayScale
     @Environment(\.zivviTypography) private var typography
 
     private var statusColor: Color {
@@ -842,10 +841,7 @@ struct TurnHeaderView: View {
             } else {
                 header(relativeTo: .now)
             }
-            Rectangle()
-                .fill(ZivviTheme.border)
-                .frame(height: 1 / displayScale)
-                .accessibilityHidden(true)
+            ZivviDivider()
         }
     }
 

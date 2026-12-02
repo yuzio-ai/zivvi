@@ -1,6 +1,13 @@
 import SwiftUI
 import OrchestrationCore
 
+private enum WorkbenchTabLayout {
+    static let gap: CGFloat = 3
+    static let minimumWidth: CGFloat = 88
+    static let height: CGFloat = 28
+    static let closeSlotSide: CGFloat = 16
+}
+
 /// Flat horizontal tab bar for the Conversation Area (left main pane).
 struct ConversationTabBar: View {
     let workspace: WorkspaceController
@@ -40,7 +47,7 @@ struct ConversationTabBar: View {
         HStack(spacing: 4) {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 3) {
+                    HStack(spacing: WorkbenchTabLayout.gap) {
                         ForEach(tabsModel.conversationTabs, id: \.self) { id in
                             if let session = workspace.state.sessions.first(where: { $0.id == id }),
                                let project = workspace.state.projects.first(where: { $0.id == session.projectID }) {
@@ -279,17 +286,16 @@ private struct ConversationTabItem: View {
 
             Button(action: onClose) {
                 LightningIconView(.xmark, size: 10)
-                    .frame(width: 16, height: 16)
+                    .frame(width: WorkbenchTabLayout.closeSlotSide, height: WorkbenchTabLayout.closeSlotSide)
             }
             .buttonStyle(FlatControlButtonStyle(inset: false, cornerRadius: 4))
-            .opacity(showsClose ? 1 : 0)
-            .allowsHitTesting(showsClose)
+            .revealedAction(showsClose)
             .padding(.trailing, 5)
             .help("关闭会话标签（保留会话与后台运行）")
             .accessibilityLabel("关闭 \(session.displayTitle)")
         }
-        .frame(minWidth: 88, maxWidth: 200)
-        .frame(height: 28)
+        .frame(minWidth: WorkbenchTabLayout.minimumWidth, maxWidth: 200)
+        .frame(height: WorkbenchTabLayout.height)
         .background(
             isActive ? ZivviTheme.selected : (isHovered ? ZivviTheme.controlHover : Color.clear),
             in: RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -341,7 +347,7 @@ struct EditorTabBar: View {
         HStack(spacing: 4) {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 3) {
+                    HStack(spacing: WorkbenchTabLayout.gap) {
                         ForEach(tabsModel.editorTabs) { tab in
                             EditorTabItem(
                                 tab: tab,
@@ -450,7 +456,7 @@ private struct EditorTabItem: View {
                             .opacity(showsClose ? 1 : 0)
                     }
                 }
-                .frame(width: 16, height: 16)
+                .frame(width: WorkbenchTabLayout.closeSlotSide, height: WorkbenchTabLayout.closeSlotSide)
             }
             .buttonStyle(FlatControlButtonStyle(inset: false, cornerRadius: 4))
             .allowsHitTesting(showsClose || tab.isDirty)
@@ -458,8 +464,8 @@ private struct EditorTabItem: View {
             .help("关闭标签页")
             .accessibilityLabel("关闭 \(title)")
         }
-        .frame(minWidth: 88, maxWidth: 210)
-        .frame(height: 28)
+        .frame(minWidth: WorkbenchTabLayout.minimumWidth, maxWidth: 210)
+        .frame(height: WorkbenchTabLayout.height)
         .background(
             isActive ? ZivviTheme.selected : (isHovered ? ZivviTheme.controlHover : Color.clear),
             in: RoundedRectangle(cornerRadius: 6, style: .continuous)

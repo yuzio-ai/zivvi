@@ -3,6 +3,8 @@ import SwiftUI
 import AgentRuntimeCore
 import OrchestrationCore
 
+private let sidebarSessionRowGap: CGFloat = 3
+
 struct SessionSidebarFilter: Equatable {
     var query = ""
     var projectID: UUID?
@@ -500,7 +502,7 @@ private struct ProjectNavigatorSection: View {
                             .padding(.leading, 24)
                             .padding(.vertical, 4)
                     } else {
-                        LazyVStack(spacing: 3) {
+                        LazyVStack(spacing: sidebarSessionRowGap) {
                             ForEach(openRows) { row in
                                 SidebarSessionCard(
                                     workspace: workspace,
@@ -652,7 +654,7 @@ private struct SettledSidebarSection: View {
     let showMore: () -> Void
 
     var body: some View {
-        LazyVStack(spacing: 3) {
+        LazyVStack(spacing: sidebarSessionRowGap) {
             SettledSidebarHeader(count: count, expanded: expanded, toggle: toggleExpansion)
                 .id(SessionProcessingStatus.settled)
             ForEach(rows) { row in

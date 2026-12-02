@@ -139,7 +139,7 @@ struct ACPHistoryImportView: View {
                 reviewContent(importReview)
             } else if !sessions.isEmpty {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: ZivviSpacing.menuItemGap) {
                         ForEach(sessions, id: \.idBytes) { session in
                             Button {
                                 guard let agentID, let page, !importing else { return }

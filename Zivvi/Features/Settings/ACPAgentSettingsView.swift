@@ -279,7 +279,7 @@ struct ACPAgentSettingsView: View {
             HStack(spacing: 10) {
                 CodingAgentIcon(runtimeID: agent.id, displayName: agent.name, agents: [agent], side: 28)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: ZivviSpacing.dialogLabelGap) {
                     Text(verbatim: agent.name).zivviFont(.title3, weight: .semibold)
                         .lineLimit(2).help(agent.name).accessibilityAddTraits(.isHeader)
                     if let version = settings.acpAgentVersion(for: agent.id) {

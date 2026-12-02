@@ -31,15 +31,7 @@ struct ImageAttachmentThumbnail: View {
                     .resizable()
                     .scaledToFit()
             } else {
-                VStack(spacing: 4) {
-                    LightningIconView(.photo, size: 15)
-                    Text(file.lastPathComponent)
-                        .zivviFont(.caption2)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .padding(8)
-                .foregroundStyle(.secondary)
+                AttachmentThumbnailPlaceholder(filename: file.lastPathComponent, icon: .photo)
             }
         }
         .frame(width: size, height: size)
@@ -65,16 +57,8 @@ struct ImageAttachmentThumbnail: View {
         }
         .overlay(alignment: .topTrailing) {
             if let remove {
-                Button(action: remove) {
-                    LightningIconView(.xmark, size: 11)
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(FlatControlButtonStyle(treatment: .outlined, inset: false, cornerRadius: 11))
-                .focused($removeFocused)
-                .help("移除 \(file.lastPathComponent)")
-                .accessibilityLabel("移除 \(file.lastPathComponent)")
-                .padding(5)
-                .revealedAction(showsRemove)
+                AttachmentThumbnailRemoveButton(filename: file.lastPathComponent,
+                                                isVisible: showsRemove, focus: $removeFocused, action: remove)
             }
         }
         .contentShape(shape)

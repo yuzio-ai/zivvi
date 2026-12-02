@@ -6,7 +6,8 @@
 | --- | --- | --- |
 | [FlatControlButtonStyle](../../Zivvi/DesignSystem/FlatControlButtonStyle.swift) · [IconButtonLabel](../../Zivvi/DesignSystem/SymbolIcons.swift) | 处理常态、按下、打开、选中、悬停、禁用及调用方传入的键盘焦点。图标标签提供固定 26 pt 操作框。 | 工作台工具栏、确认操作、Composer 菜单触发器。调用方为纯图标按钮提供可访问名称。发送／停止沿用各自的状态与几何。 |
 | [FlatDisclosureStyle / FlatDisclosureChevron](../../Zivvi/DesignSystem/FlatDisclosureStyle.swift) | 展开绑定、箭头位置、可选悬停和按下底色。默认整行操作并朗读展开状态。 | 设置分组与审批详情。工具时间线的摘要、运行态动效及折叠规则由 Transcript 维护。 |
-| [FlatMenu / FlatMenuItems / FlatMenuPanel / FlatMenuRow](../../Zivvi/DesignSystem/FlatMenu.swift) · [AnchoredCardStyle](../../Zivvi/DesignSystem/AnchoredCardStyle.swift) | 原生 popover、可选外部打开绑定、当前项和禁用项。选择后先关闭，再执行动作。按需启用焦点恢复。悬停预览忽略命中和辅助功能。 | 设置 Picker、工具栏菜单和会话卡片预览。系统菜单使用系统控件，纯悬停预览用于展示。 |
+| [FlatMenu / FlatMenuItems / FlatMenuPanel / FlatMenuRow](../../Zivvi/DesignSystem/FlatMenu.swift) | `FlatMenu` 提供原生 popover、可选打开绑定与焦点恢复。通过其 `select` 回调选择时，菜单先关闭，再执行动作。`FlatMenuItems` 管理键盘导航、选中与禁用项，并调用条目的动作。`FlatMenuPanel` 与 `FlatMenuRow` 提供面板和行的呈现。 | 设置 Picker、工具栏菜单，也可在新会话项目选择或会话导入列表单独复用 `FlatMenuRow`。页面负责列表焦点、关闭与执行时机。 |
+| [AnchoredCardStyle](../../Zivvi/DesignSystem/AnchoredCardStyle.swift) | 共用原生浮层与鼠标悬停预览的视觉默认值。悬停预览忽略命中和辅助功能。 | 用于会话卡片预览和功能浮层。系统菜单沿用系统控件。 |
 | [FlatSegmentedControl](../../Zivvi/DesignSystem/FlatSegmentedControl.swift) · [FlatToggleStyle](../../Zivvi/DesignSystem/FlatToggleStyle.swift) | 分段使用选项、标题和选择绑定。Toggle 使用开关绑定及 `compact`，通过原生开关语义提供辅助功能。 | 智能体设置标签及模型筛选、设置开关。离散面板选项可用 Settings Picker。 |
 | [FlatConfirmation](../../Zivvi/DesignSystem/FlatConfirmation.swift) · [ConfirmationPanel](../../Zivvi/DesignSystem/ConfirmationPanel.swift) | 确认请求提供标题、正文和操作，调用方处理确认与取消。 | 退出和工作台确认。工具授权的风险、快捷键与执行语义沿用 Composer 专项规格。 |
 | [FlatEmptyState](../../Zivvi/DesignSystem/FlatEmptyState.swift) · [FeedbackBanner](../../Zivvi/DesignSystem/FeedbackBanner.swift) | 空态提供标题、说明、功能图标和可选操作。Banner 提供文本及警告／信息标记。 | 编辑区无内容／读取失败、启动失败、设置错误与工作台通知。新会话品牌欢迎页使用自己的品牌呈现。 |
@@ -16,6 +17,8 @@
 | [FlatSurfaces](../../Zivvi/DesignSystem/FlatSurfaces.swift) · [ZivviDivider](../../Zivvi/DesignSystem/ZivviDivider.swift) · [ZivviTypography](../../Zivvi/DesignSystem/ZivviTypography.swift) · [MarkdownStyle](../../Zivvi/DesignSystem/MarkdownStyle.swift) | 输入焦点边框、功能表面、单物理像素分隔线、文字角色与 Markdown Profile。 | 通用输入、浮层和设置分隔。聊天及文件使用各自的 Markdown Profile，普通分组平铺。 |
 
 Feature 内复用入口包括 [SettingsControls](../../Zivvi/Features/Settings/SettingsControls.swift) 中的分组、分隔线、紧凑行和 `FlatPanelPicker`（绑定选项、说明及菜单最大高度），以及 [Transcript 用户消息表面与徽标](../../Zivvi/Features/Transcript/UserMessageSurface.swift)（按消息状态传入显示、最大宽度与徽标避让）。前者由设置页注入 `settingsCompactRows`，后者由对话视图解释消息状态。
+
+图片与视频附件共用[缩略图占位和移除操作](../../Zivvi/Features/Attachments/AttachmentThumbnailControls.swift)。调用方提供文件名、可见状态、焦点绑定和移除回调，并负责自己的预览或播放动作。会话标签和附件等稳定行内操作可复用 [`revealedAction`](../../Zivvi/DesignSystem/HoverFeedback.swift)，隐藏时保留布局和键盘焦点目标，关闭指针命中。文件标签的未保存标记保持专用行为。
 
 ## 按钮样式契约
 

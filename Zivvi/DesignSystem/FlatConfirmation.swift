@@ -108,8 +108,4 @@ struct FlatConfirmation: View {
     private var iconName: String {
         request.destructive ? "exclamationmark.triangle" : "info.circle"
     }
-
-    private var iconTint: Color {
-        request.destructive ? ZivviTheme.warningText : ZivviTheme.infoText
-    }
 }

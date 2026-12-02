@@ -24,6 +24,7 @@ struct OverlayFeedbackButtonStyle<S: Shape>: ButtonStyle {
 
 /// Shared visual defaults for draggable pane boundaries so SwiftUI and AppKit dividers match.
 enum ResizeDividerStyle {
+    /// Layout slot in points. The resting stroke in SwiftUI uses ZivviDivider's physical pixel.
     static let restingWidth: CGFloat = 1
     static let activeWidth: CGFloat = 2
     static let hitWidth: CGFloat = 9
