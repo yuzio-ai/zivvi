@@ -1,6 +1,6 @@
 # Zivvi
 
-Zivvi 是通过 ACP 连接本地编程智能体的原生 macOS 工作台，支持多项目、并行会话、Worktree、工具审批和历史浏览。
+Zivvi 是面向个人的原生 macOS 智能体工作空间。当前工作台通过 ACP 连接本地编程智能体，支持多项目、并行会话、Worktree、工具审批和历史浏览。
 
 ## 本地运行
 
@@ -94,7 +94,7 @@ Scripts/run-isolated-verify.sh --scheme Zivvi --action test \
 
 ## 设计与报告
 
-- [UI/UX 设计与专项规格](DESIGN.md) · [设计令牌](DESIGN_TOKEN.md) · [软件架构与技术契约](ARCHITECTURE.md)
+- [产品定位与长期原则](PRODUCT.md) · [UI/UX 设计与专项规格](DESIGN.md) · [设计令牌](DESIGN_TOKEN.md) · [软件架构与技术契约](ARCHITECTURE.md)
 - [应用图标](docs/design/app-icon/README.md) · [第三方资源声明](THIRD-PARTY-NOTICES.md)
 
 ### 历史验收报告

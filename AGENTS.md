@@ -11,6 +11,7 @@
 
 ## 按任务加载项目知识
 
+- 涉及产品定位、人机协作、工作数据归属或跨 Agent 接续时，查阅[产品规范](PRODUCT.md)。
 - 桌面界面设计、实现或审查按 [UI/UX 设计](DESIGN.md)、[设计令牌](DESIGN_TOKEN.md)及相关已批准规格执行，复用 [DesignSystem](Zivvi/DesignSystem/)。读取[极简桌面界面审查 Skill](.agents/skills/minimal-desktop-ui-review/SKILL.md)，交付前按 Skill 自查界面改动，说明待运行验证项。
 - ACP、会话与进程生命周期、持久化及模块边界见[软件架构](ARCHITECTURE.md)及其专项链接。审批、流式对话或接力等跨层任务同时查阅相关 UI 规格。
 - 验证与产物处理见[工程验证](Verification/README.md)。普通逻辑或文档任务按改动查阅相关实现、测试和文档。按需读取历史基线和报告。
