@@ -1,0 +1,28 @@
+name: SwiftACP Format
+
+on:
+  pull_request:
+    paths:
+      - 'Packages/SwiftACP/**'
+      - '.github/workflows/swiftacp-format.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'Packages/SwiftACP/**'
+      - '.github/workflows/swiftacp-format.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check SwiftACP formatting
+        working-directory: Packages/SwiftACP
+        run: xcrun swift-format lint --strict --recursive Package.swift Sources Tests
