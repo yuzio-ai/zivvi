@@ -7,13 +7,6 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		AC0300000000000000000006 /* ACP in Frameworks */ = {isa = PBXBuildFile; productRef = AC0200000000000000000006 /* ACP */; };
-		AC0300000000000000000007 /* ACP in Embed Frameworks */ = {isa = PBXBuildFile; productRef = AC0200000000000000000006 /* ACP */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
-		AC0300000000000000000005 /* ACP in Frameworks */ = {isa = PBXBuildFile; productRef = AC0200000000000000000005 /* ACP */; };
-		AC0300000000000000000004 /* ACP in Frameworks */ = {isa = PBXBuildFile; productRef = AC0200000000000000000004 /* ACP */; };
-		AC0300000000000000000003 /* ACP in Frameworks */ = {isa = PBXBuildFile; productRef = AC0200000000000000000003 /* ACP */; };
-		AC0300000000000000000002 /* ACP in Frameworks */ = {isa = PBXBuildFile; productRef = AC0200000000000000000002 /* ACP */; };
-		AC0300000000000000000001 /* ACP in Frameworks */ = {isa = PBXBuildFile; productRef = AC0200000000000000000001 /* ACP */; };
 		09CCCF0E563C36CFDDD1AA1A /* WorkspacePersistence.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A33B96D5B778DC2423C1F4E4 /* WorkspacePersistence.framework */; };
 		1E5849C654BEBB376D43FC6C /* OrchestrationCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0E55C4D828EF2CEDD233D04C /* OrchestrationCore.framework */; };
 		2D7F31168E78909C1ECD3BEB /* WorkspacePersistence.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A33B96D5B778DC2423C1F4E4 /* WorkspacePersistence.framework */; };
@@ -38,6 +31,13 @@
 		AA0400000000000000000008 /* AgentRuntimeCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0750D83830063FF2DD19F3A5 /* AgentRuntimeCore.framework */; };
 		AA0400000000000000000009 /* ProcessSupervision.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B0433BC883D021264DB2BB7C /* ProcessSupervision.framework */; };
 		AABBCC110000000000000003 /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = AABBCC110000000000000002 /* SwiftTerm */; };
+		AC0300000000000000000001 /* ACP in Frameworks */ = {isa = PBXBuildFile; productRef = AC0200000000000000000001 /* ACP */; };
+		AC0300000000000000000002 /* ACP in Frameworks */ = {isa = PBXBuildFile; productRef = AC0200000000000000000002 /* ACP */; };
+		AC0300000000000000000003 /* ACP in Frameworks */ = {isa = PBXBuildFile; productRef = AC0200000000000000000003 /* ACP */; };
+		AC0300000000000000000004 /* ACP in Frameworks */ = {isa = PBXBuildFile; productRef = AC0200000000000000000004 /* ACP */; };
+		AC0300000000000000000005 /* ACP in Frameworks */ = {isa = PBXBuildFile; productRef = AC0200000000000000000005 /* ACP */; };
+		AC0300000000000000000006 /* ACP in Frameworks */ = {isa = PBXBuildFile; productRef = AC0200000000000000000006 /* ACP */; };
+		AC0300000000000000000007 /* ACP in Embed Frameworks */ = {isa = PBXBuildFile; productRef = AC0200000000000000000006 /* ACP */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		ACCC84368C9731A3F7DDB7D3 /* AgentRuntimeCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0750D83830063FF2DD19F3A5 /* AgentRuntimeCore.framework */; };
 		AEA3A73AC16C2F4257CBE148 /* OrchestrationCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0E55C4D828EF2CEDD233D04C /* OrchestrationCore.framework */; };
 		B1F76092125E4D07BACB386F /* CProcessInspection.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 7D5D51E93BA5E1D18D4E668F /* CProcessInspection.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
@@ -622,7 +622,8 @@
 			name = ProcessSupervision;
 			packageProductDependencies = (
 				AC0200000000000000000001 /* ACP */,
-			);			productName = ProcessSupervision;
+			);
+			productName = ProcessSupervision;
 			productReference = B0433BC883D021264DB2BB7C /* ProcessSupervision.framework */;
 			productType = "com.apple.product-type.framework";
 		};
@@ -644,7 +645,8 @@
 			name = ProcessSupervisionTests;
 			packageProductDependencies = (
 				AC0200000000000000000002 /* ACP */,
-			);			productName = ProcessSupervisionTests;
+			);
+			productName = ProcessSupervisionTests;
 			productReference = 64A92AA0D894367C860A53D6 /* ProcessSupervisionTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
@@ -722,7 +724,8 @@
 			name = ACPRuntimeAdapter;
 			packageProductDependencies = (
 				AC0200000000000000000003 /* ACP */,
-			);			productName = ACPRuntimeAdapter;
+			);
+			productName = ACPRuntimeAdapter;
 			productReference = AA0100000000000000000001 /* ACPRuntimeAdapter.framework */;
 			productType = "com.apple.product-type.framework";
 		};
@@ -747,7 +750,8 @@
 			name = "acp-compat-probe";
 			packageProductDependencies = (
 				AC0200000000000000000004 /* ACP */,
-			);			productName = "acp-compat-probe";
+			);
+			productName = "acp-compat-probe";
 			productReference = AA0100000000000000000002 /* acp-compat-probe */;
 			productType = "com.apple.product-type.tool";
 		};
@@ -794,7 +798,8 @@
 			name = ZivviTests;
 			packageProductDependencies = (
 				AC0200000000000000000005 /* ACP */,
-			);			productName = ZivviTests;
+			);
+			productName = ZivviTests;
 			productReference = FF1231F81D0DFB260F6D734A /* ZivviTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
@@ -887,7 +892,7 @@
 			mainGroup = 518DA81DB9B99529C0C0AEBE;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
-				AC0100000000000000000001 /* XCLocalSwiftPackageReference "SwiftACP" */,
+				AC0100000000000000000001 /* XCLocalSwiftPackageReference "Packages/SwiftACP" */,
 				AABBCC110000000000000001 /* XCRemoteSwiftPackageReference "SwiftTerm" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -1920,7 +1925,7 @@
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
-		AC0100000000000000000001 /* XCLocalSwiftPackageReference "SwiftACP" */ = {
+		AC0100000000000000000001 /* XCLocalSwiftPackageReference "Packages/SwiftACP" */ = {
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Packages/SwiftACP;
 		};
@@ -1938,40 +1943,40 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		AC0200000000000000000006 /* ACP */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = AC0100000000000000000001 /* XCLocalSwiftPackageReference "SwiftACP" */;
-			productName = ACP;
-		};
-		AC0200000000000000000005 /* ACP */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = AC0100000000000000000001 /* XCLocalSwiftPackageReference "SwiftACP" */;
-			productName = ACP;
-		};
-		AC0200000000000000000004 /* ACP */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = AC0100000000000000000001 /* XCLocalSwiftPackageReference "SwiftACP" */;
-			productName = ACP;
-		};
-		AC0200000000000000000003 /* ACP */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = AC0100000000000000000001 /* XCLocalSwiftPackageReference "SwiftACP" */;
-			productName = ACP;
-		};
-		AC0200000000000000000002 /* ACP */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = AC0100000000000000000001 /* XCLocalSwiftPackageReference "SwiftACP" */;
-			productName = ACP;
-		};
-		AC0200000000000000000001 /* ACP */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = AC0100000000000000000001 /* XCLocalSwiftPackageReference "SwiftACP" */;
-			productName = ACP;
-		};
 		AABBCC110000000000000002 /* SwiftTerm */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = AABBCC110000000000000001 /* XCRemoteSwiftPackageReference "SwiftTerm" */;
 			productName = SwiftTerm;
+		};
+		AC0200000000000000000001 /* ACP */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AC0100000000000000000001 /* XCLocalSwiftPackageReference "Packages/SwiftACP" */;
+			productName = ACP;
+		};
+		AC0200000000000000000002 /* ACP */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AC0100000000000000000001 /* XCLocalSwiftPackageReference "Packages/SwiftACP" */;
+			productName = ACP;
+		};
+		AC0200000000000000000003 /* ACP */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AC0100000000000000000001 /* XCLocalSwiftPackageReference "Packages/SwiftACP" */;
+			productName = ACP;
+		};
+		AC0200000000000000000004 /* ACP */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AC0100000000000000000001 /* XCLocalSwiftPackageReference "Packages/SwiftACP" */;
+			productName = ACP;
+		};
+		AC0200000000000000000005 /* ACP */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AC0100000000000000000001 /* XCLocalSwiftPackageReference "Packages/SwiftACP" */;
+			productName = ACP;
+		};
+		AC0200000000000000000006 /* ACP */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AC0100000000000000000001 /* XCLocalSwiftPackageReference "Packages/SwiftACP" */;
+			productName = ACP;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
