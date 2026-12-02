@@ -14,7 +14,7 @@
 
 | 范围 | 已核对的实现 |
 |---|---|
-| 聊天 | [TranscriptRow](../../../Zivvi/Features/Transcript/TranscriptView.swift) 将 Agent 回复交给共享组件。流式阶段显示可选择的纯文本，结束后才切换到块渲染。[NativeTranscript](../../../Zivvi/Features/Transcript/NativeTranscript.swift) 管理行复用、行高刷新、贴底跟随和阅读锚点。共享 [WorkbenchReadingColumn](../../../Zivvi/DesignSystem/ZivviTheme.swift) 将聊天、输入框及其他行对齐到 800 pt 阅读列，最小外侧留白 24 pt。 |
+| 聊天 | [TranscriptRow](../../../Zivvi/Features/Transcript/TranscriptView.swift) 将 Agent 回复交给共享组件。流式阶段显示可选择的纯文本，结束后才切换到块渲染。[NativeTranscript](../../../Zivvi/Features/Transcript/NativeTranscript.swift) 管理行复用、行高刷新、贴底跟随和阅读锚点。共享 [WorkbenchReadingColumn](../../../Zivvi/DesignSystem/WorkbenchReadingColumn.swift) 将聊天、输入框及其他行对齐到 800 pt 阅读列，最小外侧留白 24 pt。 |
 | 文件预览 | 当时的会话文件面板将扣除留白后的滚动视口宽度传给共享组件，预览独立纵向滚动。文件切换及刷新按文件路径和读取请求 ID 管理。 |
 | 解析与缓存 | [MarkdownBlocks](../../../Modules/OrchestrationCore/MarkdownBlocks.swift) 使用 Foundation AttributedString 生成语义块。支持 H1–H6、行内强调与删除线、引用、带起始编号的嵌套列表、围栏代码、表格、链接和分割线。当前聊天缓存还包含跨行复用的有界 Markdown store、字号相关表格测量和异步文件链接校验。文件预览已有单条布局缓存。 |
 | 已实测边界 | 命令行探针在 macOS 27.2.1 / Xcode 27.2 编译并运行现有解析器。未闭合的 fenced code 可解析并保留 Tab、空行，闭合后同一例的代码文本一致。后到的链接定义改变了前文语义。表格保留对齐和全空行。任务标记为文本。图片产生 alt 与 URL 属性，当前共享视图以文本呈现。样例 front matter 按普通 Markdown 解释，HTML 块作为文字，数学按文本，脚注定义可被 Foundation 消耗。 |

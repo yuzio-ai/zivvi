@@ -15,8 +15,7 @@ struct IconButtonLabel: View {
     private let source: Source
     private let tint: Color
 
-    init(systemName: String, weight: Font.Weight? = nil, tint: Color = ZivviTheme.iconYellow) {
-        _ = weight
+    init(systemName: String, tint: Color = ZivviTheme.iconYellow) {
         source = .system(systemName)
         self.tint = tint
     }

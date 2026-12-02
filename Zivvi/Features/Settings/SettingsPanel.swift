@@ -448,7 +448,7 @@ private struct SettingsHeader: View {
             }
             Spacer()
             Button(action: close) {
-                IconButtonLabel(systemName: "xmark", weight: .medium)
+                IconButtonLabel(systemName: "xmark")
                     .foregroundStyle(ZivviTheme.secondaryText)
             }
             .buttonStyle(FlatControlButtonStyle(inset: false))
@@ -461,44 +461,6 @@ private struct SettingsHeader: View {
         .padding(.trailing, 14)
         .frame(height: 50)
     }
-}
-
-struct SettingsGroup<Content: View>: View {
-    let title: LocalizedStringKey
-    let detail: LocalizedStringKey?
-    @ViewBuilder let content: () -> Content
-
-    init(_ title: LocalizedStringKey, detail: LocalizedStringKey? = nil, @ViewBuilder content: @escaping () -> Content) {
-        self.title = title
-        self.detail = detail
-        self.content = content
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
-            VStack(alignment: .leading, spacing: ZivviSpacing.dialogLabelGap) {
-                Text(title).zivviFont(.headline).accessibilityAddTraits(.isHeader)
-                if let detail { Text(detail).settingsDetailLines() }
-            }
-            VStack(alignment: .leading, spacing: 0, content: content)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-}
-
-struct SettingsDivider: View {
-    var body: some View {
-        ZivviDivider(color: ZivviTheme.subtleDivider)
-    }
-}
-
-extension View {
-    func settingsDetailLines() -> some View {
-        zivviFont(.callout).foregroundStyle(ZivviTheme.secondaryText)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    func settingsRowInsets() -> some View { padding(.vertical, ZivviSpacing.dialogItemGap) }
 }
 
 private struct GeneralSettingsView: View {

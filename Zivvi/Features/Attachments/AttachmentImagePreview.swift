@@ -336,7 +336,6 @@ struct AttachmentImagePreview: View {
                     LightningIconView(copiedFeedback ? .checkmark : .docOnDoc, size: 15)
                         .frame(width: 30, height: 30)
                 }
-                .buttonStyle(FlatControlButtonStyle(treatment: .outlined, inset: false, cornerRadius: 15, height: 30))
                 .keyboardShortcut("c", modifiers: .command)
                 .disabled(image == nil)
                 .help(copiedFeedback ? Text("已复制图片") : Text("复制图片 (⌘C)"))
@@ -349,7 +348,6 @@ struct AttachmentImagePreview: View {
                         LightningIconView(.folder, size: 15)
                             .frame(width: 30, height: 30)
                     }
-                    .buttonStyle(FlatControlButtonStyle(treatment: .outlined, inset: false, cornerRadius: 15, height: 30))
                     .help("在访达中显示")
                     .accessibilityLabel(Text("在访达中显示"))
                     .accessibilityIdentifier("image-preview-reveal")
@@ -358,7 +356,6 @@ struct AttachmentImagePreview: View {
                         LightningIconView(.arrowUpRightSquare, size: 15)
                             .frame(width: 30, height: 30)
                     }
-                    .buttonStyle(FlatControlButtonStyle(treatment: .outlined, inset: false, cornerRadius: 15, height: 30))
                     .disabled(image == nil)
                     .help("打开原图")
                     .accessibilityLabel(Text("打开原图"))
@@ -369,7 +366,6 @@ struct AttachmentImagePreview: View {
                         LightningIconView(.arrowDownToLine, size: 15)
                             .frame(width: 30, height: 30)
                     }
-                    .buttonStyle(FlatControlButtonStyle(treatment: .outlined, inset: false, cornerRadius: 15, height: 30))
                     .disabled(image == nil)
                     .help("保存图片…")
                     .accessibilityLabel(Text("保存图片…"))
@@ -380,12 +376,12 @@ struct AttachmentImagePreview: View {
                     LightningIconView(.xmark, size: 15)
                         .frame(width: 30, height: 30)
                 }
-                .buttonStyle(FlatControlButtonStyle(treatment: .outlined, inset: false, cornerRadius: 15, height: 30))
                 .keyboardShortcut(.cancelAction)
                 .help("关闭 (Esc)")
                 .accessibilityLabel(Text("关闭"))
                 .accessibilityIdentifier("image-preview-close")
             }
+            .buttonStyle(FlatControlButtonStyle(treatment: .outlined, inset: false, cornerRadius: 15, height: 30))
             .shadow(color: .black.opacity(0.22), radius: 8, y: 2)
         }
         // Keep clear of the window traffic lights on the leading edge.
@@ -401,7 +397,6 @@ struct AttachmentImagePreview: View {
                 LightningIconView(.minus, size: 14)
                     .frame(width: 28, height: 28)
             }
-            .buttonStyle(FlatControlButtonStyle(inset: false, cornerRadius: 14, height: 28))
             .disabled(!ImagePreviewViewportMath.canZoomOut(from: effectiveScale, fitScale: fitScale))
             .help("缩小 (-)")
             .accessibilityLabel(Text("缩小"))
@@ -417,7 +412,6 @@ struct AttachmentImagePreview: View {
                     .frame(height: 28)
                     .padding(.horizontal, 6)
             }
-            .buttonStyle(FlatControlButtonStyle(inset: false, cornerRadius: 14, height: 28))
             .help(showingFit ? Text("切换到实际大小 (0)") : Text("切换到适应窗口 (0)"))
             .accessibilityLabel(Text("缩放比例 \(percentage)%"))
             .accessibilityHint(showingFit ? Text("切换到实际大小") : Text("切换到适应窗口"))
@@ -427,12 +421,12 @@ struct AttachmentImagePreview: View {
                 LightningIconView(.plus, size: 14)
                     .frame(width: 28, height: 28)
             }
-            .buttonStyle(FlatControlButtonStyle(inset: false, cornerRadius: 14, height: 28))
             .disabled(!ImagePreviewViewportMath.canZoomIn(from: effectiveScale))
             .help("放大 (+)")
             .accessibilityLabel(Text("放大"))
             .accessibilityIdentifier("image-preview-zoom-in")
         }
+        .buttonStyle(FlatControlButtonStyle(inset: false, cornerRadius: 14, height: 28))
         .padding(3)
         .background(ZivviTheme.surface, in: Capsule())
         .overlay { Capsule().strokeBorder(ZivviTheme.border).allowsHitTesting(false) }

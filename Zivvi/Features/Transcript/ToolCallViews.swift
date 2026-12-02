@@ -776,7 +776,7 @@ struct ToolOutputPanel: View {
                 ToolTextCopyButton(text: selection.output, kind: .output).labelStyle(.iconOnly)
             }
             Button { dismiss() } label: {
-                IconButtonLabel(systemName: "xmark", weight: .medium)
+                IconButtonLabel(systemName: "xmark")
             }
                 .buttonStyle(FlatControlButtonStyle(inset: false))
                 .keyboardShortcut(.cancelAction)

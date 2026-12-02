@@ -25,7 +25,7 @@ import OrchestrationCore
                 }
                 else if let startupError = delegate.startupError {
                     FlatEmptyState("工作台无法打开", systemImage: "exclamationmark.triangle",
-                                   description: Text(startupError), iconColor: ZivviTheme.errorText)
+                                   description: Text(startupError))
                 }
             }
             .frame(minWidth: 860, maxWidth: .infinity, minHeight: 620, maxHeight: .infinity)

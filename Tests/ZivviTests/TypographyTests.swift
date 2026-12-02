@@ -54,6 +54,11 @@ import XCTest
         XCTAssertEqual(ZivviTypography(size: .extraLarge).pointSize(for: .body), 16)
     }
 
+    func testEmptyStateIconRoleResolvesDocumentedRenderingSizes() {
+        let sizes = InterfaceFontSize.allCases.map { ZivviTypography(size: $0).pointSize(for: .title2) }
+        XCTAssertEqual(sizes, [17, 18, 19, 20])
+    }
+
     func testSwiftUIUsesTabularDigitsForDefaultAndExplicitTypography() {
         for size in InterfaceFontSize.allCases {
             let widths = (0...9).map { digit in

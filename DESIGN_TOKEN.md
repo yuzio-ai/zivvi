@@ -1,5 +1,20 @@
 # Zivvi 设计令牌
 
+## 实现入口
+
+按用途复用以下定义。具体批准值和场景见对应章节。共享控件及其状态见[组件索引](docs/design/design-system-components.md)。
+
+| 语义 | 实现 | 适用范围 |
+| --- | --- | --- |
+| 表面、前景、焦点和状态颜色 | [ZivviTheme](Zivvi/DesignSystem/ZivviTheme.swift) | SwiftUI 与 AppKit 共用的浅色、深色和颜色解析。按用途区分状态色、Diff 色和品牌色，即使有效色值相同。 |
+| 共享间距 | [ZivviSpacing](Zivvi/DesignSystem/ZivviSpacing.swift) | 对话框层级、功能内容留白、菜单列表与时间线节奏。按相同语义复用。 |
+| 四档应用字号 | [ZivviTypography](Zivvi/DesignSystem/ZivviTypography.swift) | SwiftUI、AppKit、文字式图标尺寸与字号驱动的输入区尺寸。 |
+| Markdown 排版 | [MarkdownStyle](Zivvi/DesignSystem/MarkdownStyle.swift) | 聊天 Conversation、文件 Editorial 及各自的窄栏规则。 |
+| 阅读列与面板边界 | [WorkbenchReadingColumn](Zivvi/DesignSystem/WorkbenchReadingColumn.swift) · [ZivviDivider](Zivvi/DesignSystem/ZivviDivider.swift) · [ResizeDividerStyle](Zivvi/DesignSystem/HoverFeedback.swift) | 对话与输入区对齐、物理像素分隔线和可调整面板的热区。 |
+| 组件专用几何 | [锚定浮层](Zivvi/DesignSystem/AnchoredCardStyle.swift) · [用户消息表面](Zivvi/Features/Transcript/UserMessageSurface.swift) | 按组件解析圆角、内容留白及徽标避让。页面私有几何留在对应 Feature。 |
+
+视觉复核对应受影响的外观、字号、窗口尺寸和状态。使用[视觉与交互验收规范](DESIGN.md#视觉与交互验收)和[隔离验证流程](Verification/README.md#隔离验证操作)。
+
 ## 平铺布局
 
 平铺布局是 Zivvi 现代极简风格的基础，适用于工作台、对话、设置、检查器、列表和浮层内容。
@@ -21,7 +36,7 @@
 | 通用、项目和已归档的独立分组 | `dialogSectionGap` | 组间距为 16 pt。 |
 | 智能体的连接状态、模型和运行配置 | `dialogItemGap` | 主要分隔线两侧各留 8 pt。 |
 
-[设置分组与交互设计](docs/design/settings-organization.md#共用视觉规范) · [间距定义](Zivvi/DesignSystem/ZivviTheme.swift)
+[设置分组与交互设计](docs/design/settings-organization.md#共用视觉规范) · [间距定义](Zivvi/DesignSystem/ZivviSpacing.swift)
 
 ## 对话框间距
 
@@ -36,7 +51,7 @@
 
 确认弹窗的多行正文在系统字体行高基础上增加 3 pt 行距。 [确认弹窗](Zivvi/DesignSystem/FlatConfirmation.swift)
 
-[间距定义](Zivvi/DesignSystem/ZivviTheme.swift)
+[间距定义](Zivvi/DesignSystem/ZivviSpacing.swift)
 
 ## 阅读列与消息组
 
@@ -89,7 +104,7 @@
 | 展开指示 | 8 pt | 8／8／8／8 pt | 单箭头随整行点击。双箭头按钮为 26 × 26 pt | 侧栏「已处理」、文件夹、工具调用、用量明细、设置下拉、全部展开／收起 |
 | 行内辅助 | 11.5 pt | 10／11.5／12.5／13.5 pt（`caption`） | 使用所在行或现有行内按钮的点击区域 | 文件状态、选中勾、时钟、附件标记、行内复制、编辑和移除 |
 | 独立操作 | 13 pt | 12／13／14／15 pt（`callout`） | 常规纯图标按钮为 26 × 26 pt。发送和停止按钮边长为 28／28／30／32 pt | 搜索、筛选、新建、刷新、更多、面板关闭、发送和停止 |
-| 空状态主图标 | 18 pt | 17／18／19／20 pt（`title2`） | 底框为 42 × 42 pt | 无项目、新会话和启动失败 |
+| 空状态主图标 | 18 pt | 17／18／19／20 pt（`title2`） | 底框为 42 × 42 pt，尺寸指模板图标渲染框 | 通用空态和恢复入口，如编辑区无内容、对话回退态和启动失败 |
 | 品牌与状态 | 按组件 | 见下表 | 使用组件自身的框和点击区域 | 服务商 Logo、Zivvi 品牌标记、状态点和用量环 |
 
 ### 品牌与状态
@@ -115,7 +130,7 @@
 
 | 类型 | 统一规则 | 典型位置 |
 |---|---|---|
-| 控件反馈 | 立即反馈，不改变尺寸。常规控件使用中性底色；图片和已有专用底色的按钮用轻量叠色；高密度工具调用行和消息导航标记只强调前景。禁用控件不产生悬停高亮，已选中／已打开的状态不会被普通悬停色覆盖。 | 工具栏、菜单项、工具调用行、会话卡片、图片缩略图、发送和停止 |
+| 控件反馈 | 立即反馈并保持尺寸稳定。常规控件使用中性底色。图片和已有专用底色的按钮使用轻量叠色。工具调用行在悬停或键盘聚焦时使用中性 `controlHover` 底色并强调前景。消息导航标记只强调前景。禁用控件不产生悬停高亮，已选中／已打开的状态保留其底色。 | 工具栏、菜单项、工具调用行、消息导航标记、会话卡片、图片缩略图、发送和停止 |
 | 面板边界 | 悬停或拖拽可调宽度边界时，立即切换水平调整指针并将分隔线高亮为 2 pt 中性强调色，不改变相邻面板布局尺寸。 | 左侧会话栏边界、右侧编辑区边界 |
 | 行内操作显隐 | 悬停或相关键盘焦点立即显示；弹出菜单打开或复制反馈期间按需保留。预留操作位置，隐藏时不拦截鼠标点击。 | 侧栏提醒和处理、消息编辑和复制、图片移除、失败提示关闭、会话标题箭头 |
 | 富预览 | 停留 500 ms 后展示；移出、滚动预览所在列表、激活预览锚点或窗口失焦时取消等待并立即收起。切换会话时重置消息导航的悬停状态；预览不接收点击或焦点。视觉样式见下方「锚定浮层」。 | 侧栏会话详情、消息导航摘要 |
@@ -126,7 +141,7 @@
 ## 选中、打开和焦点
 
 - 工具栏文字按钮标准档高 28 pt，左右各留 8 pt，圆角 8 pt。高度跟随输入栏的字号档位。图标按钮沿用图标表的点击区域。
-- 按钮底色优先级依次为按下、浮层打开、当前选中、悬停、常态。键盘焦点独立使用 1 pt 描边。状态变化沿用同一布局和点击区域。
+- 通用按钮底色优先级依次为按下、浮层打开、当前选中、悬停、常态。键盘焦点独立使用 1 pt 描边。状态变化沿用同一布局和点击区域。工作台首页品牌主按钮的叠色见[按钮样式契约](docs/design/design-system-components.md#按钮样式契约)。
 - 工具栏开关和选中行使用中性浅底。分段控件的选中滑块使用面板底色和细描边。菜单的当前选项使用浅底与勾选。文件树的当前文件保持浅底，方向键移动的位置使用焦点描边。
 - 同类导航项复用选中令牌。智能体设置的栏目和列表行沿用工作台会话卡片的 `ZivviTheme.selected`，「新会话默认」标记单独表达默认状态。
 - 应用窗口的菜单沿用锚定浮层、共用菜单行及选中样式。菜单栏继续使用系统样式。
@@ -137,7 +152,7 @@
 
 悬停预览不接收点击或焦点，使用自绘细边框。可交互浮层沿用原生 popover，由系统处理指向、外轮廓和阴影，内容层不叠画边框。系统工具提示、对话框和 sheet 不用这套样式。
 
-[锚定卡片定义](Zivvi/DesignSystem/ZivviTheme.swift)
+[锚定卡片定义](Zivvi/DesignSystem/AnchoredCardStyle.swift)
 
 ## 列表行距
 
@@ -165,4 +180,4 @@
 | 全局状态栏（Global Status Bar） | 全宽锚定窗口底部，固定高度 `28 pt`；顶部 `1 px` `subtleDivider` | 左侧承载「设置 / 仪表盘 / 升级」（宽 `< 680 pt` 降级为纯图标）；右侧展示真实模型配额（Codex、Antigravity）最低剩余窗口百分比与 `38 × 4 pt` 进度条（`≤ 25%` 警示黄，`≤ 10%` 红色）。 |
 | 渐进式 Markdown 语义骨架 | 解析合并窗口 `140 ms`；骨架延后呈现 `300 ms`；条高 `12 pt`、圆角 `4 pt` | 仅用于流式尾部未闭合块（Text / List / Code / Table），采用静态低对比 `mutedSurface` / `border`，禁止闪烁与跑马灯；流结束或中断立即清空。 |
 | 自适应输入停靠区与提示栈 | 正常垂直流位于滚动对话区下方；提示区上限 `max(84, viewport × 25%)`，编辑区上限 `max(80, viewport × 30%)` | 无提示时提示栈高度为 `0`；可点击整行使用 `mutedSurface` 圆角 `6 pt` + 常驻右箭头 `chevron.right`；显式操作行使用 `FlatControlButtonStyle(.outlined)` 尾部按钮。 |
-| 工具调用行与结构化错误块 | 工具行最小高 `24 pt`，悬停呈现中性 `controlHover` 底色；结构化错误块平铺于阅读列内 | 工具行遵循「摘要优先」并预留右侧展开指示槽位；结构化错误块包含语义标题、自然语言说明、重置时间提示、安全恢复按钮与默认折叠的 `Provider Response`（支持复制）。 |
+| 工具调用行与结构化错误块 | 工具行最小高 `24 pt`，悬停和键盘聚焦反馈见[鼠标悬停](#鼠标悬停)。结构化错误块平铺于阅读列内。 | 工具行遵循「摘要优先」并预留右侧展开指示槽位。结构化错误块包含语义标题、自然语言说明、重置时间提示、安全恢复按钮与默认折叠的 `Provider Response`（支持复制）。 |
