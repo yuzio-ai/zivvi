@@ -28,6 +28,8 @@ XCTest 进程通过 `QuotaCLIProcessPolicy` 跳过 Codex 和 Antigravity 额度�
 
 独立包的测试只导入公开的 `ACP` API。真实 Pipe、受监督进程、共享连接退役、授权和历史恢复由 Xcode 宿主测试覆盖。
 
+涉及 SwiftACP 的 PR 和推送到 `main` 时，GitHub Actions 运行包的严格格式检查。 [格式工作流](../.github/workflows/swiftacp-format.yml) · [本地格式化命令](../Packages/SwiftACP/README.md#code-formatting)
+
 ```sh
 Scripts/run-isolated-verify.sh -- swift build --package-path Packages/SwiftACP
 Scripts/run-isolated-verify.sh -- swift test --package-path Packages/SwiftACP
@@ -41,6 +43,8 @@ Scripts/run-isolated-verify.sh --scheme Zivvi --action test \
 ```
 
 在外层沙箱拒绝启动 SwiftPM 的嵌套 Manifest 沙箱时，独立零依赖包可以在已隔离工作区内给 `swift build` 或 `swift test` 增加 `--disable-sandbox`。 [包入口](../Packages/SwiftACP/README.md)
+
+ACP v1 可选能力通过注入传输和合成 Agent 验证。`ACPRuntimeTests/testOptionalCapabilitiesThroughSharedSessionAndDedicatedResume` 覆盖完整恢复参数重发、Boolean 更新、计划替换、压缩回放、实时通知、嵌套子会话、反向请求授权和取消。夹具只记录参数是否匹配，不记录系统提示词正文。
 
 ## ACP 兼容性探针
 

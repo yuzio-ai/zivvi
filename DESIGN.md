@@ -57,8 +57,10 @@
 
 ### 专项规格
 
+- 工作台首页在未选择会话、没有可见的文件或 Git 详情且工作台数据可读时显示。首页的「新建会话」优先使用明确的项目上下文。没有明确上下文时，唯一登记项目直接使用，多项目沿用项目选择器。创建前检查目标目录，目录不可用时提供项目设置中的重新定位入口。菜单、标签栏与快捷键继续按[项目选择规则](docs/design/sidebar-session-groups-v2.md#布局与操作)解析目标。「打开项目」沿用目录选择流程，「查找会话」展开侧栏并聚焦现有搜索框。 [首页品牌令牌](DESIGN_TOKEN.md#品牌交互语言)
 - 工作台和文件操作见[项目文件与编辑区](docs/design/project-file-preview.md#工作台-20)和[窗口顶栏与消息定位](docs/design/session-window-toolbar-v2.md#对话滚动与消息定位)。
 - 对话和输入见[会话详情](docs/design/session-detail-ui-v5.md)、[输入区发送方式](docs/design/composer-send-mode-placement.md)、[智能体与模型](docs/design/session-model-picker.md)和[接力展示](docs/design/session-switch-presentation.md)。接力步骤与存储契约共用[会话接力规格](docs/design/session-agent-handoff.md#2-用户流程)。
+- 设置分组使用整行可操作的 Disclosure，右侧 chevron.right 和 chevron.down 分别表示折叠和展开。导航返回、菜单指示器及系统控件沿用各自语义。 [设置分组](docs/design/settings-organization.md)
 - 设置和前景面板见[设置组织](docs/design/settings-organization.md)、[智能体设置](docs/design/provider-settings.md)、[确认弹窗](docs/design/confirmation-dialogs.md)和[审批弹窗](docs/design/tool-approval-dialog/README.md)。
 
 - ACP 连接和多会话行为见[常驻连接契约](docs/design/acp-shared-connection.md)，模块与 SDK 边界见[软件架构](ARCHITECTURE.md#acp-连接与会话)。
