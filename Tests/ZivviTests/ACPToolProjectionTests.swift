@@ -7,6 +7,24 @@ import XCTest
 @testable import Zivvi
 
 final class ACPToolProjectionTests: XCTestCase {
+    func testStructuredToolCredentialsAreExcludedFromLiveAndReplayHistory() throws {
+        let update: JSONRecord = [
+            "sessionUpdate": "tool_call", "toolCallId": "http", "title": "Request",
+            "rawInput": ["headers": ["Authorization": "private-bearer"], "method": "GET"],
+            "rawOutput": ["records": [["refresh_token": "private-refresh", "status": "done"]]]
+        ]
+        var live = ACPEventMapper()
+        let tool = try XCTUnwrap(mappedTool(live.mapSessionUpdate(update).events))
+        XCTAssertTrue(tool.arguments.contains("GET"))
+        XCTAssertFalse(tool.arguments.contains("private-bearer"))
+        XCTAssertTrue(tool.historicalOutput.text.contains("done"))
+        XCTAssertFalse(tool.historicalOutput.text.contains("private-refresh"))
+        var replay = ACPEventMapper()
+        replay.beginHistoryReplay()
+        _ = replay.mapSessionUpdate(update)
+        XCTAssertEqual(replay.finishHistoryReplay().first?.tool, tool)
+    }
+
     func testLiveReplayAndCacheRetainEachToolDiffPathAndProgramName() throws {
         let first = "/work/\u{00E9}.txt"
         let second = "/work/e\u{0301}.txt"

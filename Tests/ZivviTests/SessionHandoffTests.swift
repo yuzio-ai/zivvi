@@ -2,7 +2,7 @@ import XCTest
 import Foundation
 import os
 import AgentRuntimeCore
-import OrchestrationCore
+@testable import OrchestrationCore
 import WorkspacePersistence
 @testable import ACPRuntimeAdapter
 
@@ -79,13 +79,118 @@ private actor HandoffRuntime: AgentRuntime {
     func cancelInteractions() async {}
     func respond(to request: RuntimeInteraction, with response: InteractionResponse) async throws {}
 
-    private func emit(_ event: AgentEvent) {
+    func emit(_ event: AgentEvent) {
         continuation.yield(.init(instanceID: instanceID, event: event))
     }
 }
 
 @MainActor final class SessionHandoffTests: XCTestCase {
     private let acp = RuntimeAgentProfile.antigravityRuntimeID
+
+    func testOfflineArchivePagesChildrenAndPreservesLocalReferencesAfterAgentRemoval() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("workspace.store")
+        let store = try SwiftDataWorkspaceStore(url: url)
+        let runtime = HandoffRuntime(agent: acp, sessionID: "root")
+        let workspace = makeWorkspace(store) { _, _, _ in runtime }
+        let id = try await startSession(workspace, in: directory)
+        await workspace.send(id, submitted: .init(text: "Original request"))
+        try await waitUntilIdle(workspace, id: id)
+        let history = (0..<140).map { HistoryItem(id: "child-\($0)", kind: .assistant, text: "entry \($0)") }
+        let child = RuntimeSubagent(sessionID: "child", parentID: "root", title: "Review", detail: nil,
+                                    state: "idle", stopReason: "end_turn", error: nil, canCancel: true,
+                                    history: history, legacyPlan: [], plans: [], booleanOptions: [], selectOptions: [],
+                                    usage: nil, workingDirectory: nil)
+        await runtime.emit(.subagentUpdated(child))
+        await runtime.emit(.contextCompaction(.init(id: "summary", status: "completed", summary: "Compact", error: nil)))
+        try await waitUntil { workspace.viewed?.controller.transcript.contains { $0.compaction != nil } == true }
+        let archived = await workspace.setSessionArchived(id, archived: true, confirmRelease: true)
+        XCTAssertTrue(archived)
+        let removed = await workspace.removeACPAgent(id: acp)
+        XCTAssertTrue(removed)
+        let scope = try XCTUnwrap(workspace.state.sessions.first?.activeHistorySegment)
+        let children = try await store.historyChildren(scope)
+        let localChild = try XCTUnwrap(children.first)
+        let first = try await store.historyPage(scope, childID: localChild.id, after: nil, limit: 1)
+        let anchor = try XCTUnwrap(first.messages.first?.reference)
+        workspace.beginShutdown()
+        let closed = await workspace.disconnectAll()
+        XCTAssertTrue(closed)
+
+        let reopened = makeWorkspace(try SwiftDataWorkspaceStore(url: url)) { _, _, _ in
+            XCTFail("Reading an archived local history must not launch an agent")
+            return FakeRuntime()
+        }
+        await reopened.start()
+        await reopened.select(id)
+        XCTAssertNotNil(reopened.selected?.archivedAt)
+        XCTAssertEqual(reopened.viewed?.controller.transcript.first?.editableText, "Original request")
+        XCTAssertTrue(reopened.viewed?.controller.transcript.contains { $0.compaction != nil } == true)
+        XCTAssertEqual(reopened.viewed?.controller.subagents.first?.canCancel, false)
+        XCTAssertEqual(reopened.viewed?.controller.subagents.first?.history.count, 120)
+        XCTAssertTrue(reopened.viewed?.earlierHistoryAvailable == true)
+        await reopened.readEarlierHistory(id)
+        XCTAssertEqual(reopened.viewed?.controller.subagents.first?.history.map(\.text), history.map(\.text))
+        let located = try await reopened.history?.historyMessage(anchor)
+        XCTAssertEqual(located?.item.text, "entry 0")
+        XCTAssertFalse(reopened.viewed?.earlierHistoryAvailable == true)
+    }
+
+    func testReconnectUpdatesAlreadyVisibleMessageByExactReference() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try SwiftDataWorkspaceStore(url: directory.appendingPathComponent("workspace.store"))
+        let initial = HandoffRuntime(agent: acp, sessionID: "root")
+        let workspace = makeWorkspace(store) { _, _, _ in initial }
+        let id = try await startSession(workspace, in: directory)
+        await workspace.send(id, submitted: .init(text: "Keep this request"))
+        try await waitUntilIdle(workspace, id: id)
+        let closed = await workspace.disconnect(id)
+        XCTAssertTrue(closed)
+        let scope = try XCTUnwrap(workspace.selected?.activeHistorySegment)
+        var item = HistoryItem(id: "adapter-row", kind: .assistant, text: "Saved")
+        let source = Data("stable-remote-id".utf8)
+        item.sourceMessageID = source
+        try await store.commitHistory(.init(segment: scope, runtimeID: acp, remoteSessionID: "root",
+                                            messages: [.init(sourceID: "message:assistant:" + source.base64EncodedString(), item: item)]))
+        item.text += " and extended"
+        let runtime = HandoffRuntime(agent: acp, sessionID: "root", replay: [item])
+        let reopened = makeWorkspace(store) { _, _, _ in runtime }
+        await reopened.start()
+        let controller = try XCTUnwrap(reopened.viewed?.controller)
+        let originalID = try XCTUnwrap(controller.transcript.last?.id)
+        XCTAssertEqual(controller.transcript.last?.editableText, "Saved")
+        let active = await reopened.activate(id)
+        XCTAssertTrue(active)
+        XCTAssertEqual(controller.transcript.filter { $0.id == originalID }.map(\.editableText), ["Saved and extended"])
+        XCTAssertEqual(controller.transcript.first?.editableText, "Keep this request")
+        _ = await reopened.disconnect(id)
+    }
+
+    func testPendingWriteFailureAllowsReadingAnotherCommittedSession() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try SwiftDataWorkspaceStore(url: directory.appendingPathComponent("workspace.store"))
+        let workspace = makeWorkspace(store) { _, reference, _ in HandoffRuntime(agent: reference.runtimeID) }
+        let savedID = try await startSession(workspace, in: directory)
+        await workspace.send(savedID, submitted: .init(text: "Committed in another session"))
+        try await waitUntilIdle(workspace, id: savedID)
+        let closed = await workspace.disconnect(savedID)
+        XCTAssertTrue(closed)
+        let project = try XCTUnwrap(workspace.selected?.projectID)
+        let created = await workspace.createSession(in: project)
+        let other = try XCTUnwrap(created)
+        let connected = await workspace.activate(other)
+        XCTAssertTrue(connected)
+        let capture = try XCTUnwrap(workspace.execution(for: other)?.onHistoryChange)
+        let invalid = HistoryWrite(sourceID: "tool", item: .init(id: "tool", kind: .tool), files: [directory])
+        capture(nil, [invalid], [], false, false)
+        await workspace.select(savedID)
+        XCTAssertNotNil(workspace.storageError)
+        XCTAssertNil(workspace.viewed?.loadError)
+        XCTAssertEqual(workspace.viewed?.controller.transcript.first?.editableText, "Committed in another session")
+    }
 
     func testRemoteHistoryConfirmationCannotDeleteReplacementHandoffBinding() async throws {
         let directory = try makeDirectory()
@@ -295,14 +400,17 @@ private actor HandoffRuntime: AgentRuntime {
         await online.start()
         let activated = await online.activate(id)
         XCTAssertTrue(activated)
-        try await waitUntil { online.viewed?.controller.transcript.first?.id == "acp-replay-0" }
+        try await waitUntil { online.viewed?.controller.receivedHistoryReplay == true }
+        let originalFirst = try XCTUnwrap(online.viewed?.controller.transcript.first)
+        XCTAssertEqual(originalFirst.editableText, prior.first?.text)
         let followUp = UserPrompt(text: "After online replay")
         await online.send(id, submitted: followUp)
         try await waitUntilIdle(online, id: id)
         let onlineMarkers = online.viewed?.controller.transcript.filter { $0.modelChange != nil }
         XCTAssertEqual(onlineMarkers?.compactMap(\.submissionID), [changedInput.id])
-        XCTAssertEqual(onlineMarkers?.map(\.id), ["acp-replay-60"])
-        XCTAssertEqual(online.selected?.cachedHistoryItems?.count, CachedTranscriptItem.maximumItemCount)
+        let markerID = try XCTUnwrap(onlineMarkers?.first?.id)
+        XCTAssertNotNil(UUID(uuidString: markerID))
+        XCTAssertNil(online.selected?.cachedHistoryItems)
         let secondClosed = await online.disconnectAll()
         XCTAssertTrue(secondClosed)
         let secondSaved = await online.flush()
@@ -318,13 +426,15 @@ private actor HandoffRuntime: AgentRuntime {
         XCTAssertEqual(offline.viewed?.controller.connection, .disconnected)
         let offlineMarkers = offline.viewed?.controller.transcript.filter { $0.modelChange != nil }
         XCTAssertEqual(offlineMarkers?.compactMap(\.submissionID), [changedInput.id])
-        XCTAssertEqual(offlineMarkers?.map(\.id), ["acp-replay-60"])
+        let canonicalMarkerID = try XCTUnwrap(offlineMarkers?.first?.id)
+        XCTAssertEqual(canonicalMarkerID, markerID)
         let reopenedOnline = await offline.activate(id)
         XCTAssertTrue(reopenedOnline)
-        try await waitUntil { offline.viewed?.controller.transcript.count == partialHistory.count }
+        try await waitUntil { offline.viewed?.controller.receivedHistoryReplay == true }
+        XCTAssertEqual(offline.viewed?.controller.transcript.first?.id, originalFirst.id)
         let partialMarkers = offline.viewed?.controller.transcript.filter { $0.modelChange != nil }
         XCTAssertEqual(partialMarkers?.compactMap(\.submissionID), [changedInput.id])
-        XCTAssertEqual(partialMarkers?.map(\.id), ["acp-replay-58"])
+        XCTAssertEqual(partialMarkers?.map(\.id), [canonicalMarkerID])
         let partialClosed = await offline.disconnectAll()
         XCTAssertTrue(partialClosed)
         let partialSaved = await offline.flush()
@@ -337,14 +447,14 @@ private actor HandoffRuntime: AgentRuntime {
         await reopened.refreshHistory(id)
         let reopenedMarkers = reopened.viewed?.controller.transcript.filter { $0.modelChange != nil }
         XCTAssertEqual(reopenedMarkers?.compactMap(\.submissionID), [changedInput.id])
-        XCTAssertEqual(reopenedMarkers?.map(\.id), ["acp-replay-58"])
+        XCTAssertEqual(reopenedMarkers?.map(\.id), [canonicalMarkerID])
         let preview = try await reopened.prepareHandoff(for: id)
         let switched = try await reopened.commitHandoff(preview, to: "acp:alternate", selection: nil, modelName: nil,
                                                         context: "", draft: preview.draft, for: id)
         XCTAssertTrue(switched)
         let frozenMarkers = reopened.viewed?.frozenTranscript.filter { $0.modelChange != nil }
         XCTAssertEqual(frozenMarkers?.compactMap(\.submissionID), [changedInput.id])
-        XCTAssertEqual(frozenMarkers?.map(\.id), ["acp-replay-48"])
+        XCTAssertEqual(frozenMarkers?.map(\.id), [canonicalMarkerID])
     }
 
     func testSuccessfulHandoffMarkerFollowsARejectedAttempt() async throws {
@@ -438,7 +548,12 @@ private actor HandoffRuntime: AgentRuntime {
         let id = try await startSession(workspace, in: directory)
         await workspace.send(id, submitted: UserPrompt(text: "Implement the original task"))
         try await waitUntilIdle(workspace, id: id)
-        let originalRowIDs = workspace.viewed?.controller.transcript.map(\.timelineID)
+        let saved = await workspace.flush()
+        XCTAssertTrue(saved)
+        let scope = try XCTUnwrap(workspace.selected?.activeHistorySegment)
+        let page = try await store.historyPage(scope, childID: nil, after: nil, limit: 20)
+        let originalRowIDs = page.messages.map { $0.reference.messageID.uuidString }
+        XCTAssertEqual(originalRowIDs.count, 2)
         let file = directory.appendingPathComponent("attachment.txt")
         workspace.viewed?.controller.draft = "Continue with the next part"
         workspace.viewed?.controller.draftFiles = [file]
@@ -509,7 +624,7 @@ private actor HandoffRuntime: AgentRuntime {
         let imported = await workspace.importRemoteSession(remoteSession, projectID: projectID, agentID: acp, canRestore: true, canDelete: false)
         let id = try XCTUnwrap(imported)
         let preview = try await workspace.prepareHandoff(for: id)
-        XCTAssertEqual(preview.coverage, .available)
+        XCTAssertEqual(preview.coverage, .partial)
         XCTAssertTrue(preview.context.contains("Original response"))
         let switched = try await workspace.commitHandoff(preview, to: "acp:alternate", selection: nil, modelName: nil, context: "", for: id)
         XCTAssertTrue(switched)
@@ -599,7 +714,7 @@ private actor HandoffRuntime: AgentRuntime {
         XCTAssertTrue(text.contains("/tmp/example.txt"))
     }
 
-    func testEmptyACPReplayKeepsPartialHistoryThroughHandoffAndRestart() async throws {
+    func testLocalHistoryRemainsAvailableWithoutReplayThroughHandoffAndRestart() async throws {
         for replay in [nil, [HistoryItem]()] {
             let directory = try makeDirectory()
             defer { try? FileManager.default.removeItem(at: directory) }
@@ -616,7 +731,7 @@ private actor HandoffRuntime: AgentRuntime {
             let reopened = makeWorkspace(try SwiftDataWorkspaceStore(url: storeURL)) { _, _, _ in emptyReplay }
             await reopened.start()
             let preview = try await reopened.prepareHandoff(for: id)
-            XCTAssertEqual(preview.coverage, .partial)
+            XCTAssertEqual(preview.coverage, .available)
             XCTAssertTrue(preview.excerpts.contains { $0.text == "Cached request" })
             let switched = try await reopened.commitHandoff(preview, to: "acp:alternate", selection: nil, modelName: nil, context: "", for: id)
             XCTAssertTrue(switched)
@@ -624,7 +739,7 @@ private actor HandoffRuntime: AgentRuntime {
 
             let restored = makeWorkspace(try SwiftDataWorkspaceStore(url: storeURL)) { _, _, _ in emptyReplay }
             await restored.start()
-            XCTAssertEqual(restored.selected?.handoff?.coverage, .partial)
+            XCTAssertEqual(restored.selected?.handoff?.coverage, .available)
             XCTAssertTrue(restored.viewed?.frozenTranscript.contains { $0.editableText == "Cached request" } == true)
         }
     }
@@ -744,6 +859,9 @@ private actor HandoffRuntime: AgentRuntime {
                 XCTAssertTrue(closed)
             }
             XCTAssertNil(workspace.selected?.runtimeSessionID)
+            workspace.beginShutdown()
+            let closedBeforeRestart = await workspace.disconnectAll()
+            XCTAssertTrue(closedBeforeRestart)
             let draftSaved = await workspace.flush()
             XCTAssertTrue(draftSaved)
 
@@ -754,6 +872,8 @@ private actor HandoffRuntime: AgentRuntime {
                 return fresh
             }
             await reopened.start()
+            XCTAssertTrue(reopened.initialized, "cleanup=\(cleanupConfirmed), storage=\(reopened.storageError ?? "ok")")
+            XCTAssertEqual(reopened.state.selectedSessionID, id)
             XCTAssertEqual(reopened.viewed?.controller.draft, prompt.text)
             XCTAssertNil(reopened.selected?.runtimeSessionID)
             XCTAssertFalse(reopened.selected?.cachedHistoryItems?.contains { $0.text == prompt.text } == true)

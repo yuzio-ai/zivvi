@@ -9,6 +9,10 @@
 - `Features/` 的项目模块依赖限于 `AgentRuntimeCore` 和 `OrchestrationCore`，不得直接引用 `ACPRuntimeAdapter` 或 ACP 原始协议类型、解析后端会话文件或持有 SwiftData 模型。
 - 本地化目录 `Localizable.xcstrings` 分布在 `Zivvi`、`OrchestrationCore`、`ACPRuntimeAdapter` 和 `AgentRuntimeCore`，新增或删改用户可见文案时同步维护所属 target 的词条并清理过期键。变更第三方图标或服务商标识时同步更新 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
+## 正式发布前的兼容性
+
+开发版本以当前数据契约为准。可替换本地 Schema 和内部接口，清理被替代的实现与夹具，无需为旧开发数据编写迁移。重置前列明具体路径和数据影响，经确认后仅处理指定的 Zivvi 数据。外部协议兼容、用户数据所有权和故障恢复要求持续适用。正式发布时按发布策略另行制定迁移规则。
+
 ## 按任务加载项目知识
 
 - 涉及产品定位、人机协作、工作数据归属或跨 Agent 接续时，查阅[产品规范](PRODUCT.md)。

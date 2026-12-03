@@ -234,6 +234,9 @@ private struct ToolRowLabel: View {
             LightningIconView(.stopCircle, size: 13)
                 .accessibilityHidden(false)
                 .accessibilityLabel("已中断")
+        case .uncertain:
+            LightningIconView(.exclamationmarkCircleFill, size: 13)
+                .accessibilityLabel("状态未确认")
         case .completed:
             Color.clear.frame(width: 1, height: 1)
         }
@@ -702,7 +705,7 @@ private struct ToolOutputSection: View {
                     .accessibilityIdentifier("tool-output-preview")
             }
             if tool.truncated { ToolOutputTruncationNotice() }
-            if (presentation.hasMore || tool.truncated), let onShowOutput, !tool.output.isEmpty {
+            if (presentation.hasMore || tool.truncated), let onShowOutput {
                 Button {
                     onShowOutput(.init(item: item))
                 } label: {
@@ -722,9 +725,16 @@ private struct ToolOutputSection: View {
 
 @MainActor struct ToolOutputSelection: Identifiable {
     let id = UUID()
+    typealias Loader = @MainActor () async throws -> RuntimeTool.ReceivedOutput?
     var source: ToolResultSource
-    var output: String { source.current?.tool?.output ?? "" }
-    var truncated: Bool { source.current?.tool?.truncated == true }
+    var loadSavedOutput: Loader?
+    var childTool: (@MainActor () -> RuntimeTool?)?
+    var currentTool: RuntimeTool? {
+        if let childTool { return childTool() }
+        return source.current?.tool
+    }
+    var output: String { currentTool?.output ?? "" }
+    var truncated: Bool { currentTool?.truncated == true }
 
     init(item: TranscriptItem) {
         source = ToolResultSource(item: item)
@@ -735,20 +745,30 @@ struct ToolOutputPanel: View {
     let selection: ToolOutputSelection
     @Environment(\.dismiss) private var dismiss
     @State private var wrapsLines = true
+    @State private var loaded: RuntimeTool.ReceivedOutput?
+    @State private var readFailed = false
+
+    private var saved: RuntimeTool.ReceivedOutput? { selection.currentTool == nil ? nil : loaded }
+    private var output: String { saved?.text ?? selection.output }
+    private var truncated: Bool { saved?.truncated ?? selection.truncated }
 
     var body: some View {
         VStack(alignment: .leading, spacing: ZivviSpacing.dialogSectionGap) {
             VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
                 header
-                if selection.truncated { ToolOutputTruncationNotice() }
+                if saved?.truncated == true {
+                    Text("运行时提供的输出不完整。").foregroundStyle(ZivviTheme.warningText).zivviFont(.caption)
+                } else if readFailed && selection.currentTool != nil {
+                    Text("无法读取已保存的工具输出。").foregroundStyle(ZivviTheme.warningText).zivviFont(.caption)
+                } else if truncated { ToolOutputTruncationNotice() }
             }
-            if selection.output.isEmpty {
+            if output.isEmpty {
                 Text("无输出")
                     .zivviFont(.callout)
                     .foregroundStyle(ZivviTheme.secondaryText)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ToolOutputTextView(text: selection.output, wrapsLines: wrapsLines)
+                ToolOutputTextView(text: output, wrapsLines: wrapsLines)
                     .clipShape(.rect(cornerRadius: 8))
                     .flatSurface(ZivviTheme.mutedSurface)
             }
@@ -757,11 +777,24 @@ struct ToolOutputPanel: View {
         .frame(minWidth: 360, idealWidth: 680, minHeight: 260, idealHeight: 440)
         .background(ZivviTheme.pageBackground)
         .presentationBackground(ZivviTheme.pageBackground)
+        .task(id: selection.currentTool?.state) {
+            loaded = nil
+            readFailed = false
+            guard let load = selection.loadSavedOutput, selection.currentTool != nil else { return }
+            do {
+                let result = try await load()
+                guard !Task.isCancelled, selection.currentTool != nil else { return }
+                loaded = result
+                readFailed = result == nil
+            } catch {
+                if !Task.isCancelled { readFailed = true }
+            }
+        }
     }
 
     private var header: some View {
         HStack(spacing: 8) {
-            Text(selection.truncated ? "已保留的工具输出" : "工具输出")
+            Text(truncated ? "已保留的工具输出" : "工具输出")
                 .zivviFont(.headline)
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)
@@ -771,9 +804,9 @@ struct ToolOutputPanel: View {
                 .accessibilityValue(wrapsLines ? Text("已开启") : Text("已关闭"))
                 .accessibilityAddTraits(wrapsLines ? .isSelected : [])
                 .accessibilityIdentifier("tool-output-wrap-lines")
-                .disabled(selection.output.isEmpty)
-            if !selection.output.isEmpty {
-                ToolTextCopyButton(text: selection.output, kind: .output).labelStyle(.iconOnly)
+                .disabled(output.isEmpty)
+            if !output.isEmpty {
+                ToolTextCopyButton(text: output, kind: .output).labelStyle(.iconOnly)
             }
             Button { dismiss() } label: {
                 IconButtonLabel(systemName: "xmark")

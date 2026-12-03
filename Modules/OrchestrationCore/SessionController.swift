@@ -194,6 +194,9 @@ public struct TranscriptToolSummary: Equatable {
     public var audio: RuntimeAudioContent?
     fileprivate var replayAttachmentProof: (files: [URL], imageFiles: [URL])?
     public let expiredInteraction: RuntimeInteraction?
+    @ObservationIgnored fileprivate var historyTurn: TurnRecord?
+    @ObservationIgnored var historyReference: HistoryMessageReference?
+    @ObservationIgnored var sourceMessageID: Data?
     let submission: UserPrompt?
     public var submissionID: UUID? { submission?.id ?? recordedSubmissionID }
     @ObservationIgnored fileprivate var observedQueueLane: SendMode?
@@ -280,6 +283,19 @@ public struct TranscriptToolSummary: Equatable {
     public func dismissLiveNotice(_ id: UUID) {
         liveNotices.removeAll { $0.id == id }
     }
+    @ObservationIgnored private var runningToolReceipts: [String: RuntimeTool] = [:]
+    @ObservationIgnored private var savedChildren: [UUID: (HistoryChild, [HistoryMessage])] = [:]
+    @ObservationIgnored private var savedChildOrder: [UUID] = []
+    @ObservationIgnored private var childIDs: [ScopedChild: UUID] = [:]
+    @ObservationIgnored private var rootChildLinks: [String: [String]] = [:]
+    @ObservationIgnored private var liveHistoryBinding: HistoryBinding?
+    @ObservationIgnored private var liveChildren: [Data: RuntimeSubagent] = [:]
+    @ObservationIgnored private var liveChildRows: [Data: ChildTimeline] = [:]
+    @ObservationIgnored private var childTimelines: [UUID: ChildTimeline] = [:]
+    private var showingCanonicalHistory = false
+    private(set) var needsCanonicalReplayRefresh = false
+    @ObservationIgnored private var canonicalPrefixCount = 0
+    @ObservationIgnored private var liveHistoryKeys = Set<String>()
     public private(set) var showingCachedHistory = false
     private var toolFailureTurnID: UUID?
     private var dismissedToolFailureIDs: Set<String> = []
@@ -338,6 +354,10 @@ public struct TranscriptToolSummary: Equatable {
         }
     }
     public var mode: SendMode = .steer { didSet { onControlChanged?() } }
+    @ObservationIgnored private var dirtyHistoryRows: [String: TranscriptItem] = [:]
+    @ObservationIgnored private var dirtyHistoryOrder: [String] = []
+    @ObservationIgnored private var historyCheckpoint: Task<Void, Never>?
+    @ObservationIgnored var onHistoryChange: (@MainActor (HistoryChildSource?, [HistoryWrite], [RecordedTurnRecord], Bool, Bool) -> Void)?
     @ObservationIgnored public var onControlChanged: (@MainActor () -> Void)?
     @ObservationIgnored var onSessionInfoUpdated: (@MainActor (RuntimeSessionInfoUpdate) -> Void)?
     @ObservationIgnored private var pendingSessionInfo: RuntimeSessionInfoUpdate?
@@ -409,22 +429,26 @@ public struct TranscriptToolSummary: Equatable {
         historyOnly: Bool = false, composerControlsOnly: Bool = false
     ) async {
         guard canConnect else { return }
+        flushHistoryChanges()
         replayAttachmentRecovery?.cancel()
         awaitingStopSettlement = nil
         receivedHistoryReplay = false
+        liveHistoryKeys.removeAll(keepingCapacity: true)
+        needsCanonicalReplayRefresh = false
         let wasShowingCached = showingCachedHistory
         let cachedSegments = history.isEmpty ? Self.replaySegments(from: transcript) : []
-        let keepCachedWhileConnecting = wasShowingCached && history.isEmpty && !transcript.isEmpty
+        let keepCachedWhileConnecting = (wasShowingCached || showingCanonicalHistory) && history.isEmpty && !transcript.isEmpty
         regularPending = true; connection = .connecting; failure = nil; notice = nil; showingCachedHistory = false; cachedHistoryNotice = nil
         instance = nil
         if let runtime {
             do { try await runtime.close(force: await runtime.sharedConnectionImpact() == nil) }
             catch {
-                if keepCachedWhileConnecting { showingCachedHistory = !transcript.isEmpty }
+                if keepCachedWhileConnecting { showingCachedHistory = wasShowingCached }
                 failure = .init(.supervision, String(localized: "上一执行实例的清理未确认，不能建立新连接。", bundle: #bundle)); connection = .blocked; regularPending = false; return
             }
         }
         consumer?.cancel()
+        runningToolReceipts.removeAll()
         runtime = newRuntime; instance = newRuntime.instanceID
         isPreparingACPComposerControls = composerControlsOnly
         preparedComposerSubmissionID = nil
@@ -442,7 +466,7 @@ public struct TranscriptToolSummary: Equatable {
         sendingSubmission = nil; awaitingUserStarts = []
         activeTurnHadFailure = false; activeTurnHasVisibleOutput = false
         toolFailureTurnID = nil; dismissedToolFailureIDs.removeAll()
-        interactions = []; extensionStatus = [:]; plan = []; identifiedPlans = []; subagents = []; liveNotices = []; usage = nil; usageStale = true; usageLoading = false; usageGeneration = UUID()
+        interactions = []; extensionStatus = [:]; plan = []; identifiedPlans = []; resetLiveChildren(); liveNotices = []; usage = nil; usageStale = true; usageLoading = false; usageGeneration = UUID()
         availableCommands = []
         seedHistory(history, turns: turns, recordedTurns: recordedTurns, recordedMessages: recordedMessages)
         consumer = Task { [weak self] in
@@ -459,7 +483,7 @@ public struct TranscriptToolSummary: Equatable {
             self.failure = .init(.connection, String(localized: "运行时事件流意外结束，进程清理尚未确认。", bundle: #bundle))
             self.invalidateSubagentActivity()
             self.availableCommands = []
-            self.connection = .blocked; self.phase = .uncertain; self.finishRound(status: .uncertain, confirmedEndTime: false); self.interruptUnfinished()
+            self.connection = .blocked; self.phase = .uncertain; self.finishRound(status: .uncertain, confirmedEndTime: false); self.interruptUnfinished(as: .uncertain)
             self.onControlChanged?()
         }
         do {
@@ -479,7 +503,7 @@ public struct TranscriptToolSummary: Equatable {
             discardPreparedComposerControls()
             pendingSessionInfo = nil
             if keepCachedWhileConnecting && !receivedHistoryReplay {
-                showingCachedHistory = !transcript.isEmpty
+                showingCachedHistory = wasShowingCached
             }
             pendingReplayMetadata = nil
             pendingReplayRecordedTurns = []
@@ -527,6 +551,7 @@ public struct TranscriptToolSummary: Equatable {
         }
         let item = TranscriptItem(id: "user:\(prompt.id)", kind: .user, text: text, delivery: .pending, sentAt: clock.now(), submission: prompt, originalText: prompt.text, attachedFiles: prompt.files)
         append(item)
+        captureRow(item)
         sendingSubmission = item
         if phase == .idle && activeTurn == nil && queue.isEmpty {
             startingSubmission = item
@@ -570,6 +595,7 @@ public struct TranscriptToolSummary: Equatable {
         if startingSubmission === item { startingSubmission = nil }
         if sendingSubmission === item { sendingSubmission = nil }
         if instance == origin { regularPending = false }
+        if instance == origin { captureRow(item) }
         if !waitsForAcceptance { await resolveSubmission?(prompt.id, item.delivery) }
         onControlChanged?()
     }
@@ -640,6 +666,7 @@ public struct TranscriptToolSummary: Equatable {
                 awaitingStopSettlement = nil
                 discardPreparedComposerControls()
                 finishRound(status: .uncertain, confirmedEndTime: false)
+                interruptUnfinished(as: .uncertain)
                 regularPending = false; onControlChanged?(); return false
             }
         }
@@ -647,13 +674,14 @@ public struct TranscriptToolSummary: Equatable {
         invalidateSubagentActivity()
         markPendingHandoffUnknown()
         connection = .disconnected; phase = .idle; queue = .init(); queueIsKnown = true
-        consumer?.cancel(); self.runtime = nil; instance = nil
+        consumer?.cancel(); self.runtime = nil
         discardPreparedComposerControls()
         awaitingStopSettlement = nil
         latestExpiredApproval = nil
         interactions = []; usageTask?.cancel(); usageGeneration = UUID(); usageStale = true
         finishRound(status: .uncertain, confirmedEndTime: false)
         interruptUnfinished()
+        instance = nil
         regularPending = false; onControlChanged?(); return true
     }
 
@@ -695,6 +723,7 @@ public struct TranscriptToolSummary: Equatable {
         dismissedToolFailureIDs.removeAll()
         showingCachedHistory = false
         cachedHistoryNotice = nil
+        showingCanonicalHistory = false
         self.usage = usage; usageStale = false
     }
 
@@ -724,6 +753,7 @@ public struct TranscriptToolSummary: Equatable {
                                   submissions: [SubmissionRecord] = [],
                                   notice: String? = nil) {
         guard connection == .disconnected else { return }
+        showingCanonicalHistory = false
         let rows = historyRows(items.map(\.asHistoryItem))
         let currentDeliveries = Dictionary(submissions.map { ($0.id, $0.delivery) }, uniquingKeysWith: { _, latest in latest })
         var cachedEndTimes: [UUID: Set<Date>] = [:]
@@ -886,7 +916,7 @@ public struct TranscriptToolSummary: Equatable {
             } else {
                 assignedTurn = nil
             }
-            let row = TranscriptItem(id: item.id, kind: kind, text: item.text, tool: item.tool,
+            let row = TranscriptItem(id: item.id, kind: kind, text: item.text, tool: item.tool?.displayProjection,
                                      turn: assignedTurn, images: item.images ?? [])
             row.timelineSegmentID = timelineSegmentID
             row.audio = item.audio
@@ -952,7 +982,11 @@ public struct TranscriptToolSummary: Equatable {
         guard connection == .connected, let runtime else {
             throw RuntimeFailure(.connection, String(localized: "会话尚未连接。", bundle: #bundle))
         }
-        try await runtime.stopSubagent(childID)
+        guard let child = subagents.first(where: { $0.id == Data(childID.utf8) }), child.canCancel else {
+            throw RuntimeFailure(.setup, String(localized: "会话尚未连接。", bundle: #bundle))
+        }
+        guard let source = liveChildSourceID(child) else { throw CancellationError() }
+        try await runtime.stopSubagent(source)
     }
 
     public func setBooleanOption(_ id: String, value: Bool) async throws {
@@ -983,6 +1017,7 @@ public struct TranscriptToolSummary: Equatable {
     }
 
     private func invalidateSubagentActivity() {
+        for key in Array(liveChildren.keys) { Self.clearSubagentActivity(&liveChildren[key]!) }
         for index in subagents.indices {
             Self.clearSubagentActivity(&subagents[index])
         }
@@ -1061,10 +1096,16 @@ public struct TranscriptToolSummary: Equatable {
         rowsByID[item.id] = item
         transcript.append(item)
     }
-    private func interruptUnfinished() {
+    private func interruptUnfinished(as state: ToolState = .interrupted) {
         for item in transcript {
             item.streaming = false
-            if item.tool?.state == .running { item.tool?.state = .interrupted }
+            if item.tool?.state == .running {
+                item.tool?.state = state
+                if var receipt = runningToolReceipts.removeValue(forKey: item.id) {
+                    receipt.state = state
+                    captureRow(item, receivedTool: receipt, partial: state == .uncertain)
+                }
+            }
         }
     }
 
@@ -1085,6 +1126,7 @@ public struct TranscriptToolSummary: Equatable {
             item.delivery = .rejected
             recoveredDrafts.append(.init(id: id, text: prompt.text, mode: prompt.mode, files: prompt.files))
         }
+        captureRow(item)
         let delivery = item.delivery
         Task { [weak self, weak item] in
             guard let self, let item, rowsByID[item.id] === item, item.delivery == delivery else { return }
@@ -1116,6 +1158,7 @@ public struct TranscriptToolSummary: Equatable {
                 let start = transcriptTurnStarts[last]
                 if start.precedingItemID == user.id || (!activeTurnHasVisibleOutput && transcript.last === user) {
                     activeTurnUser = user
+                    user.historyTurn = turn
                     turn.anchorUserTimestampMs = user.messageTimestampMs
                     attachModelChange(turn, to: user)
                     if start.precedingItemID != user.id {
@@ -1132,6 +1175,8 @@ public struct TranscriptToolSummary: Equatable {
         turn.anchorUserTimestampMs = user?.messageTimestampMs
         turn.modelSubmissionID = user?.submissionID
         activeTurn = turn
+        user?.historyTurn = turn
+        onHistoryChange?(nil, [], [turn.historyRecord], false, false)
         activeTurnUser = user
         activeTurnHadFailure = false
         activeTurnHasVisibleOutput = false
@@ -1208,6 +1253,7 @@ public struct TranscriptToolSummary: Equatable {
         for item in consumed { item.delivery = .accepted }
         awaitingUserStarts.append(contentsOf: consumed)
         startDequeuedFollowUp(consumed)
+        for item in consumed { captureRow(item) }
 
         let earlier = counts(previous)
         var added = current
@@ -1271,6 +1317,7 @@ public struct TranscriptToolSummary: Equatable {
         guard sender.messageTimestampMs == nil, let promptID = sender.submission?.id else { return }
         sender.messageTimestampMs = timestamp
         if activeTurnUser === sender { activeTurn?.anchorUserTimestampMs = timestamp }
+        captureRow(sender)
         onUserMessageTimestamp?(promptID, timestamp)
     }
 
@@ -1336,6 +1383,7 @@ public struct TranscriptToolSummary: Equatable {
         return drafts.enumerated().map { index, draft in
             guard let row = matchedRows[index] else { return draft }
             row.delivery = .recovered
+            captureRow(row)
             if let prompt = row.submission {
                 return .init(id: prompt.id, text: prompt.text, mode: draft.mode, files: prompt.files)
             }
@@ -1345,6 +1393,7 @@ public struct TranscriptToolSummary: Equatable {
 
     private func finishRound(status: TurnStatus, confirmedEndTime: Bool) {
         guard let turn = activeTurn else { return }
+        flushHistoryChanges()
         turn.status = status
         turn.liveStage = .running
         turn.thoughtText = ""
@@ -1366,6 +1415,7 @@ public struct TranscriptToolSummary: Equatable {
         activeTurnUser = nil
         activeTurnHadFailure = false
         activeTurnHasVisibleOutput = false
+        onHistoryChange?(nil, [], [turn.historyRecord], false, false)
         onTurnFinished?(turn)
     }
     /// Public for deterministic contract tests; every event carries its origin.
@@ -1411,6 +1461,12 @@ public struct TranscriptToolSummary: Equatable {
         guard envelope.instanceID == instance,
               !isPreparingACPComposerControls || acceptsComposerDiscoveryEvent(envelope.event, background: background)
         else { return }
+        if !dirtyHistoryOrder.isEmpty {
+            switch envelope.event {
+            case .textDelta, .batch, .backgroundOutput: break
+            default: flushHistoryChanges()
+            }
+        }
         switch envelope.event {
         case .promptAcceptance(let id, let acceptance):
             resolveRuntimeAcceptance(id, as: acceptance)
@@ -1437,6 +1493,8 @@ public struct TranscriptToolSummary: Equatable {
             startRound()
         case .userMessageTimestamp(let ts, let text):
             recordUserStart(timestamp: ts, text: text)
+        case .assistantMessageIdentity(let id, let sourceID):
+            rowsByID["assistant:\(id)"]?.sourceMessageID = sourceID
         case .assistantStarted(let id):
             if !background {
                 awaitingUserStarts.removeAll()
@@ -1523,8 +1581,11 @@ public struct TranscriptToolSummary: Equatable {
                 activeTurnHasVisibleOutput = true
             }
             let key = "tool:\(tool.id)"
-            if let row = rowsByID[key] { if row.tool != tool { row.tool = tool } }
-            else { append(.init(id: key, kind: .tool, tool: tool, turn: background ? nil : foregroundOutputTurn)) }
+            if onHistoryChange != nil { runningToolReceipts[key] = tool.state == .running ? tool : nil }
+            rootChildLinks[key] = tool.sessionReferences
+            let preview = toolForLiveChildLinks(tool.displayProjection)
+            if let row = rowsByID[key] { if row.tool != preview { row.tool = preview } }
+            else { append(.init(id: key, kind: .tool, tool: preview, turn: background ? nil : foregroundOutputTurn)) }
         case .thought(let text):
             guard !background else { return }
             if let text, !text.isEmpty {
@@ -1590,18 +1651,38 @@ public struct TranscriptToolSummary: Equatable {
                 append(row)
             }
         case .subagentUpdated(var update):
+            if let onHistoryChange {
+                let changed = update.historyChanges ?? update.history
+                let writes = changed.map { historyWrite($0, replay: update.historyIsReplay) }
+                let child = HistoryChildSource(id: update.sessionID, parentID: update.parentID,
+                                               title: update.title, state: update.state, stopReason: update.stopReason)
+                if !update.precedingReplayChanges.isEmpty {
+                    let replay = update.precedingReplayChanges.map { historyWrite($0, replay: true) }
+                    onHistoryChange(child, replay, [], true, true)
+                }
+                onHistoryChange(child, writes, [], update.historyIsReplay, update.historyIsReplay)
+            }
+            if !update.historyIsReplay {
+                for item in update.historyChanges ?? update.history {
+                    let key = historyWrite(item, replay: false).sourceID
+                    liveChildRows[update.id, default: .init()].put(item.displayProjection, for: key)
+                    if let local = liveHistoryBinding.flatMap({ localChild(update.sessionID, in: $0) }) {
+                        applyLiveChildRow(item, key: key, to: local)
+                    }
+                }
+            }
+            update.discardCapturePayloads()
             if connection == .closing || connection == .disconnected || connection == .blocked {
                 Self.clearSubagentActivity(&update)
             }
-            if let index = subagents.firstIndex(where: { $0.id == update.id }) {
-                subagents[index] = update
-            } else {
-                subagents.append(update)
-            }
+            liveChildren[update.id] = update
+            projectChildUpdate(update)
         case .subagentsDiscarded:
-            subagents.removeAll()
+            liveChildren.removeAll()
+            liveChildRows.removeAll()
+            rebuildChildren()
         case .subagentElicitationCompleted(let id):
-            let name = subagents.first { $0.id == Data(id.utf8) }?.title ?? id
+            let name = liveSubagentTitle(id) ?? id
             notice = String(localized: "子会话「\(name)」已完成外部交互。")
         case .liveNotice(let update):
             liveNotices.append(update)
@@ -1615,7 +1696,7 @@ public struct TranscriptToolSummary: Equatable {
                 phase = .uncertain
                 awaitingUserStarts.removeAll()
                 finishRound(status: .uncertain, confirmedEndTime: false)
-                interruptUnfinished()
+                interruptUnfinished(as: .uncertain)
             }
         case .disconnected(let confirmed):
             discardPreparedComposerControls()
@@ -1628,7 +1709,7 @@ public struct TranscriptToolSummary: Equatable {
             connection = confirmed ? .disconnected : .blocked
             phase = .uncertain; queueIsKnown = false; interactions = []; usageStale = true; usageGeneration = UUID(); usageLoading = false
             finishRound(status: .uncertain, confirmedEndTime: false)
-            interruptUnfinished()
+            interruptUnfinished(as: confirmed ? .interrupted : .uncertain)
         case .interaction(let request):
             guard request.instanceID == instance, !interactions.contains(where: { $0.id == request.id }) else { return }
             if request.subagentID != nil {
@@ -1664,7 +1745,7 @@ public struct TranscriptToolSummary: Equatable {
                                                  permissionOptions: request.permissionOptions,
                                                  permissionContext: request.permissionContext)
                 if let childID = request.subagentID {
-                    let label = subagents.first { $0.id == Data(childID.utf8) }?.title ?? childID
+                    let label = liveSubagentTitle(childID) ?? childID
                     liveNotices.append(.init(severity: "warning", title: label, detail: Self.expiredInteractionNotice))
                     if liveNotices.count > 12 { liveNotices.removeFirst() }
                     interactions.removeAll { $0.id == id }
@@ -1704,6 +1785,19 @@ public struct TranscriptToolSummary: Equatable {
             // Replay from session/load replaces any offline display cache without triggering live turn notifications.
             guard !receivedHistoryReplay, activeTurn == nil, !items.isEmpty else { return }
             receivedHistoryReplay = true
+            if let onHistoryChange {
+                let writes = items.map { historyWrite($0, replay: true, unlinkedUser: $0.kind == .user) }
+                onHistoryChange(nil, writes, [], true, true)
+            }
+            if showingCanonicalHistory, onHistoryChange != nil {
+                // Keep the durable prefix. The host will append only records admitted by the store's merge.
+                needsCanonicalReplayRefresh = true
+                pendingReplayMetadata = nil
+                pendingReplayRecordedTurns = []
+                pendingReplayRecordedMessages = []
+                onControlChanged?()
+                return
+            }
             let rows = historyRows(items)
             let cachedSegments = pendingReplayMetadata ?? []
             let recordedMessages = pendingReplayRecordedMessages
@@ -1730,6 +1824,22 @@ public struct TranscriptToolSummary: Equatable {
                 usage = updated
                 usageStale = phase != .idle
                 usageNotice = nil
+            }
+        }
+        if onHistoryChange != nil {
+            switch envelope.event {
+            case .textDelta(let id, _, _):
+                if let row = rowsByID["assistant:\(id)"] { checkpointStreamingRow(row) }
+            case .assistantCompleted(let id, _), .assistantImage(let id, _),
+                 .assistantAudio(let id, _), .assistantResource(let id, _):
+                if let row = rowsByID["assistant:\(id)"] { captureRow(row) }
+            case .tool(let tool):
+                if let row = rowsByID["tool:\(tool.id)"] { captureRow(row, receivedTool: tool) }
+            case .sessionMessage(let update):
+                if let row = rowsByID[update.id] { captureRow(row) }
+            case .contextCompaction(let update):
+                if let row = rowsByID[update.id] { captureRow(row) }
+            default: break
             }
         }
         switch envelope.event {
@@ -2279,8 +2389,315 @@ public struct TranscriptToolSummary: Equatable {
         }
     }
 
-    static func restoreFrozenOutcomes(from records: [RecordedTurnRecord], onto rows: [TranscriptItem]) {
-        applyRecordedMetadata(recordedTurns: records, recordedMessages: [],
-                              handoffAndModelMessagesOnly: true, onto: rows)
+}
+
+extension TurnRecord {
+    var historyRecord: RecordedTurnRecord {
+        var record = RecordedTurnRecord(id: id, anchorAssistantTimestampMs: anchorAssistantTimestampMs,
+                                        endAssistantTimestampMs: endAssistantTimestampMs, anchorToolCallID: anchorToolCallID,
+                                        anchorUserTimestampMs: anchorUserTimestampMs, startedAt: startedAt,
+                                        endedAt: endedAt, durationSeconds: durationSeconds, status: status, fileChanges: fileChanges)
+        record.model = model
+        record.modelChange = modelChange
+        record.modelSubmissionID = modelSubmissionID
+        return record
+    }
+}
+
+extension SessionController {
+    /// Retain the mutable row during a burst. Submission, close and history-read barriers can drain synchronously.
+    func flushHistoryChanges() {
+        historyCheckpoint?.cancel()
+        historyCheckpoint = nil
+        for key in dirtyHistoryOrder {
+            if let row = dirtyHistoryRows[key] { captureRow(row) }
+        }
+        dirtyHistoryRows.removeAll(keepingCapacity: true)
+        dirtyHistoryOrder.removeAll(keepingCapacity: true)
+    }
+
+    private func checkpointStreamingRow(_ row: TranscriptItem) {
+        if dirtyHistoryRows.updateValue(row, forKey: row.id) == nil { dirtyHistoryOrder.append(row.id) }
+        guard historyCheckpoint == nil else { return }
+        historyCheckpoint = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            self?.flushHistoryChanges()
+        }
+    }
+
+    /// Only called for rows accepted by the current live connection. User files originate in the submission envelope.
+    private func captureRow(_ row: TranscriptItem, receivedTool: RuntimeTool? = nil, partial: Bool = false) {
+        guard let onHistoryChange, row.expiredInteraction == nil else { return }
+        let kind: HistoryItemKind = switch row.kind {
+        case .user: .user
+        case .assistant: .assistant
+        case .tool: .tool
+        case .notice: .notice
+        }
+        var item = HistoryItem(id: row.id, kind: kind, text: row.editableText, tool: receivedTool ?? row.tool, sentAt: row.sentAt,
+                               messageTimestampMs: row.messageTimestampMs, images: row.images.isEmpty ? nil : row.images.map(\.data),
+                               compaction: row.compaction, sessionMessage: row.sessionMessage, audio: row.audio,
+                               omittedImageCount: row.omittedImageCount, resources: row.resources)
+        item.sourceMessageID = row.sourceMessageID
+        let write = historyWrite(item, replay: false, submission: row.submission, delivery: row.delivery,
+                                 turn: row.turn ?? row.historyTurn)
+        if showingCanonicalHistory && (!receivedHistoryReplay || needsCanonicalReplayRefresh) { liveHistoryKeys.insert(write.sourceID) }
+        onHistoryChange(nil, [write], [], false, partial)
+    }
+
+    private func historyWrite(_ item: HistoryItem, replay: Bool, unlinkedUser: Bool = false, submission: UserPrompt? = nil,
+                              delivery: DeliveryState? = nil, turn: TurnRecord? = nil) -> HistoryWrite {
+        let key: String
+        var ambiguous = unlinkedUser
+        if let submission {
+            key = "submission:" + submission.id.uuidString
+        } else if let tool = item.tool {
+            key = HistoryWrite.toolSourceID(tool.id)
+        } else if let update = item.sessionMessage {
+            key = "exchange:" + Data(update.id.utf8).base64EncodedString()
+        } else if let update = item.compaction {
+            key = "compaction:" + Data(update.id.utf8).base64EncodedString()
+        } else if let remote = item.sourceMessageID {
+            key = "message:" + item.kind.rawValue + ":" + remote.base64EncodedString()
+        } else {
+            ambiguous = replay
+            key = "observation:" + (instance?.uuidString ?? "") + ":" + Data(item.id.utf8).base64EncodedString()
+        }
+        return .init(sourceID: key, item: item, turn: turn?.historyRecord, files: submission?.files ?? [],
+                     submissionID: submission?.id, delivery: item.kind == .user ? delivery : nil, anonymousReplay: ambiguous, observationID: instance)
+    }
+
+    func applyCanonicalReplay(_ messages: [HistoryMessage], partial: Bool) {
+        guard needsCanonicalReplayRefresh, showingCanonicalHistory else { return }
+        needsCanonicalReplayRefresh = false
+        let committed = messages.filter { message in
+            let origin = HistoryBinding(message.reference.segment, message.runtimeID, message.remoteSessionID)
+            return origin != liveHistoryBinding || !liveHistoryKeys.contains(message.sourceID)
+        }
+        liveHistoryKeys.removeAll()
+        let snapshot = SessionHistorySnapshot(messages: committed, coverage: partial ? .partial : .available)
+        let rows = snapshot.timeline().items
+        for (row, message) in zip(rows, committed) { row.tool = canonicalTool(row.tool, for: message) }
+        let end = min(canonicalPrefixCount, transcript.count)
+        for row in transcript[..<end] { rowsByID[row.id] = nil }
+        for row in rows { rowsByID[row.id] = row }
+        transcript.replaceSubrange(..<end, with: rows)
+        canonicalPrefixCount = rows.count
+        if partial { notice = String(localized: "仅显示已保存的部分历史。", bundle: #bundle) }
+    }
+
+    /// A child can stream while a saved page is displayed. Re-index only on a page change.
+    private struct ChildTimeline {
+        var items: [HistoryItem] = []
+        var indices: [String: Int] = [:]
+        var references: [String: HistoryMessageReference] = [:]
+
+        mutating func put(_ item: HistoryItem, for key: String) {
+            if let index = indices[key] { items[index] = item }
+            else {
+                indices[key] = items.count
+                items.append(item)
+            }
+        }
+    }
+
+    func committedChildReference(_ item: HistoryItem, in child: RuntimeSubagent) -> HistoryMessageReference? {
+        guard let local = UUID(uuidString: child.sessionID) else { return nil }
+        return childTimelines[local]?.references[item.id]
+    }
+
+    func liveChildSourceID(_ child: RuntimeSubagent) -> String? {
+        if let id = UUID(uuidString: child.sessionID), let (source, _) = savedChildren[id] {
+            let binding = HistoryBinding(source.segment, source.runtimeID, source.remoteSessionID)
+            return binding == liveHistoryBinding && liveChildren[Data(source.source.id.utf8)] != nil ? source.source.id : nil
+        }
+        if liveHistoryBinding != nil, !savedChildren.isEmpty {
+            guard child.sessionID.hasPrefix("live:"), let bytes = Data(base64Encoded: String(child.sessionID.dropFirst(5))) else { return nil }
+            return liveChildren[bytes]?.sessionID
+        }
+        return liveChildren[child.id]?.sessionID
+    }
+
+    public func liveSubagentTitle(_ remoteID: String) -> String? {
+        liveChildren[Data(remoteID.utf8)]?.title
+    }
+
+    private struct HistoryBinding: Hashable {
+        let segment: HistorySegment
+        let runtime: Data
+        let root: Data?
+
+        init(_ segment: HistorySegment, _ runtime: String, _ root: String?) {
+            self.segment = segment
+            self.runtime = Data(runtime.utf8)
+            self.root = root.map { Data($0.utf8) }
+        }
+    }
+
+    private struct ScopedChild: Hashable {
+        let binding: HistoryBinding
+        let remoteID: Data
+    }
+
+    private func localChild(_ remoteID: String, in binding: HistoryBinding) -> UUID? {
+        childIDs[ScopedChild(binding: binding, remoteID: Data(remoteID.utf8))]
+    }
+
+    func canonicalTool(_ tool: RuntimeTool?, for message: HistoryMessage) -> RuntimeTool? {
+        guard var tool, let references = tool.sessionReferences else { return tool }
+        let binding = HistoryBinding(message.reference.segment, message.runtimeID, message.remoteSessionID)
+        tool.sessionReferences = references.compactMap { localChild($0, in: binding)?.uuidString }
+        return tool
+    }
+
+    private func liveDisplayID(_ remoteID: String, in binding: HistoryBinding) -> String {
+        if let saved = localChild(remoteID, in: binding) { return saved.uuidString }
+        // An opaque remote ID may itself be any existing local UUID.
+        return savedChildren.isEmpty ? remoteID : "live:" + Data(remoteID.utf8).base64EncodedString()
+    }
+
+    private func toolForLiveChildLinks(_ tool: RuntimeTool) -> RuntimeTool {
+        guard let liveHistoryBinding, let references = tool.sessionReferences else { return tool }
+        var value = tool
+        value.sessionReferences = references.map { liveDisplayID($0, in: liveHistoryBinding) }
+        return value
+    }
+
+    func bindCanonicalChildren(segment: HistorySegment, runtimeID: String, remoteID: String) {
+        let binding = HistoryBinding(segment, runtimeID, remoteID)
+        guard binding != liveHistoryBinding else { return }
+        liveHistoryBinding = binding
+        rebuildChildren()
+    }
+
+    func setCanonicalChildren(_ children: [(HistoryChild, [HistoryMessage])]) {
+        savedChildren = Dictionary(uniqueKeysWithValues: children.map { ($0.0.id, $0) })
+        savedChildOrder = children.map { $0.0.id }
+        childIDs = Dictionary(uniqueKeysWithValues: children.map { child, _ in
+            (ScopedChild(binding: HistoryBinding(child.segment, child.runtimeID, child.remoteSessionID),
+                         remoteID: Data(child.source.id.utf8)), child.id)
+        })
+        rebuildChildren()
+    }
+
+    private func resetLiveChildren() {
+        liveHistoryBinding = nil
+        rootChildLinks.removeAll()
+        liveChildren.removeAll()
+        liveChildRows.removeAll()
+        rebuildChildren()
+    }
+
+    private func rebuildChildren() {
+        if let binding = liveHistoryBinding {
+            for (key, references) in rootChildLinks {
+                rowsByID[key]?.tool?.sessionReferences = references.map { liveDisplayID($0, in: binding) }
+            }
+        }
+        childTimelines.removeAll(keepingCapacity: true)
+        subagents = savedChildOrder.compactMap { id in
+            guard let (child, messages) = savedChildren[id] else { return nil }
+            let binding = HistoryBinding(child.segment, child.runtimeID, child.remoteSessionID)
+            let live = binding == liveHistoryBinding ? liveChildren[Data(child.source.id.utf8)] : nil
+            var timeline = ChildTimeline()
+            for message in messages {
+                var item = message.displayItem
+                item.tool = canonicalTool(item.tool, for: message)
+                timeline.put(item, for: message.sourceID)
+                timeline.references[item.id] = message.reference
+            }
+            childTimelines[id] = timeline
+            if let live, let changes = liveChildRows[live.id] {
+                // Reapply in first-observed order after paging or refreshing committed history.
+                for (key, index) in changes.indices.sorted(by: { $0.value < $1.value }) {
+                    applyLiveChildRow(changes.items[index], key: key, to: id)
+                }
+            }
+            return projectChild(child, live: live)
+        }
+        for live in liveChildren.values where liveHistoryBinding.flatMap({ localChild(live.sessionID, in: $0) }) == nil {
+            projectChildUpdate(live)
+        }
+    }
+
+    private func projectChildUpdate(_ live: RuntimeSubagent) {
+        // Until the handshake names the actual endpoint, keep the saved tree read-only.
+        guard liveHistoryBinding != nil || savedChildren.isEmpty else { return }
+        let local = liveHistoryBinding.flatMap { localChild(live.sessionID, in: $0) }
+        let value: RuntimeSubagent
+        if let local, let (child, _) = savedChildren[local] {
+            value = projectChild(child, live: live)
+        } else if let binding = liveHistoryBinding, !savedChildren.isEmpty {
+            let parent = Data(live.parentID.utf8) == binding.root ? binding.segment.sessionID.uuidString : liveDisplayID(live.parentID, in: binding)
+            let items = live.history.map { item in
+                guard let tool = item.tool, tool.sessionReferences != nil else { return item }
+                var copy = item
+                copy.tool = toolForLiveChildLinks(tool)
+                return copy
+            }
+            value = live.projected(sessionID: liveDisplayID(live.sessionID, in: binding), parentID: parent, history: items)
+        } else {
+            value = live
+        }
+        if let index = subagents.firstIndex(where: { $0.id == value.id }) {
+            subagents[index] = value
+        } else { subagents.append(value) }
+    }
+
+    private func applyLiveChildRow(_ incoming: HistoryItem, key: String, to local: UUID) {
+        var item = incoming.displayProjection
+        if let index = childTimelines[local]?.indices[key], let saved = savedChildren[local]?.1, index < saved.count {
+            var merged = saved[index]
+            _ = merged.extendObservedContent(from: incoming)
+            item = merged.displayItem
+            item.tool = merged.item.tool?.displayProjection
+        }
+        item.tool = item.tool.map(toolForLiveChildLinks)
+        childTimelines[local]?.put(item, for: key)
+    }
+
+    private func projectChild(_ child: HistoryChild, live: RuntimeSubagent?) -> RuntimeSubagent {
+        let binding = HistoryBinding(child.segment, child.runtimeID, child.remoteSessionID)
+        let parent = localChild(child.source.parentID, in: binding)?.uuidString ?? child.segment.sessionID.uuidString
+        let items = childTimelines[child.id]?.items ?? []
+        if let live {
+            return live.projected(sessionID: child.id.uuidString, parentID: parent, history: items)
+        }
+        return RuntimeSubagent(sessionID: child.id.uuidString, parentID: parent, title: child.source.title,
+                               detail: nil, state: child.source.state == "idle" ? "idle" : nil,
+                               stopReason: child.source.stopReason, error: nil, canCancel: false,
+                               history: items, legacyPlan: [], plans: [], booleanOptions: [], selectOptions: [],
+                               usage: nil, workingDirectory: nil)
+    }
+
+    func showCanonicalHistory(_ messages: [HistoryMessage], children: [(HistoryChild, [HistoryMessage])], partial: Bool) {
+        guard connection == .disconnected else { return }
+        resetLiveChildren()
+        setCanonicalChildren(children)
+        let snapshot = SessionHistorySnapshot(messages: messages, coverage: partial ? .partial : .available)
+        let restored = snapshot.timeline()
+        transcript = restored.items
+        for (item, message) in zip(transcript, messages) {
+            item.tool = canonicalTool(item.tool, for: message)
+        }
+        transcriptTurnStarts = []
+        rowsByID = Dictionary(uniqueKeysWithValues: transcript.map { ($0.id, $0) })
+        needsCanonicalReplayRefresh = false
+        canonicalPrefixCount = transcript.count
+        showingCanonicalHistory = !messages.isEmpty || !children.isEmpty
+        showingCachedHistory = false
+        cachedHistoryNotice = nil
+        notice = partial ? String(localized: "仅显示已保存的部分历史。", bundle: #bundle) : nil
+        usage = nil
+        usageStale = true
+    }
+}
+
+private extension RuntimeSubagent {
+    func projected(sessionID: String, parentID: String, history: [HistoryItem]) -> Self {
+        .init(sessionID: sessionID, parentID: parentID, title: title, detail: detail, state: state,
+              stopReason: stopReason, error: error, canCancel: canCancel, history: history,
+              legacyPlan: legacyPlan, plans: plans, booleanOptions: booleanOptions, selectOptions: selectOptions,
+              usage: usage, workingDirectory: workingDirectory, reportedCost: reportedCost, thought: thought)
     }
 }

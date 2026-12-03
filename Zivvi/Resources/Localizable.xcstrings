@@ -4,6 +4,26 @@
     "" : {
 
     },
+    "读取更早记录" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Load earlier records"
+          }
+        }
+      }
+    },
+    "还有更早的本地历史" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Earlier local history is available"
+          }
+        }
+      }
+    },
     "，" : {
       "comment" : "Separator between transcript status phrases read by VoiceOver",
       "localizations" : {
@@ -607,6 +627,16 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "%lld 项状态未确认" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld unconfirmed"
           }
         }
       }
@@ -11732,6 +11762,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Output"
+          }
+        }
+      }
+    },
+    "运行时提供的输出不完整。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The runtime supplied only part of the output."
+          }
+        }
+      }
+    },
+    "无法读取已保存的工具输出。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The saved tool output could not be read."
           }
         }
       }

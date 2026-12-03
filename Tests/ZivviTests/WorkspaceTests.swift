@@ -1125,7 +1125,11 @@ private final class WorkspaceTestRuntime: AgentRuntime, @unchecked Sendable {
         var session = SessionReference(projectID: project.id, runtimeID: RuntimeAgentProfile.antigravityRuntimeID); session.draft = "未发送"; session.recovered = [.init(text: "清出的内容", mode: .followUp)]
         snapshot.projects = [project]; snapshot.sessions = [session]; snapshot.selectedSessionID = session.id; snapshot.revision = 5
         let first = try SwiftDataWorkspaceStore(url: url); try await first.save(snapshot)
-        var stale = snapshot; stale.revision = 4; stale.sessions[0].draft = "stale"; try await first.save(stale)
+        var stale = snapshot; stale.revision = 4; stale.sessions[0].draft = "stale"
+        do {
+            try await first.save(stale)
+            XCTFail("A superseded revision cannot be acknowledged as committed")
+        } catch { }
         let second = try SwiftDataWorkspaceStore(url: url), restored = try await second.load()
         XCTAssertEqual(restored.sessions[0], session); XCTAssertEqual(restored.selectedSessionID, session.id)
         XCTAssertEqual(restored.projects[0].id, project.id)
@@ -1290,7 +1294,7 @@ private final class WorkspaceTestRuntime: AgentRuntime, @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: support) }
 
         let url = AppSettings.workspaceStoreURL(stateDirectory: nil, applicationSupport: support)
-        XCTAssertEqual(url, support.appendingPathComponent("Zivvi/Workspace/workspace.store"))
+        XCTAssertEqual(url, support.appendingPathComponent("Zivvi/Workspace-v2/workspace.store"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
         let store = try SwiftDataWorkspaceStore(url: url)
         let snapshot = try await store.load()
@@ -1303,8 +1307,8 @@ private final class WorkspaceTestRuntime: AgentRuntime, @unchecked Sendable {
     func testDefaultWorkspaceIgnoresLegacyStoreAndReopensZivviData() async throws {
         let support = try directory()
         defer { try? FileManager.default.removeItem(at: support) }
-        let legacyURL = support.appendingPathComponent("Pikachu/Workspace/workspace.store")
-        let currentURL = support.appendingPathComponent("Zivvi/Workspace/workspace.store")
+        let legacyURL = support.appendingPathComponent("Zivvi/Workspace/workspace.store")
+        let currentURL = support.appendingPathComponent("Zivvi/Workspace-v2/workspace.store")
         let legacyStore = try SwiftDataWorkspaceStore(url: legacyURL)
         let legacyProject = ProjectRecord(path: support.appendingPathComponent("legacy-project").path)
         var legacySession = SessionReference(projectID: legacyProject.id, runtimeID: RuntimeAgentProfile.antigravityRuntimeID)
@@ -1358,7 +1362,7 @@ private final class WorkspaceTestRuntime: AgentRuntime, @unchecked Sendable {
         let settings = AppSettings(defaults: preferences, arguments: ["Zivvi", "--state-dir", isolated.path],
                                    applicationSupport: support)
 
-        XCTAssertEqual(settings.stateURL, isolated.appendingPathComponent("workspace.store"))
+        XCTAssertEqual(settings.stateURL, isolated.appendingPathComponent("Workspace-v2/workspace.store"))
         XCTAssertEqual(settings.pastedImagesDirectory, isolated.appendingPathComponent("Pasted Images", isDirectory: true))
         let store = try SwiftDataWorkspaceStore(url: settings.stateURL)
         let snapshot = try await store.load()

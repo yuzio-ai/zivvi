@@ -45,9 +45,14 @@ public struct RemoteHistoryDeletionTarget: Equatable, Sendable {
     public private(set) var frozenRows: [TranscriptDisplayRow] = []
     public internal(set) var activeHandoffMarker: TranscriptItem?
     public private(set) var isSubmittingHandoff = false
+    public internal(set) var earlierHistoryAvailable = false
+    @ObservationIgnored var historyWindow: WorkspaceHistoryWindow?
     @ObservationIgnored var frozenSegmentIDs: [UUID] = []
     @ObservationIgnored var handoffPreviewToken: UUID?
     @ObservationIgnored var readGeneration = UUID()
+    @ObservationIgnored var replayRevision: UUID?
+    @ObservationIgnored var replayRead: Task<Bool, Never>?
+    @ObservationIgnored var verifiedHistoryInstance: UUID?
     init(id: UUID, clock: any RuntimeClock = SystemRuntimeClock()) {
         self.id = id
         self.controller = SessionController(clock: clock)
@@ -132,6 +137,9 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         agentConnectionStatuses[agentID] = status
     }
     @ObservationIgnored private let store: any WorkspaceStore
+    public let history: (any HistoryReader)?
+    @ObservationIgnored private let historyWriter: WorkspaceHistoryWriter?
+
     @ObservationIgnored private let clock: any RuntimeClock
     @ObservationIgnored private let runtimeFactory: @MainActor (ProjectRecord, SessionReference, WorkspaceRuntimeLaunch) -> any AgentRuntime
     @ObservationIgnored private let inspectRuntimeModels: @MainActor (String, RuntimeModel?) async throws -> RuntimeConfigurationOptions
@@ -212,19 +220,19 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         self.store = store; self.clock = clock; self.runtimeFactory = runtimeFactory
         self.inspectRuntimeModels = inspectRuntimeModels; self.validateWorktree = validateWorktree
         self.verifyHandoffCleanup = verifyHandoffCleanup
+        history = store as? any CanonicalHistoryStore
+        historyWriter = (store as? any CanonicalHistoryStore).map(WorkspaceHistoryWriter.init)
+        historyWriter?.onFailure = { [weak self] in self?.reportSaveFailure() }
     }
     public func start() async {
         guard !initialized else { return }
         do {
             let original = try await store.load()
             state = original
-            state.sessions.removeAll { $0.runtimeID == "pi" }
-            state.runtimeEnvironments?.removeValue(forKey: "pi")
-            state.modelPreferencesByRuntime?.removeValue(forKey: "pi")
             if state.preferences.defaultRuntimeID != state.preferences.resolvedDefaultRuntimeID {
                 state.preferences.defaultRuntimeID = nil
             }
-            guard state.version == 1, Set(state.projects.map(\.id)).count == state.projects.count,
+            guard state.version == WorkspaceSnapshot.currentVersion, Set(state.projects.map(\.id)).count == state.projects.count,
                   Set(state.sessions.map(\.id)).count == state.sessions.count,
                   state.sessions.allSatisfy({ s in state.projects.contains { $0.id == s.projectID } }) else { throw RuntimeFailure(.setup, String(localized: "本地索引不一致。", bundle: #bundle)) }
             let runtimeKeys = state.sessions.flatMap { session in
@@ -244,10 +252,8 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             guard Set(frozenIDs).count == frozenIDs.count else {
                 throw RuntimeFailure(.setup, String(localized: "本地索引不一致。", bundle: #bundle))
             }
-            state.migrateLegacyACPThinking()
             for i in state.sessions.indices {
                 initializeSidebarMetadata(at: i)
-                state.sessions[i].file = nil
                 reconcileHandoffCleanup(at: i)
                 if state.sessions[i].automaticTitleSubmissionID != nil
                     || state.sessions[i].submissions.contains(where: { $0.delivery != .rejected })
@@ -268,7 +274,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             state.revision += 1
             do { try await store.save(state) }
             catch { state = original; throw error }
-            try? await store.pruneSessionHistory(retaining: Set(frozenIDs))
+            try await store.collectUnreferencedHistoryAssets()
             storageError = nil
             initialized = true
             if let id = state.selectedSessionID { await select(id) }
@@ -366,7 +372,6 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         }
         if let reason = projectDeletionBlockReason(for: id) { return .init(message: reason, warning: true) }
         let sessionIDs = Set(state.sessions.lazy.filter { $0.projectID == id }.map(\.id))
-        let segmentIDs = Set(state.sessions.lazy.filter { sessionIDs.contains($0.id) }.flatMap { ($0.frozenSegments ?? []).map(\.id) })
         savingProject = true
         deletingProjectID = id
         deletingSessionIDs.formUnion(sessionIDs)
@@ -389,7 +394,6 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         }
         if let viewed, sessionIDs.contains(viewed.id) { clearViewedSession(viewed.id) }
         for sessionID in sessionIDs { removeSessionPresentation(sessionID) }
-        try? await store.removeSessionHistory(segmentIDs: segmentIDs)
         return nil
     }
     @discardableResult public func createSession(in projectID: UUID) async -> UUID? {
@@ -522,6 +526,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             throw RuntimeFailure(.connection, String(localized: "无法断开 ACP 会话。", bundle: #bundle))
         }
         guard remoteHistoryDeletionTarget(for: id) == target else { throw unavailable }
+        try await flushHistory()
         try await delete(target.remoteID)
         guard remoteHistoryDeletionTarget(for: id) == target,
               let index = state.sessions.firstIndex(where: { $0.id == id }) else { throw unavailable }
@@ -768,12 +773,14 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         recheckHandoffCleanup(id)
         guard let previous = state.sessions.first(where: { $0.id == id }) else { return }
         let view = presentation(id)
-        await loadFrozenHistory(previous, into: view)
         guard let reference = state.sessions.first(where: { $0.id == id }),
-              reference.segmentID == previous.segmentID else { return }
-        if view.controller.connection != .disconnected { return }
+              reference.segmentID == previous.segmentID, view.controller.connection == .disconnected else { return }
         view.loadError = nil
         view.executionIssue = isHandoffCleanupPending(for: id) ? Self.handoffCleanupIssue : Self.acpResumeIssue(for: reference)
+        if let history {
+            await readLocalHistory(reference, view: view, reader: history, earlier: false)
+            return
+        }
         let cached = reference.cachedHistoryItems ?? []
         if !cached.isEmpty {
             let notice = view.executionIssue == nil
@@ -790,6 +797,59 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             view.controller.showCachedHistory([])
         }
     }
+    public func readEarlierHistory(_ id: UUID) async {
+        guard let history, let reference = state.sessions.first(where: { $0.id == id }),
+              let view = viewed, view.id == id, view.earlierHistoryAvailable,
+              view.controller.connection == .disconnected, !view.loading else { return }
+        await readLocalHistory(reference, view: view, reader: history, earlier: true)
+    }
+
+    private func readLocalHistory(_ reference: SessionReference, view: SessionPresentation, reader: any HistoryReader,
+                                  earlier: Bool) async {
+        let generation = UUID()
+        view.readGeneration = generation
+        view.loading = true
+        defer { if view.readGeneration == generation { view.loading = false } }
+        do { try await flushHistory() } catch { reportSaveFailure() }
+        do {
+            let window: WorkspaceHistoryWindow
+            if earlier, var existing = view.historyWindow {
+                try await existing.loadEarlier(from: reader)
+                window = existing
+            } else {
+                window = try await WorkspaceHistoryWindow(reference: reference, reader: reader)
+            }
+            guard view.readGeneration == generation, view.controller.connection == .disconnected,
+                  state.sessions.contains(where: { $0.id == reference.id && $0.segmentID == reference.segmentID }) else { return }
+            let children = window.streams.compactMap { stream in stream.child.map { ($0, stream.messages) } }
+            let root = window.streams.first { $0.segment.segmentID == reference.segmentID && $0.child == nil }
+            view.controller.showCanonicalHistory(root?.messages ?? [], children: children, partial: window.streams.contains(where: \.partial))
+            var frozenItems: [TranscriptItem] = []
+            var frozenRows: [TranscriptDisplayRow] = []
+            let segments = reference.frozenSegments ?? []
+            for stream in window.streams where stream.child == nil && stream.segment.segmentID != reference.segmentID {
+                let segmentID = stream.segment.segmentID
+                let marker = segments.first { $0.id == segmentID }?.incomingHandoff.flatMap { $0.delivered ? Self.handoffMarker($0) : nil }
+                let snapshot = SessionHistorySnapshot(messages: stream.messages, coverage: stream.partial ? .partial : .available)
+                let timeline = snapshot.timeline(frozenSegmentID: segmentID)
+                for (row, message) in zip(timeline.items, stream.messages) {
+                    row.tool = view.controller.canonicalTool(row.tool, for: message)
+                }
+                if let marker { frozenItems.append(marker) }
+                frozenItems.append(contentsOf: timeline.items)
+                frozenRows.append(contentsOf: TranscriptDisplayRow.placingHandoff(marker, in: timeline.rows))
+            }
+            view.setFrozenTranscript(frozenItems, rows: frozenRows, segmentIDs: segments.map(\.id))
+            view.historyWindow = window
+            view.earlierHistoryAvailable = window.streams.contains(where: \.hasMore)
+            view.loadError = nil
+        } catch {
+            if view.readGeneration == generation {
+                view.loadError = String(localized: "无法读取这一段已保存的会话历史。", bundle: #bundle)
+            }
+        }
+    }
+
     public func refreshWorkspaceHistory() async {
         if let id = state.selectedSessionID { await refreshHistory(id) }
     }
@@ -1059,6 +1119,29 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         executionLaunches[id] = launch
         view.controller.reconnectingACPHistory = current.isACPRuntime && current.runtimeSessionID != nil
         let runtime = runtimeFactory(currentProject, current, launch)
+        let scope = HistorySegment(sessionID: id, segmentID: current.segmentID)
+        let binding = historyWriter.map { WorkspaceHistoryWriter.Binding(segment: scope, runtimeID: current.runtimeID, writer: $0) }
+        view.verifiedHistoryInstance = nil
+        view.replayRead?.cancel()
+        view.replayRead = nil
+        view.replayRevision = nil
+        if let binding {
+            view.controller.onHistoryChange = { [weak self, weak view] child, messages, turns, replay, partial in
+                var change = WorkspaceHistoryWriter.Change(child: child, messages: messages, turns: turns,
+                                                          replay: replay, partial: partial)
+                for index in change.messages.indices where !change.messages[index].files.isEmpty {
+                    change.messages[index].projectDirectory = URL(fileURLWithPath: currentProject.path)
+                    change.messages[index].worktreeDirectory = URL(fileURLWithPath: launch.canonicalDirectory)
+                }
+                binding.observe(change)
+                if replay, let self, let view {
+                    view.replayRevision = UUID()
+                    if view.verifiedHistoryInstance != nil, view.replayRead == nil {
+                        Task { _ = await self.applyCommittedReplay(view, scope: scope) }
+                    }
+                }
+            }
+        }
         await view.controller.connect(
             runtime,
             recordedTurns: current.recordedTurns ?? [],
@@ -1067,15 +1150,23 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             composerControlsOnly: purpose == .composerControls
         )
         guard view.controller.connection == .connected else {
+            view.controller.onHistoryChange = nil
             view.executionError = view.controller.failure?.detail ?? String(localized: "连接失败。", bundle: #bundle)
             return false
         }
         if let expected = current.runtimeSessionID, !sameRemoteSessionID(view.controller.session?.id, expected) {
+            view.controller.onHistoryChange = nil
             view.executionError = String(localized: "执行会话标识与历史绑定不一致，没有发送任务。", bundle: #bundle)
             _ = await closeExecution(id, force: await view.controller.sharedConnectionImpact() == nil)
             return false
         }
+        if let remoteID = view.controller.session?.id {
+            binding?.bind(to: remoteID)
+            view.verifiedHistoryInstance = runtime.instanceID
+            view.controller.bindCanonicalChildren(segment: scope, runtimeID: current.runtimeID, remoteID: remoteID)
+        }
         await view.controller.reconcileLoadedSessionHistory()
+        guard await applyCommittedReplay(view, scope: scope) else { return false }
         switch purpose {
         case .history: return true
         case .composerControls: return await persistExecution(id)
@@ -1083,6 +1174,41 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             guard await applyInitialExecutionConfiguration(current, to: view) else { return false }
             return await persistExecution(id)
         }
+    }
+
+    private func applyCommittedReplay(_ view: SessionPresentation, scope: HistorySegment) async -> Bool {
+        let controller = view.controller
+        guard view.replayRevision != nil, let reader = history,
+              let instance = view.verifiedHistoryInstance, controller.runtimeInstanceID == instance else { return true }
+        if let read = view.replayRead { return await read.value }
+        let read = Task { @MainActor in
+            defer { if view.verifiedHistoryInstance == instance { view.replayRead = nil } }
+            while let revision = view.replayRevision {
+                do { try await flushHistory() } catch { reportSaveFailure(); return false }
+                guard let reference = state.sessions.first(where: { $0.id == scope.sessionID && $0.segmentID == scope.segmentID })
+                else { return false }
+                do {
+                    let window = try await WorkspaceHistoryWindow(reference: reference, reader: reader, retaining: view.historyWindow)
+                    guard !Task.isCancelled, view.verifiedHistoryInstance == instance, controller.runtimeInstanceID == instance,
+                          state.sessions.contains(where: { $0.id == scope.sessionID && $0.segmentID == scope.segmentID })
+                    else { return false }
+                    // A new replay may have arrived while these pages were being read.
+                    guard view.replayRevision == revision else { continue }
+                    view.historyWindow = window
+                    view.earlierHistoryAvailable = window.streams.contains(where: \.hasMore)
+                    controller.setCanonicalChildren(window.streams.compactMap { stream in stream.child.map { ($0, stream.messages) } })
+                    let root = window.streams.first { $0.segment == scope && $0.child == nil }
+                    controller.applyCanonicalReplay(root?.messages ?? [], partial: window.streams.contains(where: \.partial))
+                    view.replayRevision = nil
+                } catch {
+                    view.loadError = String(localized: "无法读取这一段已保存的会话历史。", bundle: #bundle)
+                    return false
+                }
+            }
+            return true
+        }
+        view.replayRead = read
+        return await read.value
     }
 
     private func applyInitialExecutionConfiguration(_ current: SessionReference, to view: SessionPresentation,
@@ -1291,9 +1417,12 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             return !isHandoffCleanupPending(for: id)
         }
         guard await controller.disconnect(force: force) else { return false }
+        controller.onHistoryChange = nil
+        presentations[id]?.verifiedHistoryInstance = nil
         activeExecutionIDs.remove(id)
         executionLaunches.removeValue(forKey: id)
         retiringExecutions.remove(id)
+        do { try await flushHistory() } catch { reportSaveFailure(); return false }
         return true
     }
 
@@ -1463,7 +1592,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         defer { endOperation(id) }
         if let pending = reference.handoff, !pending.delivered {
             if let draft = pending.draft {
-                let history = try? await store.loadSessionHistory(segmentID: pending.source)
+                let history = try? await savedHistory(sessionID: id, segmentID: pending.source)
                 guard !Task.isCancelled else { throw CancellationError() }
                 view.handoffPreviewToken = token
                 return SessionHandoffPreview(sourceAgent: pending.sourceAgent, directory: directory,
@@ -1471,7 +1600,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                                              excerpts: history?.handoffExcerpts ?? [], source: reference.segmentID,
                                              history: nil, token: token)
             }
-            let snapshot = try await store.loadSessionHistory(segmentID: pending.source)
+            let snapshot = try await savedHistory(sessionID: id, segmentID: pending.source)
             let fileHistory = await handoffFileHistory(in: reference, including: nil)
             guard !Task.isCancelled else { throw CancellationError() }
             let preview = snapshot.preview(source: reference.segmentID, agent: pending.sourceAgent, directory: directory,
@@ -1481,17 +1610,14 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         }
 
         let controller = view.controller
-        let reloading = reference.isACPRuntime && controller.connection == .disconnected && reference.resumableSession == true &&
+        try await flushHistory()
+        let local = try await history?.historyTail(.init(sessionID: id, segmentID: reference.segmentID),
+                                                   childID: nil, before: nil, limit: 1)
+        let reloading = local?.messages.isEmpty != false && reference.isACPRuntime && controller.connection == .disconnected && reference.resumableSession == true &&
             reference.runtimeSessionID != nil && reference.remoteHistoryDeleted != true && isRuntimeAvailable(reference.runtimeID)
         if reloading { _ = await openExecution(id, purpose: .history) }
-        var snapshot: SessionHistorySnapshot
-        do {
-            if controller.connection == .disconnected && controller.transcript.isEmpty { await refreshHistory(id) }
-            let partial = controller.showingCachedHistory ||
-                (controller.reconnectingACPHistory && !controller.receivedHistoryReplay)
-            snapshot = .init(transcript: controller.transcript, turnStarts: controller.transcriptTurnStarts,
-                             coverage: controller.transcript.isEmpty ? .unavailable : (partial ? .partial : .available))
-        }
+        try await flushHistory()
+        var snapshot = try await savedHistory(sessionID: id, segmentID: reference.segmentID)
         if reloading, controller.connection != .disconnected {
             guard controller.connection == .connected, isIdle(controller), await closeExecution(id) else {
                 throw RuntimeFailure(.connection, controller.failure?.detail ?? String(localized: "请先确认此会话的运行时已清理。", bundle: #bundle))
@@ -1506,11 +1632,30 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                                 directory: directory, token: token, retainingHistory: true, fileHistory: fileHistory)
     }
 
+    private func savedHistory(sessionID: UUID, segmentID: UUID) async throws -> SessionHistorySnapshot {
+        guard let history else { throw CocoaError(.featureUnsupported) }
+        let scope = HistorySegment(sessionID: sessionID, segmentID: segmentID)
+        let page = try await history.historyTail(scope, childID: nil, before: nil, limit: 120)
+        let coverage: SessionHistoryCoverage = page.messages.isEmpty ? .unavailable :
+            (page.partial || page.hasMore ? .partial : .available)
+        var snapshot = SessionHistorySnapshot(messages: page.messages, coverage: coverage)
+        var records: [RecordedTurnRecord] = []
+        var cursor: Int64?
+        while true {
+            let turns = try await history.historyTurns(scope, childID: nil, after: cursor, limit: 128)
+            guard let last = turns.last else { break }
+            records.append(contentsOf: turns.map(\.record))
+            cursor = last.ordinal
+        }
+        snapshot.fileChangeRecords = records
+        return snapshot
+    }
+
     private func handoffFileHistory(in reference: SessionReference,
                                     including active: SessionHistorySnapshot?) async -> [SessionHandoffFileHistory] {
         var segments: [SessionHandoffFileHistory] = []
         for segment in reference.frozenSegments ?? [] {
-            let history = try? await store.loadSessionHistory(segmentID: segment.id)
+            let history = try? await savedHistory(sessionID: reference.id, segmentID: segment.id)
             segments.append(.init(id: segment.id, coverage: history?.coverage ?? .unavailable,
                                   turns: history?.fileRecords ?? []))
         }
@@ -1551,14 +1696,27 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         }
         var segments = source.frozenSegments ?? []
         let sourceID: UUID
-        if let history = preview.history {
+        if preview.history != nil {
             sourceID = source.segmentID
-            try await store.saveSessionHistory(history, segmentID: sourceID)
             segments.append(.init(id: sourceID, runtimeID: source.runtimeID, runtimeSessionID: source.runtimeSessionID,
-                                  file: source.file, modelName: source.modelName, selection: source.selection,
+                                  modelName: source.modelName, selection: source.selection,
                                   modeID: source.runtimeModeID, coverage: preview.coverage, incomingHandoff: source.handoff))
         } else if let previous = source.handoff, !previous.delivered {
             sourceID = previous.source
+            // A rejected first submission or observed child can belong to a target
+            // which was never handed execution. Retargeting must keep its references.
+            try await flushHistory()
+            if let reader = history {
+                let scope = source.activeHistorySegment
+                let root = try await reader.historyTail(scope, childID: nil, before: nil, limit: 1)
+                let children = try await reader.historyChildren(scope)
+                let turns = try await reader.historyTurns(scope, childID: nil, after: nil, limit: 1)
+                if !root.messages.isEmpty || !children.isEmpty || !turns.isEmpty {
+                    segments.append(.init(id: source.segmentID, runtimeID: source.runtimeID, runtimeSessionID: source.runtimeSessionID,
+                                          modelName: source.modelName, selection: source.selection,
+                                          modeID: source.runtimeModeID, coverage: .partial, incomingHandoff: nil))
+                }
+            }
         } else {
             throw RuntimeFailure(.setup, String(localized: "会话或目标已变化，请重新预览交接。", bundle: #bundle))
         }
@@ -1592,8 +1750,10 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         view.executionError = nil
         view.executionIssue = nil
         view.activeHandoffMarker = nil
+        view.historyWindow = nil
+        view.earlierHistoryAvailable = false
         view.controller.resetForHandoff(to: handoff.id)
-        if let updated = state.sessions.first(where: { $0.id == id }) { await loadFrozenHistory(updated, into: view) }
+        await refreshHistory(id)
         return true
     }
 
@@ -1609,37 +1769,6 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             snapshot.sessions[index].handoff?.draft = draft
             snapshot.sessions[index].handoff?.sentTextContext = draft?.textContext
         }
-    }
-
-    private func loadFrozenHistory(_ reference: SessionReference, into view: SessionPresentation) async {
-        let segments = reference.frozenSegments ?? []
-        let ids = segments.map(\.id)
-        guard ids != view.frozenSegmentIDs else { return }
-        let prefixCount = view.frozenSegmentIDs.count
-        let canAppend = ids.starts(with: view.frozenSegmentIDs)
-        var items = canAppend ? view.frozenTranscript : []
-        var rows = canAppend ? view.frozenRows : []
-        for segment in segments.dropFirst(canAppend ? prefixCount : 0) {
-            let marker = segment.incomingHandoff.flatMap { $0.delivered ? Self.handoffMarker($0) : nil }
-            do {
-                let history = try await store.loadSessionHistory(segmentID: segment.id)
-                let timeline = history.timeline(frozenSegmentID: segment.id)
-                if let marker { items.append(marker) }
-                items.append(contentsOf: timeline.items)
-                rows.append(contentsOf: TranscriptDisplayRow.placingHandoff(marker, in: timeline.rows))
-            } catch {
-                if let marker {
-                    items.append(marker)
-                    rows.append(.item(marker))
-                }
-                let notice = TranscriptItem(id: "missing-segment:\(segment.id)", kind: .notice,
-                                            text: String(localized: "无法读取这一段已保存的会话历史。", bundle: #bundle))
-                items.append(notice)
-                rows.append(.item(notice))
-            }
-        }
-        guard state.sessions.first(where: { $0.id == reference.id })?.frozenSegments?.map(\.id) == ids else { return }
-        view.setFrozenTranscript(items, rows: rows, segmentIDs: ids)
     }
 
     private static func handoffMarker(_ handoff: SessionHandoff) -> TranscriptItem {
@@ -2033,6 +2162,8 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             if snapshotWaiters.isEmpty { savingSnapshot = false }
             else { snapshotWaiters.removeFirst().resume() }
         }
+        do { try await flushHistory() }
+        catch { reportSaveFailure(); return false }
         guard validate() else { return false }
         autosave?.cancel()
         autosave = nil
@@ -2053,9 +2184,59 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             storageError = nil
             return true
         } catch {
-            storageError = String(localized: "本地保存失败，已阻止新任务。会话状态和草稿仍在内存中，请修复存储后重试保存。", bundle: #bundle)
+            reportSaveFailure()
             return false
         }
+    }
+    public func toolLocation(for item: TranscriptItem, in sessionID: UUID) -> HistoryToolLocation? {
+        guard let view = presentations[sessionID], let tool = item.tool,
+              view.controller.transcript.contains(where: { $0 === item }) || view.frozenTranscript.contains(where: { $0 === item }) else { return nil }
+        if let ref = item.historyReference, ref.segment.sessionID == sessionID, ref.childID == nil { return .message(ref) }
+        return liveToolLocation(toolID: tool.id, childID: nil, in: view)
+    }
+
+    public func childToolLocation(for item: HistoryItem, child: RuntimeSubagent, in sessionID: UUID) -> HistoryToolLocation? {
+        guard let view = presentations[sessionID], let tool = item.tool else { return nil }
+        if let reference = view.controller.committedChildReference(item, in: child) {
+            guard reference.segment.sessionID == sessionID else { return nil }
+            return .message(reference)
+        }
+        guard let remoteChildID = view.controller.liveChildSourceID(child) else { return nil }
+        return liveToolLocation(toolID: tool.id, childID: remoteChildID, in: view)
+    }
+
+    private func liveToolLocation(toolID: String, childID: String?, in view: SessionPresentation) -> HistoryToolLocation? {
+        guard let instance = view.verifiedHistoryInstance, view.controller.runtimeInstanceID == instance,
+              let remote = view.controller.session?.id, let session = state.sessions.first(where: { $0.id == view.id })
+        else { return nil }
+        return .runtime(.init(segment: session.activeHistorySegment, runtimeID: session.runtimeID,
+                              remoteSessionID: remote, childID: childID, toolID: toolID))
+    }
+
+    public func savedToolOutput(at location: HistoryToolLocation) async throws -> RuntimeTool.ReceivedOutput? {
+        guard let history else { return nil }
+        switch location {
+        case .message(let reference):
+            return try await history.historyMessage(reference)?.item.tool?.historicalOutput
+        case .runtime(let source):
+            do { try await flushHistory() }
+            catch {
+                reportSaveFailure()
+                if let committed = try await history.historyTool(source)?.item.tool?.historicalOutput { return committed }
+                throw error
+            }
+            return try await history.historyTool(source)?.item.tool?.historicalOutput
+        }
+    }
+
+    private func flushHistory() async throws {
+        guard let historyWriter else { return }
+        for id in executionIDs { presentations[id]?.controller.flushHistoryChanges() }
+        try await historyWriter.flush()
+    }
+
+    private func reportSaveFailure() {
+        storageError = String(localized: "本地保存失败，已阻止新任务。会话状态和草稿仍在内存中，请修复存储后重试保存。", bundle: #bundle)
     }
     private func scheduleSave() {
         guard initialized else { return }
@@ -2071,7 +2252,11 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         let candidates = state.sessions.sorted { $0.lastViewed > $1.lastViewed }.map(\.id)
         let keep = Set(candidates.prefix(4)).union([id]).union(activeExecutionIDs).union(sessionOperations)
         for (key, presentation) in presentations where !keep.contains(key) && presentation.controller.connection == .disconnected && !presentation.controller.commandPending {
-            presentation.controller.showHistory([])
+            presentation.readGeneration = UUID()
+            presentation.loading = false
+            presentation.historyWindow = nil
+            presentation.earlierHistoryAvailable = false
+            presentation.controller.showCanonicalHistory([], children: [], partial: false)
             presentation.setFrozenTranscript([], rows: [], segmentIDs: [])
         }
     }
@@ -2234,7 +2419,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                 default: break
                 }
             }
-            if delivery == .rejected, self.state.sessions[i].file == nil, self.state.sessions[i].recordedMessages?.isEmpty != false,
+            if delivery == .rejected, self.state.sessions[i].recordedMessages?.isEmpty != false,
                self.state.sessions[i].handoff == nil, self.state.sessions[i].submissions.allSatisfy({ $0.delivery == .rejected }) {
                 self.state.sessions[i].boundWorkingDirectory = nil
             }
@@ -2329,12 +2514,10 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                 }
                 if hasActivity || expected != nil {
                     state.sessions[i].runtimeSessionID = runtime.id
-                    state.sessions[i].file = nil
                     state.sessions[i].resumableSession = runtime.resumable
                     state.sessions[i].canDeleteRemoteHistory = runtime.capabilities.contains(.sessionDelete)
                 } else {
                     state.sessions[i].runtimeSessionID = nil
-                    state.sessions[i].file = nil
                     state.sessions[i].resumableSession = nil
                 }
             }
@@ -2342,7 +2525,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                 if let modeID = runtime.modeID { state.sessions[i].runtimeModeID = modeID }
                 storeRuntimeModel(runtime, at: i)
             }
-            if !controller.isPreparingACPComposerControls && !controller.showingCachedHistory && !controller.transcript.isEmpty {
+            if history == nil && !controller.isPreparingACPComposerControls && !controller.showingCachedHistory && !controller.transcript.isEmpty {
                 state.sessions[i].cachedHistoryItems = Self.cachedHistorySnapshot(from: controller.transcript)
             }
         }
@@ -2390,7 +2573,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
     }
 
     private static func cachedHistorySnapshot(from transcript: [TranscriptItem]) -> [CachedTranscriptItem] {
-        let items = transcript.compactMap { item -> CachedTranscriptItem? in
+        let items = transcript.reversed().lazy.compactMap { item -> CachedTranscriptItem? in
             if item.kind == .assistant && !item.hasVisibleContent { return nil }
             if item.expiredInteraction != nil { return nil }
             if item.kind == .user && item.delivery == .rejected { return nil }
@@ -2418,9 +2601,6 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                 resources: item.kind == .assistant ? item.resources : nil
             )
         }
-        if items.count > CachedTranscriptItem.maximumItemCount {
-            return Array(items.suffix(CachedTranscriptItem.maximumItemCount))
-        }
-        return items
+        return Array(items.prefix(CachedTranscriptItem.maximumItemCount).reversed())
     }
 }

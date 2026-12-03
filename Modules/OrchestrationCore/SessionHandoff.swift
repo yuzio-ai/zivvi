@@ -165,7 +165,6 @@ struct FrozenSessionSegment: Codable, Sendable, Equatable, Identifiable {
     let id: UUID
     let runtimeID: String
     let runtimeSessionID: String?
-    let file: URL?
     let modelName: String?
     let selection: RuntimeSelection?
     let modeID: String?
@@ -179,6 +178,7 @@ public struct SessionHistorySnapshot: Codable, Sendable, Equatable {
         let history: HistoryItem
         let files: [URL]
         let turnID: String?
+        var historyReference: HistoryMessageReference?
         var modelChange: SessionModelChange?
         var submissionID: UUID?
         var delivery: DeliveryState?
@@ -187,7 +187,7 @@ public struct SessionHistorySnapshot: Codable, Sendable, Equatable {
     struct Turn: Codable, Sendable, Equatable {
         let displayID: String
         let record: RecordedTurnRecord
-        var outcomeMissing: Bool? = nil
+        let outcomeMissing: Bool
     }
 
     struct Start: Codable, Sendable, Equatable {
@@ -198,9 +198,7 @@ public struct SessionHistorySnapshot: Codable, Sendable, Equatable {
     let coverage: SessionHistoryCoverage
     let items: [Item]
     let turns: [Turn]
-    let starts: [Start]?
-    // Earlier snapshots kept only captured changes here. Keep the visible
-    // turns as well so missing capture and a known empty change set stay distinct.
+    let starts: [Start]
     var fileChangeRecords: [RecordedTurnRecord]? = nil
 
     var fileRecords: [RecordedTurnRecord] {
@@ -266,16 +264,9 @@ public struct SessionHistorySnapshot: Codable, Sendable, Equatable {
     }
 
     @MainActor func timeline(frozenSegmentID: UUID? = nil) -> (items: [TranscriptItem], rows: [TranscriptDisplayRow]) {
-        // Older snapshots omit provenance. A synthesized turn used its first
-        // assistant/tool row ID as its display ID.
-        let legacyFallbacks = Set(items.compactMap { item -> String? in
-            guard item.history.kind == .assistant || item.history.kind == .tool,
-                  item.turnID == item.history.id else { return nil }
-            return item.history.id
-        })
         let turnsByID = Dictionary(turns.map { turn in
             let record = turn.record
-            let outcomeMissing = record.status == .running || (turn.outcomeMissing ?? legacyFallbacks.contains(turn.displayID))
+            let outcomeMissing = record.status == .running || turn.outcomeMissing
             let restored = TurnRecord(id: record.id, status: outcomeMissing ? .uncertain : record.status,
                                       startedAt: record.startedAt, endedAt: record.endedAt,
                                       durationSeconds: record.durationSeconds, displayID: turn.displayID,
@@ -295,7 +286,7 @@ public struct SessionHistorySnapshot: Codable, Sendable, Equatable {
                                      sentAt: history.sentAt, messageTimestampMs: history.messageTimestampMs,
                                      turn: item.turnID.flatMap { turnsByID[$0] }, attachedFiles: item.files,
                                      images: history.images ?? [])
-            // The stored ID is already the row's timeline ID, including for legacy unqualified IDs.
+            row.historyReference = item.historyReference
             row.frozenTimelineSegmentID = frozenSegmentID
             row.audio = history.audio
             row.omittedImageCount = max(0, history.omittedImageCount ?? 0)
@@ -306,10 +297,7 @@ public struct SessionHistorySnapshot: Codable, Sendable, Equatable {
             row.recordedSubmissionID = item.submissionID
             return row
         }
-        if let fileChangeRecords, turns.contains(where: { $0.outcomeMissing == nil }) {
-            SessionController.restoreFrozenOutcomes(from: fileChangeRecords, onto: items)
-        }
-        let turnStarts = (starts ?? []).compactMap { start in
+        let turnStarts = starts.compactMap { start in
             turnsByID[start.turnID].map { TranscriptTurnStart(turn: $0, precedingItemID: start.precedingItemID) }
         }
         return (items, TranscriptDisplayRow.project(items, turnStarts: turnStarts))
@@ -338,5 +326,32 @@ public struct SessionHistorySnapshot: Codable, Sendable, Equatable {
         return SessionHandoffPreview(sourceAgent: agent, directory: directory, coverage: coverage,
                                      draft: draft, excerpts: handoffExcerpts,
                                      source: source, history: retainingHistory ? self : nil, token: token)
+    }
+}
+
+extension HistoryMessage {
+    var displayItem: HistoryItem {
+        var value = HistoryItem(id: reference.messageID.uuidString, kind: item.kind, text: item.text, tool: item.tool?.displayProjection,
+                                sentAt: item.sentAt, messageTimestampMs: item.messageTimestampMs, images: item.images,
+                                compaction: item.compaction, sessionMessage: item.sessionMessage, audio: item.audio,
+                                omittedImageCount: item.omittedImageCount, resources: item.resources)
+        if value.tool?.state == .running { value.tool?.state = .uncertain }
+        value.sourceMessageID = item.sourceMessageID
+        return value
+    }
+}
+
+extension SessionHistorySnapshot {
+    init(messages: [HistoryMessage], coverage: SessionHistoryCoverage) {
+        self.coverage = coverage
+        var records = [UUID: RecordedTurnRecord]()
+        self.items = messages.map { message in
+            if let turn = message.turn { records[turn.id] = turn }
+            return .init(history: message.displayItem, files: message.files, turnID: message.turn?.id.uuidString, historyReference: message.reference,
+                         modelChange: message.item.kind == .user ? message.turn?.modelChange : nil, submissionID: message.submissionID,
+                         delivery: message.delivery == .pending ? .unknown : message.delivery)
+        }
+        turns = records.values.map { .init(displayID: $0.id.uuidString, record: $0, outcomeMissing: $0.status == .running) }
+        starts = []
     }
 }

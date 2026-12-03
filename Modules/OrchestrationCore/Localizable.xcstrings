@@ -1,6 +1,16 @@
 {
   "sourceLanguage" : "zh-Hans",
   "strings" : {
+    "仅显示已保存的部分历史。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Showing the available portion of saved history."
+          }
+        }
+      }
+    },
     "子会话「%@」已完成外部交互。" : {
       "localizations" : {
         "en" : {

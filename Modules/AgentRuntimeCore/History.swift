@@ -153,7 +153,11 @@ public struct RuntimeSubagent: Sendable, Equatable, Identifiable {
     public let stopReason: String?
     public let error: String?
     public var canCancel: Bool
-    public let history: [HistoryItem]
+    public private(set) var history: [HistoryItem]
+    /// Rows changed by this observation, independent of the read-only display projection.
+    public private(set) var historyChanges: [HistoryItem]?
+    public let historyIsReplay: Bool
+    public private(set) var precedingReplayChanges: [HistoryItem]
     public let legacyPlan: [RuntimePlanEntry]
     public let plans: [RuntimePlan]
     public var booleanOptions: [RuntimeBooleanOption]
@@ -168,7 +172,9 @@ public struct RuntimeSubagent: Sendable, Equatable, Identifiable {
                 stopReason: String?, error: String?, canCancel: Bool, history: [HistoryItem],
                 legacyPlan: [RuntimePlanEntry], plans: [RuntimePlan], booleanOptions: [RuntimeBooleanOption],
                 selectOptions: [RuntimeSubagentSelection], usage: RuntimeUsage?, workingDirectory: String?,
-                reportedCost: RuntimeReportedCost? = nil, thought: String? = nil) {
+                reportedCost: RuntimeReportedCost? = nil, thought: String? = nil,
+                historyChanges: [HistoryItem]? = nil, historyIsReplay: Bool = false,
+                precedingReplayChanges: [HistoryItem] = []) {
         self.sessionID = sessionID
         self.parentID = parentID
         self.title = title
@@ -177,6 +183,9 @@ public struct RuntimeSubagent: Sendable, Equatable, Identifiable {
         self.stopReason = stopReason
         self.error = error
         self.canCancel = canCancel
+        self.historyChanges = historyChanges
+        self.precedingReplayChanges = precedingReplayChanges
+        self.historyIsReplay = historyIsReplay
         self.history = history
         self.legacyPlan = legacyPlan
         self.plans = plans
@@ -187,6 +196,17 @@ public struct RuntimeSubagent: Sendable, Equatable, Identifiable {
         self.thought = thought
         self.workingDirectory = workingDirectory
     }
+}
+
+public extension RuntimeSubagent {
+    mutating func discardCapturePayloads() {
+        historyChanges = nil
+        precedingReplayChanges = []
+        if history.contains(where: { $0.tool?.receivedOutput != nil }) {
+            history = history.map(\.displayProjection)
+        }
+    }
+
 }
 
 public struct RuntimeReportedCost: Sendable, Equatable {
@@ -235,6 +255,8 @@ public struct RuntimeResourceLink: Sendable, Codable, Equatable {
 public struct HistoryItem: Sendable, Identifiable, Codable, Equatable {
     public let id: String
     public let kind: HistoryItemKind
+    /// Exact provider message ID, separate from the ephemeral display row ID.
+    public var sourceMessageID: Data?
     public var text: String
     public var tool: RuntimeTool?
     public var sentAt: Date?
@@ -257,6 +279,12 @@ public struct HistoryItem: Sendable, Identifiable, Codable, Equatable {
         self.sessionMessage = sessionMessage
         self.audio = audio
     }
+    public var displayProjection: Self {
+        var preview = self
+        preview.tool = tool?.displayProjection
+        return preview
+    }
+
     public mutating func appendImage(_ image: Data) {
         if images == nil { images = [] }
         images?.append(image)

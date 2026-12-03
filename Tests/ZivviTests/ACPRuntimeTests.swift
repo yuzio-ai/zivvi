@@ -3727,6 +3727,14 @@ final class ACPRuntimeTests: XCTestCase {
                 }
             }
             XCTAssertTrue(gotLive)
+            let receivedBoundary = replayObserver.events.contains { event in
+                guard case .subagentUpdated(let child) = event, child.sessionID == workerID,
+                      !child.historyIsReplay else { return false }
+                let bodies = child.history.filter { $0.kind == .assistant }.map(\.text)
+                return bodies.suffix(2) == ["History boundary", "Live after load"]
+                    && child.historyChanges?.contains(where: { $0.text == "Live after load" }) == true
+            }
+            XCTAssertTrue(receivedBoundary, "Anonymous chunks on opposite sides of session/load are distinct observations")
             var replayIndex: Int?
             var liveIndex: Int?
             for (index, event) in replayObserver.events.enumerated() {

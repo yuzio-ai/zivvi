@@ -221,7 +221,7 @@ struct WorkbenchView: View {
             switch value {
             case .interaction(let request, let controller, let title, let projectDirectory):
                 let childTitle = request.subagentID.map { id in
-                    controller.subagents.first { $0.id == Data(id.utf8) }?.title ?? id
+                    controller.liveSubagentTitle(id) ?? id
                 }
                 InteractionView(request: request, controller: controller, sessionTitle: childTitle ?? title, availableSize: workbenchSize,
                                 projectDirectory: projectDirectory)
@@ -1563,7 +1563,10 @@ struct SessionDetail: View {
                 }
             }
             if !presentation.controller.subagents.isEmpty {
-                SubagentPanel(controller: presentation.controller)
+                SubagentPanel(controller: presentation.controller, savedToolOutput: { child, item in
+                    guard let location = workspace.childToolLocation(for: item, child: child, in: presentation.id) else { return nil }
+                    return { try await workspace.savedToolOutput(at: location) }
+                })
                     .padding(.horizontal, ZivviSpacing.contentInset)
                     .padding(.vertical, ZivviSpacing.dialogItemGap)
             }
@@ -1600,6 +1603,10 @@ struct SessionDetail: View {
                 },
                 onSafeRetry: retryableModelPrompt.map { prompt in
                     { confirmModelRetry(prompt) }
+                },
+                savedToolOutput: { item in
+                    guard let location = workspace.toolLocation(for: item, in: presentation.id) else { return nil }
+                    return { try await workspace.savedToolOutput(at: location) }
                 },
                 includesToolResultItem: presentation.transcriptItemValidator,
                 scrollState: transcriptScrollState
@@ -1736,6 +1743,8 @@ struct SessionDetail: View {
             ))
         }
 
+        if let earlierHistoryNotice { notices.append(earlierHistoryNotice) }
+
         // Priority 60: Offline cached history
         if controller.showingCachedHistory && presentation.executionIssue == nil && !isCachedHistoryDismissed {
             if canSyncCachedHistory {
@@ -1804,6 +1813,17 @@ struct SessionDetail: View {
         return notices
     }
 
+    private var earlierHistoryNotice: ComposerNoticeItem? {
+        guard presentation.earlierHistoryAvailable, presentation.controller.connection == .disconnected else { return nil }
+        return ComposerNoticeItem(
+            id: "earlier-local-history", priority: 60, severity: .information,
+            text: String(localized: "还有更早的本地历史"),
+            interaction: .withAction(label: String(localized: "读取更早记录"), isBusy: presentation.loading) {
+                Task { await workspace.readEarlierHistory(presentation.id) }
+            }, accessibilityID: "composer-earlier-local-history"
+        )
+    }
+
     private func footerContent(viewportHeight: CGFloat, isStarter: Bool) -> some View {
         let maxNoticesHeight = max(84, floor(viewportHeight * 0.25))
         let maxEditorHeight = max(80, floor(viewportHeight * 0.30))
@@ -1818,7 +1838,7 @@ struct SessionDetail: View {
                             text: String(localized: "此会话已归档。可在「设置 → 已归档」中取消归档。"),
                             interaction: .informational
                         )
-                    ],
+                    ] + [earlierHistoryNotice].compactMap { $0 },
                     maxHeight: maxNoticesHeight
                 )
                 .padding(.bottom, 10)

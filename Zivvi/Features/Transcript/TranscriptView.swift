@@ -136,6 +136,7 @@ struct TranscriptView: View {
     var onSwitchModel: (() -> Void)? = nil
     var onOpenConnectionSettings: (() -> Void)? = nil
     var onSafeRetry: (() -> Void)? = nil
+    var savedToolOutput: ((TranscriptItem) -> ToolOutputSelection.Loader?)? = nil
     var includesToolResultItem: ToolResultSource.Validator? = nil
     var scrollState: TranscriptScrollState? = nil
     @State private var fallbackScrollState = TranscriptScrollState()
@@ -168,6 +169,7 @@ struct TranscriptView: View {
                     onPreviewImage: onPreviewImage,
                     onShowToolOutput: { selection in
                         var current = selection
+                        current.loadSavedOutput = savedToolOutput?(selection.source.item)
                         current.source.includesItem = includesToolResultItem
                         if current.source.current != nil { toolOutput = current }
                     },
@@ -2048,6 +2050,7 @@ private struct UserMessageRow: View {
             case .running: "\(count) 项执行中"
             case .failed: "失败 \(count) 项"
             case .interrupted: "\(count) 项已中断"
+            case .uncertain: "\(count) 项状态未确认"
             case .completed: "已完成"
             }
         }
@@ -2087,7 +2090,7 @@ private struct UserMessageRow: View {
         self.finds = finds
         self.writes = writes
         self.runningToolName = runningToolName
-        statuses = [ToolState.failed, .interrupted, .running].compactMap { state in
+        statuses = [ToolState.failed, .interrupted, .uncertain, .running].compactMap { state in
             counts[state].map { Status(state: state, count: $0) }
         }
     }
@@ -2369,6 +2372,7 @@ extension ToolState {
         case .completed: "已完成"
         case .failed: "失败"
         case .interrupted: "已中断"
+        case .uncertain: "状态未确认"
         }
     }
     var statusColor: Color {

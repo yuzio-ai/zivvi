@@ -235,28 +235,7 @@ final class ACPWorkspaceTests: XCTestCase {
         XCTAssertTrue(predicate(), "Timed out waiting for condition")
     }
 
-    func testLegacyV1SnapshotDecodesWithoutACPFieldsAndRoundTripsBoundedCache() throws {
-        let legacyJSON = Data(#"""
-        {
-          "version": 1,
-          "revision": 3,
-          "projects": [],
-          "sessions": [],
-          "preferences": {
-            "piPath": "/usr/local/bin/pi",
-            "nodeDirectory": "/usr/local/bin",
-            "proxy": ""
-          }
-        }
-        """#.utf8)
-        let decoded = try JSONDecoder().decode(WorkspaceSnapshot.self, from: legacyJSON)
-        XCTAssertEqual(decoded.version, 1)
-        XCTAssertNil(decoded.preferences.acpAgents)
-        XCTAssertNil(decoded.preferences.defaultRuntimeID)
-        XCTAssertNil(decoded.modelPreferencesByRuntime)
-        XCTAssertEqual(decoded.modelPreferences(forRuntime: "pi"), WorkspaceModelPreferences())
-        XCTAssertEqual(decoded.modelPreferences(forRuntime: RuntimeAgentProfile.antigravityRuntimeID), WorkspaceModelPreferences())
-
+    func testWorkspaceRoundTripsBoundedCache() throws {
         let project = ProjectRecord(path: "/tmp/project")
         var acpRef = SessionReference(projectID: project.id, runtimeID: RuntimeAgentProfile.antigravityRuntimeID, title: "ACP Task")
         XCTAssertTrue(acpRef.isACPRuntime)
@@ -1338,7 +1317,7 @@ final class ACPWorkspaceTests: XCTestCase {
         var active = SessionReference(projectID: first.id, runtimeID: agentID)
         active.runtimeSessionID = decomposed
         active.frozenSegments = [
-            .init(id: UUID(), runtimeID: agentID, runtimeSessionID: composed, file: nil, modelName: nil,
+            .init(id: UUID(), runtimeID: agentID, runtimeSessionID: composed, modelName: nil,
                   selection: nil, modeID: nil, coverage: .unavailable, incomingHandoff: nil)
         ]
         var otherProject = SessionReference(projectID: second.id, runtimeID: agentID)
@@ -1405,13 +1384,11 @@ final class ACPWorkspaceTests: XCTestCase {
         let reopenedStore = try SwiftDataWorkspaceStore(url: storeURL)
         let persisted = try await reopenedStore.load()
         let reference = try XCTUnwrap(persisted.sessions.first { $0.id == id })
-        let cached = try XCTUnwrap(reference.cachedHistoryItems?.filter { $0.kind == .assistant })
-        XCTAssertEqual(cached.map(\.id), ["assistant:\(imageID)", "assistant:\(resourceID)", "assistant:\(audioID)"])
-        XCTAssertEqual(cached.first?.omittedImageCount, 1)
-        XCTAssertEqual(cached.dropFirst().first?.resources, [resource])
-        let omission = try XCTUnwrap(cached.last?.audio)
-        XCTAssertEqual(omission.omittedCount, 1)
-        XCTAssertTrue(omission.clips.isEmpty)
+        let scope = HistorySegment(sessionID: id, segmentID: reference.segmentID)
+        let page = try await reopenedStore.historyPage(scope, childID: nil, after: nil, limit: 20)
+        let image = try XCTUnwrap(page.messages.first { $0.item.images?.first == imagePayload })
+        let link = try XCTUnwrap(page.messages.first { $0.item.resources == [resource] })
+        let sound = try XCTUnwrap(page.messages.first { $0.item.audio == audio })
         let encoded = try JSONEncoder().encode(reference)
         XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains(payload.base64EncodedString()))
         XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains(imagePayload.base64EncodedString()))
@@ -1423,27 +1400,26 @@ final class ACPWorkspaceTests: XCTestCase {
         }
         await reopened.start()
         let viewed = try XCTUnwrap(reopened.viewed?.controller)
-        XCTAssertTrue(viewed.showingCachedHistory)
-        let offlineImage = try XCTUnwrap(viewed.transcript.first { $0.id == "assistant:\(imageID)" })
-        XCTAssertTrue(offlineImage.hasVisibleContent)
-        XCTAssertEqual(offlineImage.omittedImageCount, 1)
-        XCTAssertTrue(offlineImage.images.isEmpty)
-        XCTAssertEqual(viewed.transcript.first { $0.id == "assistant:\(resourceID)" }?.resources, [resource])
+        XCTAssertFalse(viewed.showingCachedHistory)
+        XCTAssertEqual(viewed.transcript.first { $0.id == image.reference.messageID.uuidString }?.images.first?.data, imagePayload)
+        XCTAssertEqual(viewed.transcript.first { $0.id == link.reference.messageID.uuidString }?.resources, [resource])
         let offlineReply = try XCTUnwrap(viewed.transcript.last)
-        XCTAssertEqual(offlineReply.id, "assistant:\(audioID)")
+        XCTAssertEqual(offlineReply.id, sound.reference.messageID.uuidString)
         XCTAssertTrue(offlineReply.hasVisibleContent)
-        XCTAssertEqual(offlineReply.audio, omission)
+        XCTAssertEqual(offlineReply.audio, audio)
 
         let activated = await reopened.activate(id)
         XCTAssertTrue(activated)
-        XCTAssertEqual(viewed.transcript.last?.audio, omission)
+        XCTAssertEqual(viewed.transcript.last?.audio, audio)
         let disconnectedAgain = await reopened.disconnect(id)
         XCTAssertTrue(disconnectedAgain)
-        let persistedAgain = try await reopenedStore.load()
-        let cachedAgain = persistedAgain.sessions.first { $0.id == id }?.cachedHistoryItems
-        XCTAssertEqual(cachedAgain?.last?.audio, omission)
-        XCTAssertEqual(cachedAgain?.first { $0.id == "assistant:\(imageID)" }?.omittedImageCount, 1)
-        XCTAssertEqual(cachedAgain?.first { $0.id == "assistant:\(resourceID)" }?.resources, [resource])
+        let storedSound = try await reopenedStore.historyMessage(sound.reference)
+        let storedImage = try await reopenedStore.historyMessage(image.reference)
+        let storedLink = try await reopenedStore.historyMessage(link.reference)
+        XCTAssertEqual(storedSound?.item.audio, audio)
+        XCTAssertEqual(storedImage?.item.images, [imagePayload])
+        XCTAssertEqual(storedLink?.item.resources, [resource])
+
     }
 
     func testRootSessionInfoUsesAgentTitleUntilRenamedAndPersistsExplicitClears() async throws {
@@ -1528,7 +1504,6 @@ final class ACPWorkspaceTests: XCTestCase {
         let savedSession = try XCTUnwrap(persisted.sessions.first { $0.id == sessionID })
         XCTAssertEqual(savedSession.runtimeID, RuntimeAgentProfile.antigravityRuntimeID)
         XCTAssertEqual(savedSession.runtimeSessionID, "acp-durable-1")
-        XCTAssertNil(savedSession.file)
         XCTAssertEqual(savedSession.resumableSession, true)
         XCTAssertEqual(savedSession.runtimeModeID, "plan")
         XCTAssertEqual(savedSession.cachedHistoryItems?.count, 2)
@@ -1636,7 +1611,7 @@ final class ACPWorkspaceTests: XCTestCase {
         }
     }
 
-    func testACPWorkspaceMigratesLegacyThinkingAndKeepsNewExplicitDashOnRestart() async throws {
+    func testACPWorkspaceKeepsExplicitThinkingValueOnRestart() async throws {
         let root = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let project = ProjectRecord(path: root.path)
@@ -1646,36 +1621,14 @@ final class ACPWorkspaceTests: XCTestCase {
         var missing = SessionReference(projectID: project.id, runtimeID: agent.id)
         missing.runtimeSessionID = "saved-missing"
         missing.resumableSession = true
-        missing.selection = dash
-        var pending = SessionReference(projectID: project.id, runtimeID: agent.id)
-        pending.pendingSelection = dash
-        pending.pendingModelName = model.name
-        var retry = SessionReference(projectID: project.id, runtimeID: agent.id)
-        retry.selection = dash
-        retry.pendingSelection = dash
-        var legacy = WorkspaceSnapshot()
-        legacy.projects = [project]
-        legacy.sessions = [missing, pending, retry]
-        legacy.preferences.acpAgents = [agent]
-
-        let initialStore = ACPMemoryWorkspaceStore(try roundTrip(legacy))
-        let withoutThinking = MockACPRuntime(sessionID: "saved-missing", models: [model], thinkingLevels: [])
-        let initial = WorkspaceController(store: initialStore, runtimeFactory: { _, _, _ in withoutThinking })
-        await initial.start()
-        let migrated = await initialStore.load()
-        XCTAssertNil(migrated.sessions.first { $0.id == missing.id }?.selection?.thinking)
-        XCTAssertEqual(migrated.sessions.first { $0.id == pending.id }?.pendingSelection?.thinking, "—")
-        let migratedRetry = try XCTUnwrap(migrated.sessions.first { $0.id == retry.id })
-        XCTAssertNil(migratedRetry.selection?.thinking)
-        XCTAssertEqual(migratedRetry.pendingSelection, .init(provider: model.provider, modelID: model.modelID))
-        let initialActivated = await initial.activate(missing.id)
-        XCTAssertTrue(initialActivated)
-        _ = await initial.disconnectAll()
-        let missingSaved = await initialStore.load()
-        XCTAssertNil(missingSaved.sessions.first { $0.id == missing.id }?.selection?.thinking)
+        var snapshot = WorkspaceSnapshot()
+        snapshot.projects = [project]
+        missing.selection = nil
+        snapshot.sessions = [missing]
+        snapshot.preferences.acpAgents = [agent]
 
         let levels = ["normal", "—", ""]
-        let newStore = ACPMemoryWorkspaceStore(try roundTrip(missingSaved))
+        let newStore = ACPMemoryWorkspaceStore(try roundTrip(snapshot))
         let nowSupported = MockACPRuntime(sessionID: "saved-missing", models: [model], thinkingLevels: levels)
         let next = WorkspaceController(store: newStore, runtimeFactory: { _, _, _ in nowSupported })
         await next.start()

@@ -215,7 +215,7 @@ public enum ExecutionPhase: String, Sendable {
     case idle, running, waitingInput, retrying, compacting, stopping, uncertain
     public var isActive: Bool { self != .idle }
 }
-public enum ToolState: String, Sendable, Codable { case running, completed, failed, interrupted }
+public enum ToolState: String, Sendable, Codable { case running, completed, failed, interrupted, uncertain }
 public struct RuntimeTool: Sendable, Codable, Equatable, Identifiable {
     public struct ProgramName: Codable, Sendable, Equatable {
         public static let maximumBytes = 1_024
@@ -437,6 +437,24 @@ public struct RuntimeTool: Sendable, Codable, Equatable, Identifiable {
         outputImages = []
         outputAudio = outputAudio?.withoutPayloads
     }
+    /// Complete received result when the presentation preview is shorter. Upstream truncation stays explicit.
+    public struct ReceivedOutput: Sendable, Codable, Equatable {
+        public let text: String
+        public let truncated: Bool
+        public init(text: String, truncated: Bool) {
+            self.text = text
+            self.truncated = truncated
+        }
+    }
+
+    public var receivedOutput: ReceivedOutput?
+    public var historicalOutput: ReceivedOutput { receivedOutput ?? .init(text: output, truncated: truncated) }
+    public var displayProjection: Self {
+        var preview = self
+        preview.receivedOutput = nil
+        return preview
+    }
+
     public var sessionReferences: [String]?
     public var output: String
     public var state: ToolState
@@ -458,6 +476,7 @@ public struct RuntimeTool: Sendable, Codable, Equatable, Identifiable {
             && lhs.omittedOutputImageCount == rhs.omittedOutputImageCount
             && lhs.outputAudio == rhs.outputAudio
             && sessionReferencesMatch(lhs.sessionReferences, rhs.sessionReferences)
+            && lhs.receivedOutput == rhs.receivedOutput
             && lhs.output == rhs.output
             && lhs.state == rhs.state
             && lhs.truncated == rhs.truncated
@@ -582,6 +601,7 @@ public enum AgentEvent: Sendable {
     case phase(ExecutionPhase)
     case runStarted
     case userMessageTimestamp(Int64, text: String? = nil)
+    case assistantMessageIdentity(UUID, Data)
     case assistantStarted(UUID)
     case assistantTimestamp(UUID, Int64)
     case textDelta(UUID, Int, String)

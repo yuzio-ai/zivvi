@@ -205,8 +205,8 @@ struct ACPNewAgentVerification: Sendable {
 
     nonisolated static func workspaceStoreURL(stateDirectory: URL?, applicationSupport: URL) -> URL {
         let directory = stateDirectory ?? workspaceSupportDirectory(in: applicationSupport)
-            .appendingPathComponent("Workspace", isDirectory: true)
-        return directory.appendingPathComponent("workspace.store", isDirectory: false)
+        return directory.appendingPathComponent("Workspace-v2", isDirectory: true)
+            .appendingPathComponent("workspace.store", isDirectory: false)
     }
 
     private nonisolated static func workspaceSupportDirectory(in applicationSupport: URL) -> URL {

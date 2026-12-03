@@ -40,6 +40,10 @@ Scripts/run-isolated-verify.sh --scheme Zivvi --action test \
 
 XCTest 进程通过 `QuotaCLIProcessPolicy` 跳过 Codex 和 Antigravity 额度探测。其他诊断可使用 `--fake` 或 `ZIVVI_DISABLE_QUOTA_PROBES=1`。
 
+### 自主会话历史
+
+`CanonicalHistoryStoreTests` 验证持久化、故障、分页、删除和回收；`SessionHistoryCaptureTests` 验证根与子会话采集、流式检查点及回放来源。`SessionHandoffTests` 通过实际工作台入口覆盖 Agent 移除后的离线读取、接力和草稿送达。按上节隔离测试命令追加相应的 `--only-testing ZivviTests/<测试类名>`。数据和稳定引用语义见[自主工作历史](../docs/design/session-work-history.md)。
+
 ## SwiftACP 独立验证
 
 独立包的测试只导入公开的 `ACP` API。真实 Pipe、受监督进程、共享连接退役、授权和历史恢复由 Xcode 宿主测试覆盖。
@@ -53,7 +57,7 @@ Scripts/run-isolated-verify.sh --scheme Zivvi --action test \
   --only-testing ProcessSupervisionTests \
   --only-testing ZivviTests/ACPRuntimeTests \
   --only-testing ZivviTests/ACPWorkspaceTests \
-  --only-testing ZivviTests/ACPOnlyMigrationTests \
+  --only-testing ZivviTests/AgentBindingTests \
   --only-testing ZivviTests/ACPSessionTitleTests \
   --only-testing ZivviTests/SessionHandoffTests
 ```

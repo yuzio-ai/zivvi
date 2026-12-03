@@ -2089,6 +2089,7 @@ struct SessionDirectedMessageView: View {
 
 struct SubagentPanel: View {
     let controller: SessionController
+    var savedToolOutput: ((RuntimeSubagent, HistoryItem) -> ToolOutputSelection.Loader?)? = nil
     @State private var expanded = false
     @State private var selected: Data?
     @State private var contentWidth: CGFloat = 320
@@ -2106,7 +2107,7 @@ struct SubagentPanel: View {
                     }
                     if let selected, let session = available.first(where: { $0.id == selected }) {
                         ZivviDivider()
-                        SubagentDetails(session: session, controller: controller, width: contentWidth, selected: $selected)
+                        SubagentDetails(session: session, controller: controller, width: contentWidth, selected: $selected, savedToolOutput: savedToolOutput)
                             .id(session.id)
                     }
                 }
@@ -2169,6 +2170,8 @@ private struct SubagentDetails: View {
     let controller: SessionController
     let width: CGFloat
     @Binding var selected: Data?
+    var savedToolOutput: ((RuntimeSubagent, HistoryItem) -> ToolOutputSelection.Loader?)?
+    @State private var toolOutput: ToolOutputSelection?
     @State private var requestingStop = false
     @State private var stopError: String?
 
@@ -2241,7 +2244,7 @@ private struct SubagentDetails: View {
                     images(message.images)
                     if let audio = message.audio { ProtocolTranscriptAudio(content: audio) }
                 } else if let tool = item.tool {
-                    childTool(tool)
+                    childTool(tool, item: item)
                 } else if let compaction = item.compaction {
                     DisclosureGroup("上下文压缩") {
                         MarkdownContent(text: compaction.summary, streaming: false, width: width)
@@ -2258,6 +2261,7 @@ private struct SubagentDetails: View {
             }
         }
         .zivviFont(.caption)
+        .sheet(item: $toolOutput) { selection in ToolOutputPanel(selection: selection) }
         .onChange(of: session.stopReason) { _, _ in requestingStop = false }
         .onChange(of: session.state) { _, state in
             if state == nil || state == "unknown" || state == "idle" { requestingStop = false }
@@ -2280,7 +2284,7 @@ private struct SubagentDetails: View {
         }
     }
 
-    private func childTool(_ tool: RuntimeTool) -> some View {
+    private func childTool(_ tool: RuntimeTool, item: HistoryItem) -> some View {
         DisclosureGroup {
             if let programName = tool.programName {
                 ToolProgramName(name: tool.name, programName: programName)
@@ -2294,6 +2298,25 @@ private struct SubagentDetails: View {
             }
             if !tool.arguments.isEmpty { Text(verbatim: tool.arguments).textSelection(.enabled) }
             if !tool.output.isEmpty { Text(verbatim: tool.output).textSelection(.enabled) }
+            if tool.truncated {
+                Button("已保留输出") {
+                    let row = TranscriptItem(id: item.id, kind: .tool, tool: tool)
+                    var selection = ToolOutputSelection(item: row)
+                    selection.loadSavedOutput = savedToolOutput?(session, item)
+                    let instance = controller.runtimeInstanceID
+                    let childID = session.id
+                    let messageID = Data(item.id.utf8)
+                    let owner = controller
+                    selection.childTool = { [weak owner] in
+                        guard let owner, owner.runtimeInstanceID == instance else { return nil }
+                        return owner.subagents.first { $0.id == childID }?.history.first {
+                            Data($0.id.utf8) == messageID
+                        }?.tool
+                    }
+                    toolOutput = selection
+                }
+                .buttonStyle(FlatControlButtonStyle(treatment: .outlined))
+            }
             ToolOutputMedia(tool: tool, name: tool.summary ?? tool.name)
             let references = (tool.sessionReferences ?? []).map { Data($0.utf8) }
             ForEach(controller.subagents.filter { references.contains($0.id) }) { child in
@@ -2307,6 +2330,7 @@ private struct SubagentDetails: View {
             case .completed: "已完成"
             case .failed: "执行失败"
             case .interrupted: "已停止"
+            case .uncertain: "状态未确认"
             }
             HStack {
                 Text(verbatim: tool.summary ?? tool.name)

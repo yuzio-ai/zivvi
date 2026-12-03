@@ -861,7 +861,7 @@ final class Workbench20Tests: XCTestCase {
         reference.activeSegmentID = UUID()
         presentation.controller.timelineSegmentID = reference.activeSegmentID
         func segment(_ id: UUID) -> FrozenSessionSegment {
-            .init(id: id, runtimeID: reference.runtimeID, runtimeSessionID: nil, file: nil,
+            .init(id: id, runtimeID: reference.runtimeID, runtimeSessionID: nil,
                   modelName: nil, selection: nil, modeID: nil, coverage: .available, incomingHandoff: nil)
         }
         let segmentIDs = [sessionID, otherLegacySegmentID, qualifiedSegmentID]

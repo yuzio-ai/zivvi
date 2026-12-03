@@ -209,34 +209,12 @@ final class TranscriptRenderingTests: XCTestCase {
         let decoded = try JSONDecoder().decode(SessionHistorySnapshot.self, from: encoded)
         assertOutcomes(decoded.timeline().items)
 
-        // Older frozen snapshots recorded synthesized outcomes as completed.
-        var legacyJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-        let oldTurns = try XCTUnwrap(legacyJSON["turns"] as? [[String: Any]])
-        legacyJSON["turns"] = try oldTurns.map { turn in
-            var legacy = turn
-            if legacy.removeValue(forKey: "outcomeMissing") as? Bool == true {
-                var record = try XCTUnwrap(legacy["record"] as? [String: Any])
-                record["status"] = "completed"
-                legacy["record"] = record
-            }
-            return legacy
-        }
-        let savedFailure = RecordedTurnRecord(anchorToolCallID: "shared", status: .failed)
-        legacyJSON["fileChangeRecords"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode([savedFailure]))
-        let legacy = try JSONDecoder().decode(SessionHistorySnapshot.self, from: JSONSerialization.data(withJSONObject: legacyJSON))
-        let legacyItems = legacy.timeline().items
-        let legacyImported = try XCTUnwrap(legacyItems.first { $0.id == "acp-replay-3" }?.turn)
-        XCTAssertTrue(legacyImported.isHistoricalOutcomeMissing)
-        XCTAssertEqual(legacyImported.status, .uncertain)
-        let legacyFailed = try XCTUnwrap(legacyItems.first { $0.id == "assistant-4" }?.turn)
-        XCTAssertEqual(legacyFailed.status, .failed)
-        XCTAssertFalse(legacyFailed.isHistoricalOutcomeMissing)
-
-        let summary = TurnHeaderSummary(turn: legacyImported, locale: Locale(identifier: "en"))
+        let imported = try XCTUnwrap(decoded.timeline().items.first { $0.id == "acp-replay-3" }?.turn)
+        let summary = TurnHeaderSummary(turn: imported, locale: Locale(identifier: "en"))
         XCTAssertEqual(summary.title, "")
         XCTAssertEqual(summary.displayText, "Historical outcome not recorded")
         XCTAssertNil(summary.accessibilityValue)
-        XCTAssertEqual(TurnHeaderSummary(turn: legacyImported, locale: Locale(identifier: "zh-Hans")).displayText, "历史结果未记录")
+        XCTAssertEqual(TurnHeaderSummary(turn: imported, locale: Locale(identifier: "zh-Hans")).displayText, "历史结果未记录")
     }
 
     func testLegacyHandoffSummaryKeepsRequestAndPathsSeparate() {

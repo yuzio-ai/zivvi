@@ -242,7 +242,6 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
     public var projectID: UUID
     public var runtimeID: String
     public var runtimeSessionID: String?
-    public var file: URL?
     public var historyConfirmed: Bool? = false
     public var title: String
     var customTitle: String?
@@ -265,7 +264,6 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
     public var pendingSelection: RuntimeSelection?
     public var pendingModelName: String?
     public var modelName: String?
-    // Optional fields let version 1 workspaces decode before migration.
     var processingStatus: SessionProcessingStatus?
     var sidebarActivity: SessionActivity?
     var reminderDueAt: Date?
@@ -288,7 +286,7 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
     public internal(set) var handoffCleanupID: UUID?
     public var isACPRuntime: Bool { RuntimeAgentProfile.isACPRuntimeID(runtimeID) }
     public var hasBoundWorkingDirectory: Bool {
-        boundWorkingDirectory != nil || file != nil || recordedMessages?.isEmpty == false
+        boundWorkingDirectory != nil || recordedMessages?.isEmpty == false
     }
     public var hasBoundRuntime: Bool {
         hasBoundWorkingDirectory || runtimeSessionID != nil ||
@@ -298,7 +296,7 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
         isACPRuntime && hasBoundRuntime && (handoff == nil || handoff?.delivered == true || runtimeSessionID != nil) &&
             (remoteHistoryDeleted == true || resumableSession != true || runtimeSessionID == nil)
     }
-    var segmentID: UUID { activeSegmentID ?? id }
+    public var segmentID: UUID { activeSegmentID ?? id }
 
     func containsRuntimeSession(agent: String, id: String) -> Bool {
         (runtimeID == agent && sameRemoteSessionID(runtimeSessionID, id)) ||
@@ -346,7 +344,6 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
         activeSegmentID = handoff.id
         runtimeID = target.runtimeID
         runtimeSessionID = nil
-        file = nil
         historyConfirmed = false
         cachedHistoryItems = nil
         recordedMessages = nil
@@ -494,20 +491,6 @@ public struct SessionTitleSettings: Codable, Equatable, Sendable {
     public var model: SessionTitleModel?
     public var rules: String
 
-    public init(from decoder: Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        mode = try values.decodeIfPresent(Mode.self, forKey: .mode) ?? .automatic
-        rules = try values.decodeIfPresent(String.self, forKey: .rules) ?? ""
-        if (try? values.decode(RuntimeModel.self, forKey: .model)) != nil {
-            // Pre-ACP title settings stored a Pi model without an agent binding.
-            model = nil
-        } else {
-            model = try values.decodeIfPresent(SessionTitleModel.self, forKey: .model)
-            if model?.runtimeID == "pi" { model = nil }
-        }
-        if mode == .specified, model == nil { mode = .automatic }
-    }
-
     public init(mode: Mode = .automatic, model: SessionTitleModel? = nil, rules: String = "") {
         self.mode = mode
         self.model = model
@@ -516,7 +499,8 @@ public struct SessionTitleSettings: Codable, Equatable, Sendable {
 }
 
 public struct WorkspaceSnapshot: Codable, Sendable {
-    public var version = 1
+    public static let currentVersion = 2
+    public var version = Self.currentVersion
     public var revision: Int64 = 0
     public var projects: [ProjectRecord] = []
     public var sessions: [SessionReference] = []
@@ -525,24 +509,7 @@ public struct WorkspaceSnapshot: Codable, Sendable {
     public var runtimeEnvironments: [String: [String: String]]?
     public var modelPreferencesByRuntime: [String: WorkspaceModelPreferences]?
     public var sessionTitleSettings: SessionTitleSettings?
-    private var distinguishesMissingACPThinking: Bool?
     public init() {}
-
-    mutating func migrateLegacyACPThinking() {
-        guard distinguishesMissingACPThinking != true else { return }
-        for index in sessions.indices where sessions[index].isACPRuntime {
-            // Older runtimes stored their display placeholder in the applied selection.
-            // A failed automatic restore could leave the same placeholder in a pending selection.
-            if RuntimeConfigurationID.matches(sessions[index].selection?.thinking, "—") {
-                sessions[index].selection?.thinking = nil
-            }
-            if sessions[index].pendingModelName == nil,
-               RuntimeConfigurationID.matches(sessions[index].pendingSelection?.thinking, "—") {
-                sessions[index].pendingSelection?.thinking = nil
-            }
-        }
-        distinguishesMissingACPThinking = true
-    }
 
     public func modelPreferences(forRuntime runtimeID: String) -> WorkspaceModelPreferences {
         return modelPreferencesByRuntime?[runtimeID] ?? WorkspaceModelPreferences()
@@ -551,21 +518,9 @@ public struct WorkspaceSnapshot: Codable, Sendable {
 public protocol WorkspaceStore: Sendable {
     func load() async throws -> WorkspaceSnapshot
     func save(_ snapshot: WorkspaceSnapshot) async throws
-    func saveSessionHistory(_ history: SessionHistorySnapshot, segmentID: UUID) async throws
-    func loadSessionHistory(segmentID: UUID) async throws -> SessionHistorySnapshot
-    func pruneSessionHistory(retaining segmentIDs: Set<UUID>) async throws
-    func removeSessionHistory(segmentIDs: Set<UUID>) async throws
+    func collectUnreferencedHistoryAssets() async throws
 }
 
 public extension WorkspaceStore {
-    func saveSessionHistory(_ history: SessionHistorySnapshot, segmentID: UUID) async throws {
-        throw CocoaError(.fileWriteUnsupportedScheme)
-    }
-
-    func loadSessionHistory(segmentID: UUID) async throws -> SessionHistorySnapshot {
-        throw CocoaError(.fileReadNoSuchFile)
-    }
-
-    func pruneSessionHistory(retaining segmentIDs: Set<UUID>) async throws {}
-    func removeSessionHistory(segmentIDs: Set<UUID>) async throws {}
+    func collectUnreferencedHistoryAssets() async throws {}
 }

@@ -688,6 +688,9 @@ class FakeACPServer:
                 })
 
         self.send_optional_updates(session_id, historical=True)
+        if self.optional_client_capability("subagents"):
+            self.send_update(session_id + "/worker", {"sessionUpdate": "agent_message_chunk",
+                                                      "content": {"type": "text", "text": "History boundary"}})
         if self.args.session_controls:
             self.send_commands(session_id, "loaded")
         if self.args.optional_load_failure:
@@ -704,6 +707,9 @@ class FakeACPServer:
             self.send_result_then_clear_config(req_id, session_id, result)
             return
         self.send_result(req_id, result)
+        if self.optional_client_capability("subagents"):
+            self.send_update(session_id + "/worker", {"sessionUpdate": "agent_message_chunk",
+                                                      "content": {"type": "text", "text": "Live after load"}})
         if self.optional_client_capability("session", "notices"):
             self.send_update(session_id, {"sessionUpdate": "notice", "severity": "warning", "title": "After load"})
         if self.optional_client_capability("subagents"):

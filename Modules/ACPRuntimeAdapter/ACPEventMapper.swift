@@ -18,6 +18,7 @@ struct ACPEventMapper {
         var revision: UInt64?
         var preview = (text: "", truncated: false)
         var previewLimit: Int?
+        var receivedOutput: RuntimeTool.ReceivedOutput?
 
         mutating func refresh(limit: Int) -> Bool {
             if let source {
@@ -27,6 +28,7 @@ struct ACPEventMapper {
                 revision = output.revision
                 previewLimit = limit
                 let text = output.text.isEmpty ? "[terminal: \(id)]" : output.text
+                receivedOutput = .init(text: text, truncated: output.truncated)
                 preview = ACPEventMapper.boundedToolOutput(text, limit: limit, keepsTail: true)
                 preview.truncated = preview.truncated || output.truncated
                 return true
@@ -80,10 +82,9 @@ struct ACPEventMapper {
             guard changed else { return false }
             let text = terminals.map { $0.preview.text }.joined(separator: "\n")
             let truncated = terminals.contains { $0.preview.truncated }
-            let visibleChange = terminalOutput?.text.utf8.elementsEqual(text.utf8) != true
-                || terminalOutput?.truncated != truncated
             terminalOutput = (text, truncated)
-            return visibleChange
+            // A terminal revision may change the stored output while its bounded preview stays identical.
+            return true
         }
 
         mutating func stopFollowingTerminals() {
@@ -130,6 +131,13 @@ struct ACPEventMapper {
     private var replayedMessagesByID: [ReplayMessageKey: Int] = [:]
     private var replayedMessage: (id: Data?, index: Int)?
     private var replayedToolIndices: [String: Int] = [:]
+    private var changedReplayIndices = IndexSet()
+
+    mutating func takeChangedReplayItems() -> [HistoryItem] {
+        defer { changedReplayIndices.removeAll() }
+        return changedReplayIndices.map { replayedItems[$0] }
+    }
+
     private var replayCounter = 0
     private(set) var legacyPlan: [RuntimePlanEntry]?
     private var identifiedPlans = ACPIdentifiedPlans()
@@ -141,6 +149,7 @@ struct ACPEventMapper {
 
     mutating func beginHistoryReplay() {
         replayingHistory = true
+        changedReplayIndices.removeAll()
         replayedItems = []
         legacyPlan = nil
         identifiedPlans = .init()
@@ -164,6 +173,7 @@ struct ACPEventMapper {
     mutating func finishHistoryReplay() -> [HistoryItem] {
         replayingHistory = false
         let items = visibleReplayedItems
+        changedReplayIndices.removeAll()
         replayedItems = []
         replayedMessage = nil
         replayedToolIndices = [:]
@@ -216,7 +226,10 @@ struct ACPEventMapper {
             var message = previous ?? AssistantMessage()
             if previous == nil {
                 events.append(.assistantStarted(message.id))
-                if let messageID { assistantOrder.append(messageID) }
+                if let messageID {
+                    assistantOrder.append(messageID)
+                    events.append(.assistantMessageIdentity(message.id, messageID))
+                }
             }
             if !text.isEmpty {
                 message.text += text
@@ -282,9 +295,11 @@ struct ACPEventMapper {
                 audio: ACPJSON.audioContent(of: blocks))
             if replayingHistory {
                 if let index = replayedSessionMessageIndices[key] {
+                    changedReplayIndices.insert(index)
                     replayedItems[index].sessionMessage = value
                 } else {
                     replayedSessionMessageIndices[key] = replayedItems.count
+                    changedReplayIndices.insert(replayedItems.count)
                     replayedItems.append(.init(id: value.id, kind: .notice, sessionMessage: value))
                 }
                 return ([], metadata)
@@ -307,9 +322,11 @@ struct ACPEventMapper {
                 audio: ACPJSON.audioContent(of: blocks))
             if replayingHistory {
                 if let index = replayedCompactionIndices[key] {
+                    changedReplayIndices.insert(index)
                     replayedItems[index].compaction = value
                 } else {
                     replayedCompactionIndices[key] = replayedItems.count
+                    changedReplayIndices.insert(replayedItems.count)
                     replayedItems.append(.init(id: id, kind: .notice, compaction: value))
                 }
                 return ([], metadata)
@@ -349,6 +366,7 @@ struct ACPEventMapper {
         for index in replayedItems.indices {
             guard var tool = replayedItems[index].tool, tool.state == .running else { continue }
             tool.state = .interrupted
+            changedReplayIndices.insert(index)
             replayedItems[index].tool = tool
         }
     }
@@ -433,12 +451,14 @@ struct ACPEventMapper {
             }
         }
         if let messageID, let index = replayedMessagesByID[.init(kind: kind, id: messageID)] {
+            changedReplayIndices.insert(index)
             replayedItems[index].text += text
             appendMedia(to: &replayedItems[index])
             return
         }
         if let message = replayedMessage, message.id == messageID, replayedItems[message.index].kind == kind,
            messageID != nil || message.index == replayedItems.indices.last {
+            changedReplayIndices.insert(message.index)
             replayedItems[message.index].text += text
             appendMedia(to: &replayedItems[message.index])
             return
@@ -449,16 +469,20 @@ struct ACPEventMapper {
         if let messageID { replayedMessagesByID[.init(kind: kind, id: messageID)] = replayedItems.count }
         replayedMessage = (messageID, replayedItems.count)
         var item = HistoryItem(id: "acp-replay-\(replayCounter)", kind: kind, text: text)
+        item.sourceMessageID = messageID
         appendMedia(to: &item)
+        changedReplayIndices.insert(replayedItems.count)
         replayedItems.append(item)
     }
 
     private mutating func upsertReplayedTool(_ tool: RuntimeTool) {
         if let index = replayedToolIndices[tool.id], replayedItems.indices.contains(index) {
+            changedReplayIndices.insert(index)
             replayedItems[index].tool = tool
         } else {
             replayCounter += 1
             let index = replayedItems.count
+            changedReplayIndices.insert(replayedItems.count)
             replayedItems.append(HistoryItem(id: "acp-replay-tool-\(tool.id)", kind: .tool, tool: tool))
             replayedToolIndices[tool.id] = index
         }
@@ -510,9 +534,7 @@ struct ACPEventMapper {
             }
             projection.replaceTerminals(content, resolving: embeddedTerminal)
             let extracted = ACPJSON.extractToolContent(content, ownsTerminal: ownsTerminal)
-            let retained = Self.clippedOutput(extracted.text)
-            tool.output = retained.text
-            tool.truncated = retained.truncated
+            Self.applyReceivedOutput(extracted.text, to: &tool)
             let media = ACPJSON.extractToolMedia(content)
             tool.outputImages = media.images
             tool.omittedOutputImageCount = media.omittedImages
@@ -521,9 +543,7 @@ struct ACPEventMapper {
                 (path: $0.path, replacement: .init(oldText: $0.oldText ?? "", newText: $0.newText))
             })
         } else if let rawOutput = update.rawOutput {
-            let retained = Self.clippedOutput(Self.serializeJSON(rawOutput))
-            tool.output = retained.text
-            tool.truncated = retained.truncated
+            Self.applyReceivedOutput(Self.serializeJSON(rawOutput), to: &tool)
         }
 
         if let status = update.status {
@@ -594,7 +614,14 @@ struct ACPEventMapper {
             let terminalBudget = min(embedded.text.utf8.count, max(remaining / 2, remaining - tool.output.utf8.count))
             let text = Self.boundedToolOutput(tool.output, limit: remaining - terminalBudget, keepsTail: false)
             let terminal = Self.boundedToolOutput(embedded.text, limit: terminalBudget, keepsTail: true)
+            let received = tool.historicalOutput
+            let terminals = projection.terminals.compactMap(\.receivedOutput)
+            let receivedText = ([received.text] + terminals.map(\.text)).filter { !$0.isEmpty }.joined(separator: "\n")
+            let receivedTruncated = received.truncated || terminals.contains(where: \.truncated)
             tool.output = text.text + separator + terminal.text
+            if receivedText != tool.output || receivedTruncated || terminals.count != projection.terminals.count {
+                tool.receivedOutput = .init(text: receivedText, truncated: receivedTruncated || terminals.count != projection.terminals.count)
+            }
             tool.truncated = tool.truncated || embedded.truncated || text.truncated || terminal.truncated
         }
         tool.summary = tool.summary ?? projection.titleSummary
@@ -639,6 +666,13 @@ struct ACPEventMapper {
         return nil
     }
 
+    private static func applyReceivedOutput(_ text: String, to tool: inout RuntimeTool) {
+        let preview = clippedOutput(text)
+        tool.output = preview.text
+        tool.truncated = preview.truncated
+        tool.receivedOutput = preview.truncated ? .init(text: text, truncated: false) : nil
+    }
+
     static func clippedOutput(_ text: String) -> (text: String, truncated: Bool) {
         let retained = text.prefix(maximumOutputLength)
         return (String(retained), retained.endIndex < text.endIndex)
@@ -659,9 +693,28 @@ struct ACPEventMapper {
         return (String(decoding: bytes[..<end], as: UTF8.self), true)
     }
 
+    // Tool payloads can embed authentication data even though auth protocol events
+    // are never history. Strip named credentials before creating either projection.
+    private static let credentialFields: Set<String> = [
+        "authorization", "proxyauthorization", "password", "passwd", "apikey", "xapikey",
+        "token", "accesstoken", "refreshtoken", "idtoken", "clientsecret", "privatekey",
+        "cookie", "setcookie", "sessiontoken", "approvaltoken"
+    ]
+
+    private static func retainedToolJSON(_ value: Any) -> Any {
+        if let fields = value as? Record {
+            return fields.reduce(into: Record()) { result, field in
+                let name = field.key.lowercased().filter { $0 != "_" && $0 != "-" }
+                if !credentialFields.contains(name) { result[field.key] = retainedToolJSON(field.value) }
+            }
+        }
+        if let items = value as? [Any] { return items.map(retainedToolJSON) }
+        return value
+    }
+
     static func serializeJSON(_ value: Any) -> String {
         if let string = value as? String { return string }
-        guard let data = try? JSONSerialization.data(withJSONObject: value,
+        guard let data = try? JSONSerialization.data(withJSONObject: retainedToolJSON(value),
                                                      options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed]) else {
             return ""
         }
@@ -785,6 +838,9 @@ final class ACPSubagentEndpoint: @unchecked Sendable {
     private var mapper = ACPEventMapper()
     private var metadata = ACPSessionMetadata()
     private var recordedDirectory: String?
+    private var lastUpdateHistorical = false
+    // session/load may receive post-response live updates before it publishes its verified children.
+    private var precedingReplayChanges: [HistoryItem] = []
     private var conversationTitle: String?
     private var thought = ACPThoughtPreview()
     private var usage: RuntimeUsage?
@@ -832,6 +888,11 @@ final class ACPSubagentEndpoint: @unchecked Sendable {
 
     func update(_ update: Record, historical: Bool, sessionInfo: ACPSessionInfoUpdate?,
                 knowsSession: (String) -> Bool) {
+        if lastUpdateHistorical && !historical {
+            precedingReplayChanges.append(contentsOf: mapper.takeChangedReplayItems())
+            mapper.finishReplayedTurn()
+        }
+        lastUpdateHistorical = historical
         let result = mapper.mapSessionUpdate(update, knowsSession: knowsSession, embeddedTerminal: services.embeddedTerminal)
         if !historical, let options = result.metadata.configOptions { metadata.configOptions = options }
         if let snapshot = result.metadata.usage {
@@ -869,6 +930,7 @@ final class ACPSubagentEndpoint: @unchecked Sendable {
             let label = option.options.first { ACPJSON.sameID($0.value, option.currentValue) }?.name ?? option.currentValue
             return .init(id: option.id, name: option.name, value: label)
         }
+        defer { precedingReplayChanges.removeAll(keepingCapacity: false) }
         return RuntimeSubagent(
             sessionID: child.id, parentID: child.parentID, title: child.title ?? conversationTitle,
             detail: child.description, state: state?["state"] as? String, stopReason: state?["stopReason"] as? String,
@@ -876,7 +938,8 @@ final class ACPSubagentEndpoint: @unchecked Sendable {
             history: mapper.visibleReplayedItems, legacyPlan: mapper.legacyPlan ?? [], plans: mapper.plans,
             booleanOptions: metadata.booleanOptions, selectOptions: selectOptions, usage: usage,
             workingDirectory: recordedDirectory ?? workingDirectory, reportedCost: reportedCost,
-            thought: thought.current)
+            thought: thought.current, historyChanges: mapper.takeChangedReplayItems(), historyIsReplay: lastUpdateHistorical,
+            precedingReplayChanges: precedingReplayChanges)
     }
 }
 
