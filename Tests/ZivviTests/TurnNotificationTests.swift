@@ -5,14 +5,14 @@ import AgentRuntimeCore
 import OrchestrationCore
 @testable import Zivvi
 
-final class TaskNotificationTests: XCTestCase {
+final class TurnNotificationTests: XCTestCase {
     @MainActor func testEnabledNotificationsPlayForegroundCueByOutcome() async throws {
-        let suiteName = "TaskNotificationTests-\(UUID().uuidString)"
+        let suiteName = "TurnNotificationTests-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        var played: [TaskNotificationSound] = []
-        let notifications = TaskNotifications(
+        var played: [TurnNotificationSound] = []
+        let notifications = TurnNotifications(
             defaults: defaults,
             isAppActive: { true },
             playCue: { played.append($0) }
@@ -25,7 +25,7 @@ final class TaskNotificationTests: XCTestCase {
 
         // Turn on without triggering UNUserNotificationCenter prompt in unit test:
         defaults.set(true, forKey: "task-end-notifications-enabled")
-        let enabledNotifications = TaskNotifications(
+        let enabledNotifications = TurnNotifications(
             defaults: defaults,
             isAppActive: { true },
             playCue: { played.append($0) }
@@ -66,17 +66,17 @@ final class TaskNotificationTests: XCTestCase {
         let project = UUID()
         let selected = SessionReference(projectID: project, runtimeID: RuntimeAgentProfile.antigravityRuntimeID)
         let target = SessionReference(projectID: project, runtimeID: RuntimeAgentProfile.antigravityRuntimeID)
-        let destination = try XCTUnwrap(TaskNotificationDestination(
+        let destination = try XCTUnwrap(TurnNotificationDestination(
             actionIdentifier: UNNotificationDefaultActionIdentifier, requestIdentifier: "approval:request",
-            userInfo: TaskNotificationDestination.payload(sessionID: target.id)))
+            userInfo: TurnNotificationDestination.payload(sessionID: target.id)))
         XCTAssertEqual(destination.sessionID(in: [selected, target]), target.id)
         XCTAssertNil(destination.sessionID(in: [selected]))
         XCTAssertNil(destination.turnID, "An approval must not acknowledge a completion")
 
         let turnID = UUID()
-        let completion = TaskNotificationDestination(actionIdentifier: UNNotificationDefaultActionIdentifier,
+        let completion = TurnNotificationDestination(actionIdentifier: UNNotificationDefaultActionIdentifier,
                                                      requestIdentifier: turnID.uuidString,
-                                                     userInfo: TaskNotificationDestination.payload(sessionID: target.id))
+                                                     userInfo: TurnNotificationDestination.payload(sessionID: target.id))
         XCTAssertEqual(completion?.turnID, turnID)
     }
 
@@ -84,17 +84,17 @@ final class TaskNotificationTests: XCTestCase {
         let turn = RecordedTurnRecord(status: .completed)
         var target = SessionReference(projectID: UUID(), runtimeID: RuntimeAgentProfile.antigravityRuntimeID)
         target.recordedTurns = [turn]
-        let destination = try XCTUnwrap(TaskNotificationDestination(
+        let destination = try XCTUnwrap(TurnNotificationDestination(
             actionIdentifier: UNNotificationDefaultActionIdentifier, requestIdentifier: turn.id.uuidString, userInfo: [:]))
         XCTAssertEqual(destination.sessionID(in: [target]), target.id)
         XCTAssertEqual(destination.turnID, turn.id)
     }
 
     func testDismissalAndInvalidPayloadDoNotNavigate() {
-        XCTAssertNil(TaskNotificationDestination(actionIdentifier: UNNotificationDismissActionIdentifier,
+        XCTAssertNil(TurnNotificationDestination(actionIdentifier: UNNotificationDismissActionIdentifier,
                                                 requestIdentifier: UUID().uuidString,
-                                                userInfo: TaskNotificationDestination.payload(sessionID: UUID())))
-        XCTAssertNil(TaskNotificationDestination(actionIdentifier: UNNotificationDefaultActionIdentifier,
+                                                userInfo: TurnNotificationDestination.payload(sessionID: UUID())))
+        XCTAssertNil(TurnNotificationDestination(actionIdentifier: UNNotificationDefaultActionIdentifier,
                                                 requestIdentifier: UUID().uuidString, userInfo: ["sessionID": "invalid"]))
     }
 }

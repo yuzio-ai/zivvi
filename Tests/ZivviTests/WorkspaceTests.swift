@@ -745,7 +745,8 @@ private final class WorkspaceTestRuntime: AgentRuntime, @unchecked Sendable {
         let session = try XCTUnwrap(workspace.selected?.id)
         let otherProject = await workspace.addProject(other)
         let otherSession = try XCTUnwrap(workspace.selected?.id)
-        let stale = try XCTUnwrap(workspace.projectDeletionSummary(for: id))
+        let staleSummary = try await workspace.projectDeletionSummary(for: id)
+        let stale = try XCTUnwrap(staleSummary)
         await workspace.select(session)
         workspace.viewed?.controller.draft = "preserved"
         let declined = await workspace.deleteProject(stale)
@@ -753,7 +754,8 @@ private final class WorkspaceTestRuntime: AgentRuntime, @unchecked Sendable {
 
         let began = expectation(description: "Deletion snapshot write started")
         await store.pauseNextDeletion(began: began)
-        let current = try XCTUnwrap(workspace.projectDeletionSummary(for: id))
+        let currentSummary = try await workspace.projectDeletionSummary(for: id)
+        let current = try XCTUnwrap(currentSummary)
         let deletion = Task { await workspace.deleteProject(current) }
         await fulfillment(of: [began], timeout: 2)
         let created = await workspace.createSession(in: id)
@@ -826,10 +828,10 @@ private final class WorkspaceTestRuntime: AgentRuntime, @unchecked Sendable {
         let activated = await workspace.activate(id)
         XCTAssertTrue(activated)
         let controller = try XCTUnwrap(workspace.execution(for: id))
-        XCTAssertTrue(TaskStatusSnapshot(workspace: workspace).running.isEmpty, "Idle allocations are not running tasks")
+        XCTAssertTrue(SessionStatusSnapshot(workspace: workspace).running.isEmpty, "Idle allocations are not running tasks")
 
         controller.receive(.init(instanceID: runtime.instanceID, event: .phase(.running)))
-        XCTAssertEqual(TaskStatusSnapshot(workspace: workspace).running.map(\.id), [id])
+        XCTAssertEqual(SessionStatusSnapshot(workspace: workspace).running.map(\.id), [id])
         let tool = RuntimeToolApproval(workingDirectory: root.path, operation: .command(text: "printf test", timeoutSeconds: 10))
         let requests = ["first", "second"].map {
             RuntimeInteraction(instanceID: runtime.instanceID, requestID: $0, kind: .confirm,
@@ -838,22 +840,22 @@ private final class WorkspaceTestRuntime: AgentRuntime, @unchecked Sendable {
         for request in requests {
             controller.receive(.init(instanceID: runtime.instanceID, event: .interaction(request)))
         }
-        let pending = TaskStatusSnapshot(workspace: workspace)
+        let pending = SessionStatusSnapshot(workspace: workspace)
         XCTAssertTrue(pending.running.isEmpty)
         XCTAssertEqual(pending.awaitingApproval.map(\.id), [id], "Count sessions, not individual approval prompts")
         for request in requests {
             controller.receive(.init(instanceID: runtime.instanceID, event: .interactionEnded(request.id, .answered)))
         }
-        XCTAssertTrue(TaskStatusSnapshot(workspace: workspace).awaitingApproval.isEmpty)
-        XCTAssertEqual(TaskStatusSnapshot(workspace: workspace).running.map(\.id), [id])
+        XCTAssertTrue(SessionStatusSnapshot(workspace: workspace).awaitingApproval.isEmpty)
+        XCTAssertEqual(SessionStatusSnapshot(workspace: workspace).running.map(\.id), [id])
 
         controller.receive(.init(instanceID: runtime.instanceID, event: .settled(aborted: false)))
-        XCTAssertTrue(TaskStatusSnapshot(workspace: workspace).running.isEmpty)
-        XCTAssertEqual(TaskStatusSnapshot(workspace: workspace).unreadCompletions.map(\.id), [id])
+        XCTAssertTrue(SessionStatusSnapshot(workspace: workspace).running.isEmpty)
+        XCTAssertEqual(SessionStatusSnapshot(workspace: workspace).unreadCompletions.map(\.id), [id])
         await workspace.select(id)
-        XCTAssertEqual(TaskStatusSnapshot(workspace: workspace).unreadCompletions.map(\.id), [id])
+        XCTAssertEqual(SessionStatusSnapshot(workspace: workspace).unreadCompletions.map(\.id), [id])
         await workspace.openSessionForReview(id)
-        XCTAssertTrue(TaskStatusSnapshot(workspace: workspace).unreadCompletions.isEmpty)
+        XCTAssertTrue(SessionStatusSnapshot(workspace: workspace).unreadCompletions.isEmpty)
         _ = await workspace.disconnectAll()
     }
 
@@ -1389,7 +1391,7 @@ private final class WorkspaceTestRuntime: AgentRuntime, @unchecked Sendable {
             InterfaceFontSize.preferenceKey: InterfaceFontSize.extraLarge.rawValue,
             FileOpenConfiguration.preferenceKey: FileOpenPreference.custom.rawValue,
             FileOpenConfiguration.commandKey: "legacy {path}",
-            TaskNotifications.preference: true,
+            TurnNotifications.preference: true,
         ]
         legacy.setPersistentDomain(legacyValues, forName: legacySuite)
 
@@ -1406,7 +1408,7 @@ private final class WorkspaceTestRuntime: AgentRuntime, @unchecked Sendable {
         initial.interfaceFontSize = .compact
         let fileOpen = FileOpenConfiguration(preference: .custom, customCommand: "code {path}")
         initial.fileOpen = fileOpen
-        current.set(true, forKey: TaskNotifications.preference)
+        current.set(true, forKey: TurnNotifications.preference)
 
         let restored = AppSettings(defaults: current, arguments: [], applicationSupport: root)
         XCTAssertEqual(restored.interfaceLanguage, .simplifiedChinese)

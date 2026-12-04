@@ -550,7 +550,7 @@ private struct ComposerPreferenceSettings: View {
 }
 
 private struct NotificationSettings: View {
-    let notifications: TaskNotifications
+    let notifications: TurnNotifications
 
     var body: some View {
         VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
@@ -559,8 +559,8 @@ private struct NotificationSettings: View {
                 set: { notifications.setEnabled($0) }
             )) {
                 VStack(alignment: .leading, spacing: ZivviSpacing.dialogLabelGap) {
-                    Text("任务通知").zivviFont(.body, weight: .semibold)
-                    Text("等待工具审批、任务完成或失败时播放提示音；Zivvi 在后台时还会发送系统通知。")
+                    Text("会话通知").zivviFont(.body, weight: .semibold)
+                    Text("等待工具审批、轮次完成或失败时播放提示音；Zivvi 在后台时还会发送系统通知。")
                         .zivviFont(.callout).foregroundStyle(ZivviTheme.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 }

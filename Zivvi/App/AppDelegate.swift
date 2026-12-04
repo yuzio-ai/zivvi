@@ -24,10 +24,10 @@ import UserNotifications
     @ObservationIgnored private var quitHold: Task<Void, Never>?
     @ObservationIgnored private var heldQuitKey: UInt16?
     @ObservationIgnored private var workspaceLock: WorkspaceLaunchLock?
-    @ObservationIgnored private var taskStatusMenu: TaskStatusMenu?
+    @ObservationIgnored private var sessionStatusMenu: SessionStatusMenu?
     @ObservationIgnored private weak var workbenchWindow: NSWindow?
     @ObservationIgnored private var pendingReveal = false
-    @ObservationIgnored private var pendingNotificationDestination: TaskNotificationDestination?
+    @ObservationIgnored private var pendingNotificationDestination: TurnNotificationDestination?
     @ObservationIgnored private var approved = false
     @ObservationIgnored private var terminating = false
     @ObservationIgnored private var terminationRequest: (restarting: Bool, onCancel: () -> Void)?
@@ -80,7 +80,7 @@ import UserNotifications
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard !isHostingUnitTests else { return }
-        if workspaceLock != nil || startupError != nil { taskStatusMenu = TaskStatusMenu(appDelegate: self) }
+        if workspaceLock != nil || startupError != nil { sessionStatusMenu = SessionStatusMenu(appDelegate: self) }
         quitShortcutMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] event in
@@ -94,8 +94,8 @@ import UserNotifications
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        taskStatusMenu?.remove()
-        taskStatusMenu = nil
+        sessionStatusMenu?.remove()
+        sessionStatusMenu = nil
         cancelQuitShortcut()
         if let quitShortcutMonitor { NSEvent.removeMonitor(quitShortcutMonitor) }
         quitShortcutMonitor = nil
@@ -103,13 +103,13 @@ import UserNotifications
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let request = response.notification.request
-        guard let destination = TaskNotificationDestination(actionIdentifier: response.actionIdentifier,
+        guard let destination = TurnNotificationDestination(actionIdentifier: response.actionIdentifier,
                                                             requestIdentifier: request.identifier,
                                                             userInfo: request.content.userInfo) else { return }
         await openNotificationDestination(destination)
     }
 
-    private func openNotificationDestination(_ destination: TaskNotificationDestination) async {
+    private func openNotificationDestination(_ destination: TurnNotificationDestination) async {
         guard !terminating, !approved else { return }
         if let workspace {
             if let id = destination.sessionID(in: workspace.state.sessions) {

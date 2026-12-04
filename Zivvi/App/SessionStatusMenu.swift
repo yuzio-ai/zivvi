@@ -3,7 +3,7 @@ import CoreText
 import Observation
 import OrchestrationCore
 
-struct TaskStatusSnapshot {
+struct SessionStatusSnapshot {
     var running: [SessionReference] = []
     var awaitingApproval: [SessionReference] = []
     var unreadCompletions: [SessionReference] = []
@@ -22,7 +22,7 @@ struct TaskStatusSnapshot {
     }
 }
 
-@MainActor final class TaskStatusMenu: NSObject, NSMenuDelegate {
+@MainActor final class SessionStatusMenu: NSObject, NSMenuDelegate {
     private struct Destination {
         let sessionID: UUID
         let acknowledgesCompletion: Bool
@@ -48,7 +48,7 @@ struct TaskStatusSnapshot {
 
     private func refreshLabel() {
         let snapshot = withObservationTracking {
-            TaskStatusSnapshot(workspace: appDelegate?.workspace)
+            SessionStatusSnapshot(workspace: appDelegate?.workspace)
         } onChange: { [weak self] in
             // Observation fires before the mutation; read after it on the main actor.
             Task { @MainActor in self?.refreshLabel() }
@@ -110,12 +110,12 @@ struct TaskStatusSnapshot {
         menu.addItem(.separator())
 
         let workspace = appDelegate?.workspace
-        let snapshot = TaskStatusSnapshot(workspace: workspace)
+        let snapshot = SessionStatusSnapshot(workspace: workspace)
         let projectNames = Dictionary((workspace?.state.projects ?? []).map { ($0.id, $0.displayName) },
                                       uniquingKeysWith: { first, _ in first })
         addGroup(String(localized: "运行中"), sessions: snapshot.running, projectNames: projectNames)
         addGroup(String(localized: "待审批"), sessions: snapshot.awaitingApproval, projectNames: projectNames)
-        addGroup(String(localized: "已完成"), sessions: snapshot.unreadCompletions,
+        addGroup(String(localized: "轮次已完成"), sessions: snapshot.unreadCompletions,
                  projectNames: projectNames, acknowledgesCompletion: true)
     }
 

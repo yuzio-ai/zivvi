@@ -77,7 +77,7 @@ struct ACPNewAgentVerification: Sendable {
 
     private static let antigravityQuotaPreference = "show-antigravity-quota"
     private let defaults: UserDefaults
-    let notifications: TaskNotifications
+    let notifications: TurnNotifications
     var showsAntigravityQuota: Bool {
         didSet { defaults.set(showsAntigravityQuota, forKey: Self.antigravityQuotaPreference) }
     }
@@ -179,7 +179,7 @@ struct ACPNewAgentVerification: Sendable {
         self.probeACPHandshake = probeACPHandshake
         self.defaults = defaults
         self.composerSendShortcut = composerSendShortcut ?? .saved(in: defaults)
-        notifications = TaskNotifications(defaults: defaults)
+        notifications = TurnNotifications(defaults: defaults)
         showsAntigravityQuota = defaults.bool(forKey: Self.antigravityQuotaPreference)
         launchDirectoryRestored = RelaunchWorkingDirectory.restore()
         launchDirectory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)

@@ -144,7 +144,14 @@ struct ProjectSettingsView: View {
                 ProjectDeletionSection(reason: workspace.projectDeletionBlockReason(for: project.id),
                                        failure: state.deletionFailures[project.id], disabled: state.operationPending) {
                     state.deletionFailures[project.id] = nil
-                    deletion = workspace.projectDeletionSummary(for: project.id)
+                    Task {
+                        do {
+                            let summary = try await workspace.projectDeletionSummary(for: project.id)
+                            if self.project?.id == project.id { deletion = summary }
+                        } catch {
+                            state.deletionFailures[project.id] = String(localized: "无法读取项目删除范围。请重试。")
+                        }
+                    }
                 }
             } else {
                 SettingsControlRow {
@@ -183,7 +190,7 @@ struct ProjectSettingsView: View {
         .sheet(item: $deletion) { summary in
             FlatConfirmation(request: ConfirmationRequest(
                 title: "删除项目「\(summary.name)」？",
-                message: "\(summary.path)\n\n将移除此项目及其在 Zivvi 中的偏好、会话条目和草稿。共有 \(summary.sessionCount) 个会话，\(summary.draftCount) 个会话含草稿。\n\n磁盘上的项目文件和智能体的远端历史会保留。",
+                message: "\(summary.path)\n\n将移除此项目及其在 Zivvi 中的偏好、会话条目和草稿。共有 \(summary.sessionCount) 个会话，\(summary.draftCount) 个会话含草稿。另有 \(summary.taskRevisions.count) 个任务，其验收和变更记录也会删除。\n\n磁盘上的项目文件和智能体的远端历史会保留。",
                 confirmTitle: "删除项目", defaultsToCancel: true
             ) {
                 deletion = nil

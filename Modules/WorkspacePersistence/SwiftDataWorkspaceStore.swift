@@ -4,8 +4,8 @@ import SwiftData
 import OrchestrationCore
 
 enum WorkspaceSchema: VersionedSchema {
-    static var versionIdentifier: Schema.Version { .init(2, 0, 0) }
-    static var models: [any PersistentModel.Type] { [Library.self, HistoryStreamEntity.self, HistoryMessageEntity.self, HistoryTurnEntity.self, HistoryReceiptEntity.self] }
+    static var versionIdentifier: Schema.Version { .init(3, 0, 0) }
+    static var models: [any PersistentModel.Type] { [Library.self, HistoryStreamEntity.self, HistoryMessageEntity.self, HistoryTurnEntity.self, HistoryReceiptEntity.self, WorkTaskRow.self, WorkOperationRow.self, WorkEvidenceRow.self] }
     @Model final class Library {
         @Attribute(.unique) var key: String
         var revision: Int64
@@ -21,10 +21,16 @@ public actor SwiftDataWorkspaceStore: WorkspaceStore, CanonicalHistoryStore {
     let assetDirectory: URL
     private let writerLockURL: URL
     private var loadedRevision: Int64?
+    private var committedProjects: Set<UUID> = []
+    private var committedSessionOwners: [UUID: UUID] = [:]
     private var committedSegments: Set<HistorySegment>?
     private var recordedHandoffs: [HistorySegment: [UUID: DeliveryState]] = [:]
     private var writableSegments: Set<HistorySegment> = []
     private var context: ModelContext?
+    var taskTransactionCheckpoint: (@Sendable (TaskTransactionBoundary) throws -> Void)?
+    func setTaskCheckpoint(_ checkpoint: (@Sendable (TaskTransactionBoundary) throws -> Void)?) {
+        taskTransactionCheckpoint = checkpoint
+    }
     public init(url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         // The app launch record lock must never be opened or closed by the store.
@@ -78,13 +84,34 @@ public actor SwiftDataWorkspaceStore: WorkspaceStore, CanonicalHistoryStore {
         guard let value = values.first else { return .init() }
         let snapshot = try JSONDecoder().decode(WorkspaceSnapshot.self, from: value.payload)
         guard snapshot.version == WorkspaceSnapshot.currentVersion, snapshot.revision == value.revision else { throw RuntimeStorageError.invalid }
+        committedProjects = Set(snapshot.projects.map(\.id))
+        committedSessionOwners = try Self.sessionOwners(in: snapshot)
         recordedHandoffs = Self.handoffReceipts(in: snapshot)
         loadedRevision = snapshot.revision
         committedSegments = Set(snapshot.sessions.flatMap(\.historySegments))
         writableSegments = Self.writableSegments(in: snapshot)
         return snapshot
     }
+    private static func sessionOwners(in snapshot: WorkspaceSnapshot) throws -> [UUID: UUID] {
+        var owners: [UUID: UUID] = [:]
+        let projects = Set(snapshot.projects.map(\.id))
+        guard projects.count == snapshot.projects.count else { throw RuntimeStorageError.invalid }
+        for session in snapshot.sessions {
+            guard projects.contains(session.projectID),
+                  owners.updateValue(session.projectID, forKey: session.id) == nil else { throw RuntimeStorageError.invalid }
+        }
+        return owners
+    }
+
     public func save(_ snapshot: WorkspaceSnapshot) throws {
+        try saveWorkspace(snapshot, confirming: nil)
+    }
+
+    public func save(_ snapshot: WorkspaceSnapshot, confirming deletion: ProjectDeletionSummary?) async throws {
+        try saveWorkspace(snapshot, confirming: deletion)
+    }
+
+    private func saveWorkspace(_ snapshot: WorkspaceSnapshot, confirming deletion: ProjectDeletionSummary?) throws {
         guard snapshot.version == WorkspaceSnapshot.currentVersion else { throw RuntimeStorageError.invalid }
         let lock = try lockWrites()
         defer { close(lock) }
@@ -92,6 +119,11 @@ public actor SwiftDataWorkspaceStore: WorkspaceStore, CanonicalHistoryStore {
         let priorSegments: Set<HistorySegment>
         if let committedSegments { priorSegments = committedSegments }
         else { priorSegments = Set(try load().sessions.flatMap(\.historySegments)) }
+        let projects = Set(snapshot.projects.map(\.id))
+        let owners = try Self.sessionOwners(in: snapshot)
+        guard owners.allSatisfy({ id, project in committedSessionOwners[id].map { $0 == project } ?? true }) else {
+            throw RuntimeStorageError.invalid
+        }
         let receipts = Self.handoffReceipts(in: snapshot)
         let removed = priorSegments.subtracting(nextSegments)
         let active = Self.writableSegments(in: snapshot)
@@ -103,6 +135,10 @@ public actor SwiftDataWorkspaceStore: WorkspaceStore, CanonicalHistoryStore {
             if let record = existing.first {
                 // A delayed autosave must not replace a newer durable checkpoint.
                 guard snapshot.revision > record.revision, loadedRevision == record.revision else { throw RuntimeStorageError.stale }
+                if !removed.isEmpty || !committedProjects.isSubset(of: projects) {
+                    let prior = try JSONDecoder().decode(WorkspaceSnapshot.self, from: record.payload)
+                    try removeTaskReferences(from: prior, to: snapshot, confirmation: deletion, context: context)
+                }
                 record.payload = payload; record.revision = snapshot.revision
             } else { context.insert(WorkspaceSchema.Library(revision: snapshot.revision, payload: payload)) }
             for (segment, decisions) in receipts {
@@ -117,6 +153,8 @@ public actor SwiftDataWorkspaceStore: WorkspaceStore, CanonicalHistoryStore {
             try context.save()
             loadedRevision = snapshot.revision
             recordedHandoffs = receipts
+            committedProjects = projects
+            committedSessionOwners = owners
             committedSegments = nextSegments
             writableSegments = active
             for segment in removed { try? FileManager.default.removeItem(at: segmentAssetDirectory(segment)) }

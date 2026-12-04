@@ -4,7 +4,7 @@ import UserNotifications
 import AgentRuntimeCore
 import OrchestrationCore
 
-enum TaskNotificationDestination: Equatable, Sendable {
+enum TurnNotificationDestination: Equatable, Sendable {
     case session(UUID, turnID: UUID?), legacyTurn(UUID)
 
     private static let sessionKey = "sessionID"
@@ -41,7 +41,7 @@ enum TaskNotificationDestination: Equatable, Sendable {
     }
 }
 
-enum TaskNotificationSound: Equatable, Sendable {
+enum TurnNotificationSound: Equatable, Sendable {
     case completed, failed, approval
 
     var soundName: NSSound.Name {
@@ -53,12 +53,12 @@ enum TaskNotificationSound: Equatable, Sendable {
     }
 }
 
-@MainActor @Observable final class TaskNotifications {
+@MainActor @Observable final class TurnNotifications {
     static let preference = "task-end-notifications-enabled"
     private let defaults: UserDefaults
     private let center = UNUserNotificationCenter.current()
     private let isAppActive: @MainActor () -> Bool
-    private let playCue: @MainActor (TaskNotificationSound) -> Void
+    private let playCue: @MainActor (TurnNotificationSound) -> Void
     private var permissionRequest: Task<Void, Never>?
     private var refreshID = UUID()
     private(set) var enabled: Bool
@@ -69,7 +69,7 @@ enum TaskNotificationSound: Equatable, Sendable {
     init(
         defaults: UserDefaults = .standard,
         isAppActive: @escaping @MainActor () -> Bool = { NSApp.isActive },
-        playCue: (@MainActor (TaskNotificationSound) -> Void)? = nil
+        playCue: (@MainActor (TurnNotificationSound) -> Void)? = nil
     ) {
         self.defaults = defaults
         self.isAppActive = isAppActive
@@ -77,7 +77,7 @@ enum TaskNotificationSound: Equatable, Sendable {
         enabled = defaults.bool(forKey: Self.preference)
     }
 
-    private static func defaultPlayCue(_ kind: TaskNotificationSound) {
+    private static func defaultPlayCue(_ kind: TurnNotificationSound) {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
               let sound = NSSound(named: kind.soundName) else { return }
         sound.stop()
@@ -125,10 +125,10 @@ enum TaskNotificationSound: Equatable, Sendable {
         guard turn.endedAt != nil else { return }
         switch turn.status {
         case .completed:
-            post(id: turn.id.uuidString, sessionID: sessionID, title: String(localized: "任务已完成"),
-                 body: String(localized: "返回 Zivvi 查看任务结果。"), sound: .completed)
+            post(id: turn.id.uuidString, sessionID: sessionID, title: String(localized: "轮次已完成"),
+                 body: String(localized: "返回 Zivvi 查看轮次结果。"), sound: .completed)
         case .failed:
-            post(id: turn.id.uuidString, sessionID: sessionID, title: String(localized: "任务执行失败"),
+            post(id: turn.id.uuidString, sessionID: sessionID, title: String(localized: "轮次执行失败"),
                  body: String(localized: "返回 Zivvi 查看失败详情。"), sound: .failed)
         case .running, .stopped, .uncertain: break
         }
@@ -143,7 +143,7 @@ enum TaskNotificationSound: Equatable, Sendable {
     }
 
     private func post(id: String, sessionID: UUID, title: String, body: String,
-                      sound: TaskNotificationSound,
+                      sound: TurnNotificationSound,
                       isRelevant: @escaping @MainActor () -> Bool = { true }) {
         guard enabled, isRelevant() else { return }
         if isAppActive() {
@@ -156,7 +156,7 @@ enum TaskNotificationSound: Equatable, Sendable {
         content.title = title
         content.body = body
         content.sound = .default
-        content.userInfo = TaskNotificationDestination.payload(sessionID: sessionID)
+        content.userInfo = TurnNotificationDestination.payload(sessionID: sessionID)
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
         Task {
             let settings = await center.notificationSettings()

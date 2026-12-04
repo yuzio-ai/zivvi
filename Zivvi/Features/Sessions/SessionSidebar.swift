@@ -781,7 +781,7 @@ enum SidebarCardIndicator: Equatable {
         case .status(.blocked): String(localized: "进程清理待核实 · 已阻止继续执行")
         case .status(.historyIssue): String(localized: "历史读取异常或尾部未写完")
         case .status(let status): String(localized: status.label)
-        case .unreadCompletion: String(localized: "任务已完成，尚未查看")
+        case .unreadCompletion: String(localized: "轮次已完成，尚未查看")
         case .reminderDue: String(localized: "提醒已到期")
         case .reminderSnoozed(let date): String(localized: "暂缓至 \(date.formatted(date: .abbreviated, time: .shortened))")
         }

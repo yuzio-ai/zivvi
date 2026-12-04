@@ -183,6 +183,7 @@ extension SwiftDataWorkspaceStore {
                 }
             }
             for turn in batch.turns { try upsertTurn(turn, stream: stream, replay: batch.replay) }
+            try reconcileTaskEvidence(in: batch.segment, context: context)
             try context.save()
         } catch {
             context.rollback()
@@ -265,8 +266,12 @@ extension SwiftDataWorkspaceStore {
 
     public func historyChildren(_ segment: HistorySegment) throws -> [HistoryChild] {
         resetContext()
+        return try children(segment, in: modelContext())
+    }
+
+    func children(_ segment: HistorySegment, in context: ModelContext) throws -> [HistoryChild] {
         let key = segmentKey(segment)
-        let rows = try modelContext().fetch(FetchDescriptor<HistoryStreamEntity>(predicate: #Predicate { $0.segment == key },
+        let rows = try context.fetch(FetchDescriptor<HistoryStreamEntity>(predicate: #Predicate { $0.segment == key },
                                                                                   sortBy: [SortDescriptor(\.key)]))
         return try rows.compactMap { try $0.child.map { try JSONDecoder().decode(HistoryChild.self, from: $0) } }
     }
@@ -286,10 +291,14 @@ extension SwiftDataWorkspaceStore {
 
     public func historyMessage(_ ref: HistoryMessageReference) throws -> HistoryMessage? {
         resetContext()
+        return try historyMessage(ref, in: modelContext())
+    }
+
+    func historyMessage(_ ref: HistoryMessageReference, in context: ModelContext) throws -> HistoryMessage? {
         let id = ref.messageID
         let stream = streamKey(ref.segment, ref.childID)
         let query = FetchDescriptor<HistoryMessageEntity>(predicate: #Predicate { $0.id == id && $0.stream == stream })
-        return try modelContext().fetch(query).first.map(readMessage)
+        return try context.fetch(query).first.map(readMessage)
     }
 
     private func readMessage(_ row: HistoryMessageEntity) throws -> HistoryMessage {
@@ -342,9 +351,13 @@ extension SwiftDataWorkspaceStore {
 
     public func historyTurn(_ ref: HistoryTurnReference) throws -> HistoryTurn? {
         resetContext()
+        return try historyTurn(ref, in: modelContext())
+    }
+
+    func historyTurn(_ ref: HistoryTurnReference, in context: ModelContext) throws -> HistoryTurn? {
         let key = streamKey(ref.segment, ref.childID) + ":" + ref.turnID.uuidString
         let query = FetchDescriptor<HistoryTurnEntity>(predicate: #Predicate { $0.key == key })
-        guard let row = try modelContext().fetch(query).first else { return nil }
+        guard let row = try context.fetch(query).first else { return nil }
         return HistoryTurn(ordinal: row.ordinal, record: try JSONDecoder().decode(RecordedTurnRecord.self, from: row.payload))
     }
 

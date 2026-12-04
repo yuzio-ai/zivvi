@@ -18,6 +18,7 @@ public struct ProjectDeletionSummary: Identifiable, Equatable, Sendable {
     public let name: String
     public let path: String
     public let sessionCount: Int
+    public let taskRevisions: [UUID: Int]
     public let draftCount: Int
 }
 
@@ -137,6 +138,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         agentConnectionStatuses[agentID] = status
     }
     @ObservationIgnored private let store: any WorkspaceStore
+    public let tasks: (any TaskWorkspace)?
     public let history: (any HistoryReader)?
     @ObservationIgnored private let historyWriter: WorkspaceHistoryWriter?
 
@@ -220,6 +222,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         self.store = store; self.clock = clock; self.runtimeFactory = runtimeFactory
         self.inspectRuntimeModels = inspectRuntimeModels; self.validateWorktree = validateWorktree
         self.verifyHandoffCleanup = verifyHandoffCleanup
+        tasks = store as? any TaskWorkspace
         history = store as? any CanonicalHistoryStore
         historyWriter = (store as? any CanonicalHistoryStore).map(WorkspaceHistoryWriter.init)
         historyWriter?.onFailure = { [weak self] in self?.reportSaveFailure() }
@@ -344,11 +347,12 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         }
     }
 
-    public func projectDeletionSummary(for id: UUID) -> ProjectDeletionSummary? {
+    public func projectDeletionSummary(for id: UUID) async throws -> ProjectDeletionSummary? {
+        let revisions = try await store.taskRevisions(in: id)
         guard let project = state.projects.first(where: { $0.id == id }) else { return nil }
         let sessions = state.sessions.filter { $0.projectID == id }
         return .init(id: id, name: project.displayName, path: project.path,
-                     sessionCount: sessions.count, draftCount: sessions.count(where: { hasDraft($0) }))
+                     sessionCount: sessions.count, taskRevisions: revisions, draftCount: sessions.count(where: { hasDraft($0) }))
     }
 
     public func projectDeletionBlockReason(for id: UUID) -> String? {
@@ -367,8 +371,8 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
 
     @discardableResult public func deleteProject(_ confirmed: ProjectDeletionSummary) async -> ProjectOperationFeedback? {
         let id = confirmed.id
-        guard projectDeletionSummary(for: id) == confirmed else {
-            return .init(message: String(localized: "项目或会话列表已有变化，请重新确认删除。", bundle: #bundle), warning: true)
+        guard (try? await projectDeletionSummary(for: id)) == confirmed else {
+            return .init(message: String(localized: "项目、任务或会话列表已有变化，请重新确认删除。", bundle: #bundle), warning: true)
         }
         if let reason = projectDeletionBlockReason(for: id) { return .init(message: reason, warning: true) }
         let sessionIDs = Set(state.sessions.lazy.filter { $0.projectID == id }.map(\.id))
@@ -385,11 +389,15 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                 return .init(message: String(localized: "请先确认此会话的运行时已清理。", bundle: #bundle), warning: true)
             }
         }
-        guard await saveSnapshot(applying: { snapshot in
+        var deletionChanged = false
+        guard await saveSnapshot(validating: { true }, deletion: confirmed, onDeletionConflict: { deletionChanged = true }, applying: { snapshot in
             snapshot.projects.removeAll { $0.id == id }
             snapshot.sessions.removeAll { $0.projectID == id }
             if let selected = snapshot.selectedSessionID, sessionIDs.contains(selected) { snapshot.selectedSessionID = nil }
         }) else {
+            if deletionChanged {
+                return .init(message: String(localized: "项目、任务或会话列表已有变化，请重新确认删除。", bundle: #bundle), warning: true)
+            }
             return .init(message: storageError ?? String(localized: "无法删除项目。请重试。", bundle: #bundle), warning: true)
         }
         if let viewed, sessionIDs.contains(viewed.id) { clearViewedSession(viewed.id) }
@@ -2150,8 +2158,8 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         await saveSnapshot(validating: { true }, applying: change)
     }
 
-    private func saveSnapshot(validating validate: () -> Bool,
-                              applying change: ((inout WorkspaceSnapshot) -> Void)?) async -> Bool {
+    private func saveSnapshot(validating validate: () -> Bool, deletion: ProjectDeletionSummary? = nil,
+                              onDeletionConflict: (() -> Void)? = nil, applying change: ((inout WorkspaceSnapshot) -> Void)?) async -> Bool {
         guard initialized else { return false }
         if savingSnapshot {
             await withCheckedContinuation { snapshotWaiters.append($0) }
@@ -2178,11 +2186,14 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         var snapshot = state
         change?(&snapshot)
         do {
-            try await store.save(snapshot)
+            try await store.save(snapshot, confirming: deletion)
             // Other sessions can still change while the store is writing.
             change?(&state)
             storageError = nil
             return true
+        } catch is ProjectDeletionConflict {
+            onDeletionConflict?()
+            return false
         } catch {
             reportSaveFailure()
             return false

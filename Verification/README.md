@@ -114,3 +114,17 @@ Scripts/run-isolated-verify.sh --tool acp-compat-probe -- --suite real --command
 1. 用 `mktemp -d "${TMPDIR:-/tmp}/zivvi-<task>-XXXXXX"` 创建单一根目录并保存到 `SANDBOX_DIR`。将临时源码、DerivedData、App、夹具、日志和测试结果放在该目录内。
 2. 用 `trap 'rm -rf "$SANDBOX_DIR"' EXIT` 绑定退出清理。退出前按本节规则导出证据。
 3. 交付前确认临时目录及其中的 `Zivvi.app` 已删除。若启动过临时 App，按本节规则处理 LaunchServices 注册。
+
+### 可信任务领域
+
+`Scripts/run-isolated-verify.sh --scheme Zivvi --action test --only-testing ZivviTests/TaskWorkspaceTests` 覆盖 TW-04～09 和 TW-10 的已提交投影。按影响面同时选择 CanonicalHistoryStoreTests、SessionHistoryCaptureTests、SessionHandoffTests、WorkspaceTests 和 TurnNotificationTests。夹具位于 [WorkTaskFixtures](../Modules/OrchestrationCore/TaskWorkspace/WorkTaskFixtures.swift)，实现与适配器边界见[领域契约](../docs/design/task-management.md)。
+
+进程中断探针在同一个隔离目录内使用 Debug 框架和全新的数据库。分别在 SwiftData save 前、save 成功后以指定退出码直接退出进程，然后由另一个进程验证未提交操作查空、已提交操作可重放及任务只有一条变更。运行入口如下。
+
+```sh
+Scripts/run-isolated-verify.sh -- bash -ec '
+  xcodebuild -project Zivvi.xcodeproj -scheme Zivvi -configuration Debug \
+    -derivedDataPath "$ZIVVI_DERIVED_DATA" build-for-testing
+  Scripts/verify-task-transaction-crash.sh
+'
+```

@@ -518,9 +518,18 @@ public struct WorkspaceSnapshot: Codable, Sendable {
 public protocol WorkspaceStore: Sendable {
     func load() async throws -> WorkspaceSnapshot
     func save(_ snapshot: WorkspaceSnapshot) async throws
+    func taskRevisions(in project: UUID) async throws -> [UUID: Int]
+    func save(_ snapshot: WorkspaceSnapshot, confirming deletion: ProjectDeletionSummary?) async throws
     func collectUnreferencedHistoryAssets() async throws
 }
 
+public enum ProjectDeletionConflict: Error { case changed }
+
 public extension WorkspaceStore {
+    func taskRevisions(in project: UUID) async throws -> [UUID: Int] { [:] }
+    func save(_ snapshot: WorkspaceSnapshot, confirming deletion: ProjectDeletionSummary?) async throws {
+        guard deletion?.taskRevisions.isEmpty != false else { throw ProjectDeletionConflict.changed }
+        try await save(snapshot)
+    }
     func collectUnreferencedHistoryAssets() async throws {}
 }

@@ -678,12 +678,12 @@
         }
       }
     },
-    "项目或会话列表已有变化，请重新确认删除。" : {
+    "项目、任务或会话列表已有变化，请重新确认删除。" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The project or its sessions changed. Review the deletion details and confirm again."
+            "value" : "The project, tasks, or sessions changed. Review the deletion details and confirm again."
           }
         }
       }
