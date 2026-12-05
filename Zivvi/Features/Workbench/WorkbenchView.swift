@@ -59,6 +59,18 @@ struct WorkbenchView: View {
     @State private var gitStore: GitStatusStore
     @State private var navigatorModel: ProjectNavigatorModel
     @State private var dashboard = TaskDashboardModel()
+    @State private var guidanceSelections: [HistorySegment: WorkContext] = [:]
+    @State private var readableGuidanceHistory: HistorySegment?
+    @State private var guidanceTap: String?
+    @State private var planSummary: (key: String, excerpt: String)?
+    @State private var planReadGeneration = 0
+    private struct PlanRead: Equatable {
+        let entry: GuidanceEntry?
+        let generation: Int
+    }
+    @State private var pendingGuidanceNavigation: GuidanceEntry?
+    @State private var handoffRoute: GuidanceHandoffRoute?
+    @State private var guidanceFeedback: (token: UUID, segment: HistorySegment, text: String, failed: Bool)?
     @State private var tabsModel: WorkbenchTabsModel
 
     @State private var readingPositions: WindowTranscriptPositions
@@ -102,6 +114,40 @@ struct WorkbenchView: View {
 
     private var observedWindowContent: some View {
         windowWithEditorObservers
+            .task(id: guidanceOwnership) { await restoreGuidance() }
+            .onChange(of: tabsModel.navigationRevision) {
+                guard let entry = pendingGuidanceNavigation else { return }
+                if entry.item.action == .handoff {
+                    if handoffRoute?.matches(entry, destination: tabsModel.activeDestination, navigation: tabsModel.navigationRevision) != true {
+                        settleGuidanceNavigation(entry, success: false)
+                    }
+                } else if tabsModel.activeDestination != .tasks { settleGuidanceNavigation(entry, success: false) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .workPlanSourcesDidChange).receive(on: RunLoop.main)) { note in
+                guard let changed = note.object as? Set<HistoryMessageReference>,
+                      let entry = visiblePlan, case let .create(source, _, _, _) = entry.item.action,
+                      changed.contains(source) else { return }
+                planSummary = nil
+                planReadGeneration &+= 1
+            }
+            .task(id: PlanRead(entry: visiblePlan, generation: planReadGeneration)) {
+                planSummary = nil
+                guard let entry = visiblePlan, case let .create(_, hash, _, _) = entry.item.action,
+                      let reader = workspace.history,
+                      let text = try? await settings.semanticGuidance.planText(for: entry, reader: reader),
+                      let summary = GuidancePresentation.planExcerpt(text, matching: hash),
+                      !Task.isCancelled, visiblePlan == entry else { return }
+                planSummary = (entry.item.key, summary)
+            }
+            .task(id: guidanceHistoryTarget) {
+                let segment = guidanceHistoryTarget
+                readableGuidanceHistory = nil
+                guard let segment, let history = workspace.history else { return }
+                let readable = await hasGuidanceHistory(segment, reader: history)
+                if !Task.isCancelled, guidanceHistoryTarget == segment, readable {
+                    readableGuidanceHistory = segment
+                }
+            }
             .task(id: workspace.state.projects) {
                 await dashboard.watch(projects: workspace.state.projects, domain: workspace.tasks)
             }
@@ -670,6 +716,11 @@ struct WorkbenchView: View {
                         }) else { return }
                         tabsModel.openHistory(WorkHistoryLocation(projectID: item.context.projectID, anchor: item.anchor, origin: item.context).pinRoot(in: session))
                     }
+                    .task(id: pendingGuidanceNavigation?.operationID) {
+                        if let entry = pendingGuidanceNavigation, [.review, .choosePhase].contains(entry.item.action) {
+                            await verifyGuidanceNavigation(entry, forDashboard: true)
+                        }
+                    }
                     TaskGrantBar(workspace: workspace, settings: settings, task: dashboard.selectedTask)
                 }
             } else if let location = tabsModel.activeHistory {
@@ -677,6 +728,13 @@ struct WorkbenchView: View {
             } else if let viewed = workspace.viewed {
                 SessionDetail(workspace: workspace, settings: settings, presentation: viewed,
                               taskNotices: taskNotices(for: viewed),
+                              guidedHandoff: handoffRoute,
+                              handoffPresentation: { route, shown in
+                                  guard let entry = pendingGuidanceNavigation, handoffRoute == route,
+                                        route.operation == entry.operationID else { return }
+                                  if shown { await verifyGuidanceNavigation(entry, forDashboard: false) }
+                                  else { settleGuidanceNavigation(entry, success: false) }
+                              },
                               openSavedChild: { child in
                                   guard let session = workspace.state.sessions.first(where: { $0.id == viewed.id }),
                                         session.historySegments.contains(child.segment) else { return }
@@ -728,7 +786,221 @@ struct WorkbenchView: View {
         guard let session = workspace.state.sessions.first(where: { $0.id == view.id }) else { return [] }
         let current = settings.taskTools.confirmedContext(for: session, instance: view.controller.runtimeInstanceID)
         let relations = dashboard.relations(projectID: session.projectID, anchor: .session(session.id), current: current)
-        return ComposerNoticeItem.taskRelations(relations) { showTask($0) }
+        let segment = session.activeHistorySegment
+        let selectable = dashboard.relations(projectID: session.projectID, anchor: .segment(segment), current: current)
+        let options = liveGuidanceSession(segment) != nil && current == nil && selectable.count > 1 ? selectable : []
+        let notices = ComposerNoticeItem.taskRelations(relations, guidanceOptions: options, chooseGuidance: { chosen in
+            guard liveGuidanceSession(segment) != nil else { return }
+            guidanceSelections[segment] = chosen
+        }) { showTask($0) }
+        return notices + [guidanceNotice(session, view: view)].compactMap { $0 }
+    }
+
+    private var visiblePlan: GuidanceEntry? {
+        guard let ref = workspace.selected, liveGuidanceSession(ref.activeHistorySegment) != nil,
+              let view = workspace.viewed else { return nil }
+        let entries = settings.guidance.entries
+        let projection = GuidancePresentation.select(derived: ruleGuidance(for: ref, view: view), entries: entries, session: ref,
+                                                    canCreate: { settings.semanticGuidance.canCreate($0, workspace: workspace) })
+        guard let (selected, state) = projection, state == .available, case .create = selected.item.action else { return nil }
+        return entries[selected.item.key]
+    }
+
+    private func hasGuidanceHistory(_ segment: HistorySegment, reader: any HistoryReader) async -> Bool {
+        do {
+            if try await !reader.historyTail(segment, childID: nil, before: nil, limit: 1).messages.isEmpty { return true }
+            return try await !reader.historyTurns(segment, childID: nil, after: nil, limit: 1).isEmpty
+        } catch { return false }
+    }
+
+    private var guidanceHistoryTarget: HistorySegment? {
+        guard let viewed = workspace.viewed, let ref = workspace.state.sessions.first(where: { $0.id == viewed.id }),
+              !handoffCandidates(for: ref).isEmpty, liveGuidanceSession(ref.activeHistorySegment) != nil else { return nil }
+        return ref.activeHistorySegment
+    }
+
+    private var guidanceOwnership: [String] {
+        guard workspace.initialized else { return [] }
+        return ["loaded"] + workspace.state.projects.map { $0.id.uuidString } +
+            workspace.state.sessions.map { $0.id.uuidString + $0.projectID.uuidString }
+    }
+
+    private func restoreGuidance() async {
+        guard workspace.initialized else { return }
+        do {
+            let journal = settings.guidance
+            try journal.prune(sessions: workspace.state.sessions, projects: workspace.state.projects)
+            guard let domain = workspace.tasks else { return }
+            for entry in journal.entries.values where (entry.state == .unknown || (entry.state == .processing && journal.storageFailed)) {
+                do { try await journal.recover(entry, domain: domain) } catch { continue }
+            }
+        } catch {
+            // Original intent/receipt remains intact. The UI can query it again.
+        }
+    }
+
+    private func liveGuidanceSession(_ segment: HistorySegment) -> SessionReference? {
+        guard !preparingToQuit, modal == nil, actionAfterSheet == nil, imagePreview == nil,
+              tabsModel.activeDestination == .session(segment.sessionID), workspace.viewed?.id == segment.sessionID,
+              workspace.initialized, workspace.storageError == nil,
+              let ref = workspace.state.sessions.first(where: { $0.id == segment.sessionID }),
+              ref.activeHistorySegment == segment, ref.archivedAt == nil, ref.remoteHistoryDeleted != true else { return nil }
+        return ref
+    }
+
+    private func handoffCandidates(for ref: SessionReference) -> [String] {
+        guard !workspace.isRuntimeAvailable(ref.runtimeID), workspace.canConfigureSession(for: ref.id),
+              workspace.handoffBlockReason(for: ref.id) == nil else { return [] }
+        return workspace.availableRuntimeIDs.filter { $0 != ref.runtimeID }
+    }
+
+    private func ruleGuidance(for ref: SessionReference, view: SessionPresentation) -> GuidancePresentation? {
+        guard workspace.tasks != nil, dashboard.state == .ready, !view.loading, view.loadError == nil,
+              !workspace.isOperating(on: ref.id), !ref.submissions.contains(where: \.needsReview),
+              view.controller.phase == .idle, view.controller.queue.isEmpty, view.controller.interactions.isEmpty else { return nil }
+        let segment = ref.activeHistorySegment
+        let current = settings.taskTools.confirmedContext(for: ref, instance: view.controller.runtimeInstanceID)
+        let relations = dashboard.relations(projectID: ref.projectID, anchor: .segment(segment), current: current)
+        let chosen = current ?? guidanceSelections[segment]
+        let context = chosen.flatMap { id in relations.first { $0.id == id }?.id } ??
+            (relations.count == 1 ? relations.first?.id : nil)
+        guard let context, let task = dashboard.records.first(where: { $0.id == context.taskID }) else { return nil }
+        let candidates = handoffCandidates(for: ref)
+        if !workspace.isRuntimeAvailable(ref.runtimeID) {
+            guard !candidates.isEmpty, readableGuidanceHistory == segment else { return nil }
+        }
+        return GuidancePresentation.derive(task: task, context: context, segment: segment, handoffAgents: candidates)
+    }
+
+    private func guidanceNotice(_ ref: SessionReference, view: SessionPresentation) -> ComposerNoticeItem? {
+        let segment = ref.activeHistorySegment
+        guard liveGuidanceSession(segment) != nil else { return nil }
+        if let feedback = guidanceFeedback, feedback.segment == segment {
+            return .init(id: "guidance-feedback", priority: 110, severity: feedback.failed ? .warning : .information,
+                         text: feedback.text, interaction: .informational, dismiss: { guidanceFeedback = nil },
+                         accessibilityID: "work-guidance")
+        }
+        let journal = settings.guidance
+        let rule = ruleGuidance(for: ref, view: view)
+        guard let (suggestion, storedState) = GuidancePresentation.select(derived: rule, entries: journal.entries, session: ref,
+                canCreate: { planSummary?.key == $0.item.key && settings.semanticGuidance.canCreate($0, workspace: workspace) }) else { return nil }
+        let state: GuidanceState = storedState == .processing && journal.storageFailed ? .unknown : storedState
+        let entry = journal.entries[suggestion.item.key]
+        let allowed: Bool
+        let inspect: (() -> Void)?
+        if case let .create(source, _, _, _) = suggestion.item.action {
+            allowed = state == .unknown || (planSummary?.key == suggestion.item.key &&
+                entry.map { settings.semanticGuidance.canCreate($0, workspace: workspace) } == true)
+            inspect = {
+                guard liveGuidanceSession(segment) != nil, source.segment == segment else { return }
+                tabsModel.openHistory(.init(projectID: ref.projectID, anchor: .message(source)))
+            }
+        } else { allowed = true; inspect = nil }
+        let revision = tabsModel.navigationRevision
+        let summary = planSummary?.key == suggestion.item.key ? planSummary?.excerpt : nil
+        let showManual = state == .failed && !allowed
+        return suggestion.notice(state: state, actionable: allowed, manual: showManual, plan: summary, inspectSource: inspect, act: {
+            if showManual {
+                guard liveGuidanceSession(segment) != nil, tabsModel.navigationRevision == revision else { return }
+                tabsModel.openTasks()
+                return
+            }
+            Task { await handleGuidance(suggestion, state: state, navigation: revision) }
+        }, dismiss: {
+            guard liveGuidanceSession(segment) != nil else { return }
+            do { try journal.dismiss(suggestion.item) }
+            catch { showGuidanceFeedback(segment, String(localized: "未能保存建议操作"), failed: true) }
+        })
+    }
+
+    private func handleGuidance(_ shown: GuidancePresentation, state: GuidanceState, navigation: UUID) async {
+        let item = shown.item
+        let journal = settings.guidance
+        guard guidanceTap != item.key, tabsModel.navigationRevision == navigation,
+              liveGuidanceSession(item.segment) != nil, let domain = workspace.tasks else { return }
+        guidanceTap = item.key
+        defer { if guidanceTap == item.key { guidanceTap = nil } }
+        do {
+            if state == .unknown, let entry = journal.entries[item.key], (entry.state == .unknown || (entry.state == .processing && journal.storageFailed)) {
+                try await journal.recover(entry, domain: domain)
+            } else if case .create = item.action {
+                guard let entry = journal.entries[item.key], entry.item == item, entry.state == state,
+                      settings.semanticGuidance.canCreate(entry, workspace: workspace) else { throw WorkRefusal.invalidTransition }
+                try await settings.semanticGuidance.create(entry, workspace: workspace) {
+                    tabsModel.navigationRevision == navigation && liveGuidanceSession(item.segment) != nil
+                }
+            } else {
+                await dashboard.reload(projects: workspace.state.projects, domain: domain)
+                guard tabsModel.navigationRevision == navigation, let ref = liveGuidanceSession(item.segment),
+                      let view = workspace.viewed, ruleGuidance(for: ref, view: view)?.item == item else {
+                    throw WorkRefusal.invalidTransition
+                }
+                switch item.action {
+                case .start, .complete:
+                    try await journal.submit(item, domain: domain)
+                case .review, .choosePhase:
+                    let pending = try journal.begin(item)
+                    pendingGuidanceNavigation = pending
+                    showTask(item.target)
+                    if tabsModel.activeDestination != .tasks || dashboard.selectedContext != item.target {
+                        settleGuidanceNavigation(pending, success: false)
+                    }
+                case .handoff:
+                    let taskRoot = WorkContext(projectID: item.target.projectID, taskID: item.target.taskID)
+                    guard let history = workspace.history, await hasGuidanceHistory(item.segment, reader: history),
+                          try await domain.task(taskRoot, access: .init(userIn: taskRoot.projectID))?.revision == item.revision,
+                          tabsModel.navigationRevision == navigation,
+                          let ref = liveGuidanceSession(item.segment), let view = workspace.viewed,
+                          ruleGuidance(for: ref, view: view)?.item == item else { throw WorkRefusal.invalidTransition }
+                    let entry = try journal.begin(item)
+                    pendingGuidanceNavigation = entry
+                    handoffRoute = .init(operation: entry.operationID, segment: item.segment, navigation: navigation)
+                case .create: break
+                }
+            }
+            if journal.entries[item.key]?.state == .succeeded {
+                showGuidanceFeedback(item.segment, String(localized: "建议操作已确认"), failed: false)
+            } else if journal.entries[item.key]?.state == .invalidated {
+                showGuidanceFeedback(item.segment, String(localized: "工作条件已变更，请核对最新状态。"), failed: true)
+            }
+        } catch {
+            if journal.entries[item.key]?.state == .processing || journal.entries[item.key]?.state == .unknown { return }
+            showGuidanceFeedback(item.segment, journal.storageFailed ? String(localized: "未能保存建议操作") :
+                String(localized: "工作条件已变更，请核对最新状态。"), failed: true)
+        }
+    }
+
+    private func settleGuidanceNavigation(_ entry: GuidanceEntry, success: Bool) {
+        guard pendingGuidanceNavigation?.operationID == entry.operationID else { return }
+        pendingGuidanceNavigation = nil
+        handoffRoute = nil
+        do { try settings.guidance.finish(entry, as: success ? .succeeded : .invalidated) }
+        catch { showGuidanceFeedback(entry.item.segment, String(localized: "未能保存建议操作"), failed: true) }
+    }
+
+    private func verifyGuidanceNavigation(_ entry: GuidanceEntry, forDashboard: Bool) async {
+        guard pendingGuidanceNavigation?.operationID == entry.operationID else { return }
+        let item = entry.item
+        let task = try? await workspace.tasks?.task(.init(projectID: item.target.projectID, taskID: item.target.taskID),
+                                                    access: WorkAccess(userIn: item.target.projectID))
+        let sameOrigin = workspace.state.sessions.contains {
+            $0.activeHistorySegment == item.segment && $0.projectID == item.target.projectID && $0.archivedAt == nil
+        }
+        let reached = forDashboard ? tabsModel.activeDestination == .tasks && dashboard.selectedContext == item.target :
+            handoffRoute?.matches(entry, destination: tabsModel.activeDestination, navigation: tabsModel.navigationRevision) == true &&
+            workspace.state.sessions.first(where: { $0.activeHistorySegment == item.segment }).map {
+                !handoffCandidates(for: $0).isEmpty
+            } == true
+        settleGuidanceNavigation(entry, success: reached && sameOrigin && task?.revision == item.revision)
+    }
+
+    private func showGuidanceFeedback(_ segment: HistorySegment, _ text: String, failed: Bool) {
+        let token = UUID()
+        guidanceFeedback = (token, segment, text, failed)
+        Task {
+            try? await Task.sleep(for: .seconds(5))
+            if guidanceFeedback?.token == token { guidanceFeedback = nil }
+        }
     }
 
     private func historyView(_ location: WorkHistoryLocation) -> some View {
@@ -1209,6 +1481,8 @@ struct SessionDetail: View {
     let settings: AppSettings
     let presentation: SessionPresentation
     var taskNotices: [ComposerNoticeItem] = []
+    var guidedHandoff: GuidanceHandoffRoute? = nil
+    var handoffPresentation: ((GuidanceHandoffRoute, Bool) async -> Void)? = nil
     var openSavedChild: ((HistoryChild) -> Void)? = nil
     var windowScrollState: TranscriptScrollState? = nil
     var blocksComposerPanels = false
@@ -1946,6 +2220,7 @@ struct SessionDetail: View {
             pastedImagesDirectory: settings.pastedImagesDirectory,
             onPreviewImage: onPreviewImage,
             isSubmittingHandoff: presentation.isSubmittingHandoff,
+            guidedHandoff: guidedHandoff, handoffPresentation: handoffPresentation,
             settings: settings
         )
         .disabled(reference?.remoteHistoryDeleted == true)

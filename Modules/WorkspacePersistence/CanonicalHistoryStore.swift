@@ -131,6 +131,7 @@ extension SwiftDataWorkspaceStore {
             let rootQuery = FetchDescriptor<HistoryStreamEntity>(predicate: #Predicate { $0.sourceKey == scopeKey })
             guard let root = try context.fetch(rootQuery).first, root.writable else { throw RuntimeStorageError.stale }
             let stream = batch.child == nil ? root : try writableStream(batch, context: context)
+            var changedPlans = Set<HistoryMessageReference>()
             let existingCount = stream.nextOrdinal
             if batch.replay, existingCount == 0 { stream.initialReplay = batch.messages.first?.observationID }
             if !batch.replay, !batch.messages.isEmpty { stream.initialReplay = nil }
@@ -147,7 +148,12 @@ extension SwiftDataWorkspaceStore {
                     var previous = try JSONDecoder().decode(HistoryMessage.self, from: existing.payload)
                     let before = previous.item
                     if !previous.extendObservedContent(from: write.item) { stream.partial = true }
-                    if before != previous.item { existing.payload = try JSONEncoder().encode(previous) }
+                    if before != previous.item {
+                        existing.payload = try JSONEncoder().encode(previous)
+                        if childID == nil, before.kind == .assistant, !before.text.utf8.elementsEqual(previous.item.text.utf8) {
+                            changedPlans.insert(previous.reference)
+                        }
+                    }
                     continue
                 }
                 let extendsInitialReplay = write.observationID != nil && write.observationID == stream.initialReplay
@@ -159,6 +165,8 @@ extension SwiftDataWorkspaceStore {
                 let ref = HistoryMessageReference(segment: batch.segment, childID: childID, messageID: id)
                 let previous = try existing.map { try JSONDecoder().decode(HistoryMessage.self, from: $0.payload) }
                 guard previous == nil || previous?.item.kind == write.item.kind else { throw RuntimeStorageError.invalid }
+                if childID == nil, let previous, previous.item.kind == .assistant,
+                   !previous.item.text.utf8.elementsEqual(write.item.text.utf8) { changedPlans.insert(ref) }
                 let ordinal = existing?.ordinal ?? stream.nextOrdinal
                 let assets = try attachments(for: write, reference: ref, previous: previous)
                 var message = HistoryMessage(reference: ref, ordinal: ordinal, runtimeID: batch.runtimeID,
@@ -186,6 +194,9 @@ extension SwiftDataWorkspaceStore {
             let changed = try reconcileTaskEvidence(in: batch.segment, context: context)
             try context.save()
             if changed { NotificationCenter.default.post(name: .workTasksDidCommit, object: nil) }
+            if !changedPlans.isEmpty {
+                NotificationCenter.default.post(name: .workPlanSourcesDidChange, object: changedPlans)
+            }
         } catch {
             context.rollback()
             throw error

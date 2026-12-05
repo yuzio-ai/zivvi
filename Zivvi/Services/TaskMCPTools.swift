@@ -15,8 +15,16 @@ enum TaskMCPTool: String, CaseIterable {
     case link = "task_link", report = "task_report_execution", observe = "task_observe_execution"
     case decision = "task_decide", block = "task_block", resolve = "task_resolve"
 
+    case sources = "task_plan_sources", propose = "task_suggest_creation", approved = "task_creation_intent"
+
+    static let semantic: [Self] = [.skill, .sources, .propose, .approved, .create, .outcome]
+    static var workspace: [Self] { allCases.filter { ![.sources, .propose, .approved].contains($0) } }
+
     private var summary: String {
         switch self {
+        case .sources: "List recent committed root assistant message IDs, excerpts and fingerprints for identifying a concrete plan."
+        case .propose: "Offer to create a task from one exact published plan. No task is created by a suggestion."
+        case .approved: "Read the exact source and authorized task-create arguments for this user-confirmed turn."
         case .skill: "Read the built-in task-management skill when the user intends to manage tracked work."
         case .context: "Read the host-authorized target, source and committed revision before choosing an action."
         case .get: "Read the committed task or scoped phase, including its plan, evidence and change history."
@@ -43,7 +51,8 @@ enum TaskMCPTool: String, CaseIterable {
                                                 "expectedRevision": .revision, "reason": .text]
         var optional: [String: TaskMCPField] = [:]
         switch self {
-        case .skill, .context: return .object([:], [:])
+        case .skill, .context, .sources, .approved: return .object([:], [:])
+        case .propose: return .object(["messageID": .uuid, "fingerprint": .text], [:])
         case .get: return .object(["target": target], [:])
         case .outcome: return .object(["target": target, "operationID": .uuid], [:])
         case .create:
@@ -70,7 +79,7 @@ enum TaskMCPTool: String, CaseIterable {
     }
 
     func call(_ args: [String: Any], domain: any TaskWorkspace, access: WorkAccess,
-              active: Bool, event: @Sendable (TaskToolEvent) -> Void) async throws -> [String: Any] {
+              active: Bool, guidance: SemanticGuidanceChannel?, event: @Sendable (TaskToolEvent) -> Void) async throws -> [String: Any] {
         guard input.accepts(args) else { throw WorkRefusal.invalidInput }
         if self == .skill {
             guard let url = Bundle.main.url(forResource: "SKILL", withExtension: "md",
@@ -83,6 +92,19 @@ enum TaskMCPTool: String, CaseIterable {
         }
         event(.invoked)
         let args = TaskMCPArguments(values: args)
+        if let guidance {
+            switch self {
+            case .sources:
+                return try Self.result(["sources": try Self.json(await guidance.sources())])
+            case .propose:
+                let state = try await guidance.propose(messageID: args.decode("messageID"), fingerprint: args.decode("fingerprint"))
+                return try Self.result(["status": state])
+            case .approved:
+                return try Self.result(try Self.json(await guidance.intent()) as? [String: Any] ?? [:])
+            case .create, .outcome: break
+            default: throw WorkRefusal.forbidden
+            }
+        }
         let target: WorkContext = self == .context ? binding : try args.decode("target")
         if self == .context || self == .get {
             var content: [String: Any] = ["target": try Self.json(target)]
@@ -115,12 +137,14 @@ enum TaskMCPTool: String, CaseIterable {
         }
         let operationID: UUID = try args.decode("operationID")
         let outcome: WorkOutcome?
-        if self == .outcome { outcome = try await domain.outcome(for: operationID, target: target, access: access) }
+        if self == .outcome, let guidance { outcome = try await guidance.outcome(operationID, target: target) }
+        else if self == .outcome { outcome = try await domain.outcome(for: operationID, target: target, access: access) }
         else {
             let command = try command(args, segment: segment, childID: childID)
             let request = WorkRequest(command, target: target, expectedRevision: try args.decode("expectedRevision"),
                                       operationID: operationID, reason: try args.decode("reason"))
-            outcome = await domain.submit(request, access: access)
+            if let guidance { outcome = try await guidance.submit(request) }
+            else { outcome = await domain.submit(request, access: access) }
         }
         switch outcome {
         case .committed(let receipt):
@@ -162,7 +186,7 @@ enum TaskMCPTool: String, CaseIterable {
         case .decision: return try .decide(args.decode("decision"))
         case .block: return try .block(id: args.decode("blockerID"), issue: args.decode("issue"))
         case .resolve: return try .resolve(args.decode("blockerID"))
-        case .skill, .context, .get, .outcome: throw WorkRefusal.invalidInput
+        case .skill, .context, .get, .outcome, .sources, .propose, .approved: throw WorkRefusal.invalidInput
         }
     }
 

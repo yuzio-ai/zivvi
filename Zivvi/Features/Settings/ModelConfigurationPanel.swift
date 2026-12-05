@@ -51,6 +51,8 @@ struct ModelConfigurationPanel: View {
     @State private var loadedLevelRequest: LevelRequest?
     @State private var reloadModels = 0
     @State private var reloadLevels = 0
+    private let guidedHandoff: GuidanceHandoffRoute?
+    private let handoffPresentation: ((GuidanceHandoffRoute, Bool) async -> Void)?
     @State private var handoffPreview: SessionHandoffPreview?
     @State private var stagedRuntimeID: String?
     @State private var handoffContext = ""
@@ -109,7 +111,11 @@ struct ModelConfigurationPanel: View {
 
     init(workspace: WorkspaceController, reference: SessionReference, saving: Binding<Bool>, width: CGFloat,
          opensHandoff: Bool = false, settings: AppSettings? = nil,
+         guidedHandoff: GuidanceHandoffRoute? = nil,
+         handoffPresentation: ((GuidanceHandoffRoute, Bool) async -> Void)? = nil,
          close: @escaping () -> Void) {
+        self.guidedHandoff = guidedHandoff
+        self.handoffPresentation = handoffPresentation
         self.workspace = workspace
         self.reference = reference
         _saving = saving
@@ -154,6 +160,14 @@ struct ModelConfigurationPanel: View {
         .accessibilityLabel(handoffPreview == nil ? Text("智能体与模型") : Text("交接上下文"))
         .accessibilityIdentifier("model-configuration-panel")
         .task { if opensHandoff { openHandoff(editing: true) } }
+        .task(id: guidedHandoff) {
+            guard let route = guidedHandoff else { return }
+            guard currentReference.activeHistorySegment == route.segment else {
+                await handoffPresentation?(route, false)
+                return
+            }
+            if !(await prepareHandoff(editing: false)), !Task.isCancelled { await handoffPresentation?(route, false) }
+        }
         .task(id: LoadTaskID(request: catalogueRequest, allowsRead: loginRequest == nil)) {
             if loginRequest == nil { await loadModels(catalogueRequest) }
         }
@@ -323,6 +337,13 @@ struct ModelConfigurationPanel: View {
         }
     }
 
+    private var selectableGuidanceRoute: GuidanceHandoffRoute? {
+        guard !saving, isCurrentSession, let route = guidedHandoff,
+              route.displaysAlternatives(for: currentReference, prepared: handoffPreview != nil,
+                                         editing: editingHandoff, displayed: displayedRuntimeIDs) else { return nil }
+        return route
+    }
+
     private var agentControls: some View {
         VStack(alignment: .leading, spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -335,6 +356,9 @@ struct ModelConfigurationPanel: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
             .accessibilityIdentifier("model-picker-agent")
+            .task(id: selectableGuidanceRoute) {
+                if let route = selectableGuidanceRoute { await handoffPresentation?(route, true) }
+            }
             if currentReference.hasBoundRuntime && handoffPreview == nil {
                 HStack {
                     if workspace.availableRuntimeIDs.contains(where: { $0 != currentRuntimeID }) {
@@ -642,22 +666,28 @@ struct ModelConfigurationPanel: View {
     }
 
     private func openHandoff(editing: Bool) {
+        Task { _ = await prepareHandoff(editing: editing) }
+    }
+
+    private func prepareHandoff(editing: Bool) async -> Bool {
+        guard !saving else { return false }
+        let origin = currentReference.activeHistorySegment
         saving = true
+        defer { saving = false }
         saveError = nil
-        Task {
-            defer { saving = false }
-            do {
-                let preview = try await workspace.prepareHandoff(for: reference.id)
-                guard isCurrentSession else { return }
-                editingHandoff = editing
-                let pending = currentReference.handoff.flatMap { $0.delivered ? nil : $0 }
-                handoffContext = pending?.context ?? ""
-                handoffDraft = pending == nil ? preview.draft : pending?.draft
-                omitHistory = handoffDraft?.omitsHistory ?? (pending?.context.isEmpty ?? false)
-                handoffPreview = preview
-            } catch {
-                saveError = (error as? RuntimeFailure)?.detail ?? String(localized: "无法读取交接历史，请重试。")
-            }
+        do {
+            let preview = try await workspace.prepareHandoff(for: reference.id)
+            guard !Task.isCancelled, isCurrentSession, currentReference.activeHistorySegment == origin else { return false }
+            editingHandoff = editing
+            let pending = currentReference.handoff.flatMap { $0.delivered ? nil : $0 }
+            handoffContext = pending?.context ?? ""
+            handoffDraft = pending == nil ? preview.draft : pending?.draft
+            omitHistory = handoffDraft?.omitsHistory ?? (pending?.context.isEmpty ?? false)
+            handoffPreview = preview
+            return true
+        } catch {
+            saveError = (error as? RuntimeFailure)?.detail ?? String(localized: "无法读取交接历史，请重试。")
+            return false
         }
     }
 

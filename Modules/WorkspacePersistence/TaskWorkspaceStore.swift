@@ -24,15 +24,17 @@ import SwiftData
     var taskID: UUID
     var fingerprint: Data
     var owner: Data
+    var guidanceWitness: Data?
     var phaseID: UUID?
     var outcome: Data
-    init(_ request: WorkRequest, result: WorkOutcome, fingerprint: Data, owner: Data) throws {
+    init(_ request: WorkRequest, result: WorkOutcome, fingerprint: Data, owner: Data, guidanceWitness: Data?) throws {
         id = request.operationID
         projectID = request.target.projectID
         taskID = request.target.taskID
         phaseID = request.target.phaseID
         outcome = try JSONEncoder().encode(result)
         self.fingerprint = fingerprint
+        self.guidanceWitness = guidanceWitness
         self.owner = owner
     }
 }
@@ -50,7 +52,7 @@ struct WorkWitness {
     var execution: WorkExecutionState?
 }
 
-extension SwiftDataWorkspaceStore: TaskWorkspace {
+extension SwiftDataWorkspaceStore: GuidedTaskWorkspace {
     private func snapshot(in context: ModelContext) throws -> WorkspaceSnapshot {
         try context.fetch(FetchDescriptor<WorkspaceSchema.Library>()).first.map {
             try JSONDecoder().decode(WorkspaceSnapshot.self, from: $0.payload)
@@ -87,7 +89,57 @@ extension SwiftDataWorkspaceStore: TaskWorkspace {
         try context.fetch(FetchDescriptor<WorkOperationRow>(predicate: #Predicate { $0.id == id })).first
     }
 
+    private struct GuidedCreate: Encodable {
+        let request: WorkRequest
+        let source: HistoryMessageReference
+        let fingerprint: String
+    }
+
     public func submit(_ request: WorkRequest, access: WorkAccess) -> WorkOutcome {
+        submit(request, access: access, guidance: nil)
+    }
+
+    public func submitGuidedCreate(_ request: WorkRequest, source: HistoryMessageReference,
+                                   fingerprint: String, access: WorkAccess) -> WorkOutcome {
+        let evidence = GuidedCreate(request: request, source: source, fingerprint: fingerprint)
+        return submit(request, access: access, guidance: evidence)
+    }
+
+    public func planFingerprint(_ ref: HistoryMessageReference, access: WorkAccess) throws -> String? {
+        let fd = try lockWrites()
+        defer { close(fd) }
+        return try access.whileAuthorized {
+            let context = modelContext()
+            let workspace = try snapshot(in: context)
+            try authorize(access, target: access.binding, in: workspace)
+            if case .agent(_, let segment, let child) = access.author {
+                guard ref.segment == segment, child == nil else { throw WorkRefusal.forbidden }
+            }
+            guard let session = workspace.sessions.first(where: { $0.projectID == access.projectID && $0.activeHistorySegment == ref.segment &&
+                $0.archivedAt == nil && $0.remoteHistoryDeleted != true }) else { throw WorkRefusal.historyUnavailable }
+            return try assistantFingerprint(ref, session: session, in: context)
+        }
+    }
+
+    private func assistantFingerprint(_ ref: HistoryMessageReference, session: SessionReference, in context: ModelContext) throws -> String? {
+        guard ref.childID == nil, let message = try historyMessage(ref, in: context),
+              message.runtimeID == session.runtimeID,
+              message.remoteSessionID.map({ Data($0.utf8) }) == session.runtimeSessionID.map({ Data($0.utf8) }),
+              message.item.kind == .assistant, !message.item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return Data(SHA256.hash(data: Data(message.item.text.utf8))).base64EncodedString()
+    }
+
+    private func validate(_ guidance: GuidedCreate, access: WorkAccess, workspace: WorkspaceSnapshot, in context: ModelContext) throws {
+        let request = guidance.request
+        guard case .agent(_, let segment, nil) = access.author, segment == guidance.source.segment,
+              access.binding == request.target, request.target.phaseID == nil, request.expectedRevision == 0,
+              case .create(_, _, let links) = request.command, !links.isEmpty,
+              links.allSatisfy({ $0.anchor == .message(guidance.source) }) else { throw WorkRefusal.forbidden }
+        guard let session = workspace.sessions.first(where: { $0.id == segment.sessionID }),
+              try assistantFingerprint(guidance.source, session: session, in: context) == guidance.fingerprint else { throw WorkRefusal.historyUnavailable }
+    }
+
+    private func submit(_ request: WorkRequest, access: WorkAccess, guidance: GuidedCreate?) -> WorkOutcome {
         do {
             let fd = try lockWrites()
             defer { close(fd) }
@@ -97,7 +149,7 @@ extension SwiftDataWorkspaceStore: TaskWorkspace {
                 let workspace = try snapshot(in: context)
                 try authorize(access, target: request.target, in: workspace)
                 let owner = try digest(access.author)
-                let fingerprint = try digest(request)
+                let fingerprint = try guidance.map(digest) ?? digest(request)
                 if let existing = try operationRow(request.operationID, in: context) {
                     guard existing.owner == owner, existing.taskID == request.target.taskID,
                           existing.projectID == request.target.projectID, existing.fingerprint == fingerprint else {
@@ -106,9 +158,23 @@ extension SwiftDataWorkspaceStore: TaskWorkspace {
                     return try JSONDecoder().decode(WorkOutcome.self, from: existing.outcome)
                 }
                 let result: WorkOutcome
-                do { result = try apply(request, access: access, workspace: workspace, context: context) }
+                do {
+                    if let guidance { try validate(guidance, access: access, workspace: workspace, in: context) }
+                    result = try apply(request, access: access, workspace: workspace, context: context)
+                }
                 catch let refusal as WorkRefusal { result = .rejected(refusal) }
-                context.insert(try WorkOperationRow(request, result: result, fingerprint: fingerprint, owner: owner))
+                let intent: WorkGuidanceIntent?
+                if let guidance, case .create = request.command {
+                    intent = .create(WorkEvidence(.message(guidance.source), fingerprint: guidance.fingerprint))
+                } else {
+                    switch request.command {
+                    case .start: intent = .start
+                    case .complete: intent = .complete
+                    default: intent = nil
+                    }
+                }
+                context.insert(try WorkOperationRow(request, result: result, fingerprint: fingerprint, owner: owner,
+                                                    guidanceWitness: intent.map(digest)))
                 try taskTransactionCheckpoint?(.beforeSave)
                 try context.save()
                 if case .committed = result { NotificationCenter.default.post(name: .workTasksDidCommit, object: nil) }
@@ -196,10 +262,27 @@ extension SwiftDataWorkspaceStore: TaskWorkspace {
     private func readOutcome(_ operation: UUID, target: WorkContext, access: WorkAccess) throws -> WorkOutcome? {
         let context = modelContext()
         try authorize(access, target: target, in: snapshot(in: context))
+        return try storedOutcome(operation, target: target, author: access.author, in: context)
+    }
+
+    public func guidanceOutcome(operationID: UUID, target: WorkContext, author: WorkAuthor,
+                                intent: WorkGuidanceIntent, access: WorkAccess) throws -> WorkOutcome? {
+        guard access.author == .localUser else { throw WorkRefusal.forbidden }
+        let fd = try lockWrites()
+        defer { close(fd) }
+        return try access.whileAuthorized {
+            let context = modelContext()
+            try authorize(access, target: target, in: snapshot(in: context))
+            return try storedOutcome(operationID, target: target, author: author, intent: intent, in: context)
+        }
+    }
+
+    private func storedOutcome(_ operation: UUID, target: WorkContext, author: WorkAuthor, intent: WorkGuidanceIntent? = nil, in context: ModelContext) throws -> WorkOutcome? {
         guard let row = try operationRow(operation, in: context) else { return nil }
-        guard try row.owner == digest(access.author), row.projectID == target.projectID,
+        guard try row.owner == digest(author), row.projectID == target.projectID,
               row.taskID == target.taskID else { throw WorkRefusal.forbidden }
         guard row.phaseID == target.phaseID else { throw WorkRefusal.forbidden }
+        if let intent, try row.guidanceWitness != digest(intent) { throw WorkRefusal.operationMismatch }
         return try JSONDecoder().decode(WorkOutcome.self, from: row.outcome)
     }
 

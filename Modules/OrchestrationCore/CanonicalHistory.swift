@@ -1,6 +1,11 @@
 import Foundation
 import AgentRuntimeCore
 
+public extension Notification.Name {
+    /// The object contains the exact root assistant references whose committed text changed.
+    static let workPlanSourcesDidChange = Notification.Name("Zivvi.WorkPlanSourcesDidChange")
+}
+
 /// Local identities are valid independently of the Runtime that supplied their contents.
 public struct HistorySegment: Hashable, Codable, Sendable {
     public let sessionID: UUID

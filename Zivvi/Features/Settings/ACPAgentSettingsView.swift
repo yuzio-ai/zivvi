@@ -407,6 +407,18 @@ struct ACPAgentSettingsView: View {
         VStack(alignment: .leading, spacing: ZivviSpacing.dialogSectionGap) {
             acpConfigurationRows(agent).disabled(editingDisabled)
             SettingsDivider()
+            Toggle(isOn: Binding(get: { settings.planSuggestionsEnabled(for: agent.id) },
+                                 set: { settings.setPlanSuggestionsEnabled($0, for: agent.id) })) {
+                VStack(alignment: .leading, spacing: ZivviSpacing.dialogLabelGap) {
+                    Text("普通会话的方案建议")
+                    Text("若智能体拒绝 MCP 配置，请关闭此项后重新发送。")
+                        .settingsDetailLines()
+                }
+            }
+            .toggleStyle(FlatToggleStyle())
+            .disabled(workspace.isShuttingDown)
+            .accessibilityIdentifier("agent-plan-suggestions")
+            SettingsDivider()
             DisclosureGroup("工具搜索目录", isExpanded: $presentation.showsTools) {
                 toolDirectories(agent).padding(.top, ZivviSpacing.dialogItemGap).disabled(editingDisabled)
             }

@@ -177,3 +177,16 @@ public protocol TaskWorkspace: Sendable {
     func phase(_ target: WorkContext, access: WorkAccess) async throws -> WorkPhaseSnapshot?
     func tasks(access: WorkAccess) async throws -> [WorkTask]
 }
+
+public enum WorkGuidanceIntent: Codable, Equatable, Sendable {
+    case start, complete, create(WorkEvidence)
+}
+
+/// Extra operations for host-mediated guidance. Receipt recovery never restores an Agent's authority.
+public protocol GuidedTaskWorkspace: TaskWorkspace, HistoryReader {
+    func planFingerprint(_ ref: HistoryMessageReference, access: WorkAccess) async throws -> String?
+    func submitGuidedCreate(_ request: WorkRequest, source: HistoryMessageReference,
+                            fingerprint: String, access: WorkAccess) async -> WorkOutcome
+    func guidanceOutcome(operationID: UUID, target: WorkContext, author: WorkAuthor,
+                         intent: WorkGuidanceIntent, access: WorkAccess) async throws -> WorkOutcome?
+}

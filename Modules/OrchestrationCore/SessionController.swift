@@ -370,6 +370,7 @@ public struct TranscriptToolSummary: Equatable {
     }
     @ObservationIgnored public var prepareSubmission: (@MainActor (UserPrompt, _ preservesDraft: Bool) async throws -> Void)?
     @ObservationIgnored public var resolveSubmission: (@MainActor (UUID, DeliveryState) async -> Void)?
+    @ObservationIgnored var guidanceBoundary: (@MainActor (UUID, UUID?, Bool) -> Void)?
     @ObservationIgnored public var onTurnFinished: (@MainActor (TurnRecord) -> Void)?
     @ObservationIgnored var onPromptConfirmed: (@MainActor (UserPrompt) -> Void)?
     @ObservationIgnored public var onApprovalRequested: (@MainActor (RuntimeInteraction) -> Void)?
@@ -521,18 +522,19 @@ public struct TranscriptToolSummary: Equatable {
         await send(prompt, continuingAfter: nil)
     }
 
-    func send(_ prompt: UserPrompt, continuingAfter recovery: ApprovalTimeoutRecovery?,
+    @discardableResult func send(_ prompt: UserPrompt, continuingAfter recovery: ApprovalTimeoutRecovery?,
               canSendRecovery: (@MainActor () async -> Bool)? = nil,
-              canResumeAfterAuthentication: (@MainActor () -> Bool)? = nil) async {
+              canResumeAfterAuthentication: (@MainActor () -> Bool)? = nil,
+              guidanceCheck: (@MainActor () -> Bool)? = nil) async -> DeliveryState {
         guard acceptsInput, prompt.hasContent, let runtime,
-              recovery == nil || approvalTimeoutRecovery == recovery else { return }
+              recovery == nil || approvalTimeoutRecovery == recovery else { return .rejected }
         let text = prompt.runtimeText
         let origin = runtime.instanceID
         regularPending = true
-        do { try await prepareSubmission?(prompt, recovery != nil || canResumeAfterAuthentication != nil) }
+        do { try await prepareSubmission?(prompt, recovery != nil || canResumeAfterAuthentication != nil || guidanceCheck != nil) }
         catch {
             failure = .init(.setup, String(localized: "发送状态未能持久化，没有发送任务。请先修复本地存储。", bundle: #bundle))
-            regularPending = false; onControlChanged?(); return
+            regularPending = false; onControlChanged?(); return .rejected
         }
         if let recovery {
             let canSend = await canSendRecovery?() ?? true
@@ -540,14 +542,21 @@ public struct TranscriptToolSummary: Equatable {
                 if instance == origin { regularPending = false }
                 await resolveSubmission?(prompt.id, .rejected)
                 onControlChanged?()
-                return
+                return .rejected
             }
         }
         if let canResumeAfterAuthentication, (Task.isCancelled || instance != origin || !canResumeAfterAuthentication()) {
             if instance == origin { regularPending = false }
             await resolveSubmission?(prompt.id, .rejected)
             onControlChanged?()
-            return
+            return .rejected
+        }
+        if let guidanceCheck, (Task.isCancelled || instance != origin || phase != .idle || activeTurn != nil ||
+                               !queueIsKnown || !queue.isEmpty || !interactions.isEmpty || !guidanceCheck()) {
+            if instance == origin { regularPending = false }
+            await resolveSubmission?(prompt.id, .rejected)
+            onControlChanged?()
+            return .rejected
         }
         let item = TranscriptItem(id: "user:\(prompt.id)", kind: .user, text: text, delivery: .pending, sentAt: clock.now(), submission: prompt, originalText: prompt.text, attachedFiles: prompt.files)
         append(item)
@@ -558,12 +567,13 @@ public struct TranscriptToolSummary: Equatable {
             toolFailureTurnID = nil
             dismissedToolFailureIDs.removeAll()
         }
-        if recovery == nil, matchesDraft(prompt) { draft = ""; draftFiles = [] }
+        if recovery == nil, guidanceCheck == nil, matchesDraft(prompt) { draft = ""; draftFiles = [] }
         failure = nil
         let before = settledCounter
         var waitsForAcceptance = false
         if isPreparingACPComposerControls { preparedComposerSubmissionID = prompt.id }
         do {
+            guidanceBoundary?(origin, prompt.id, false)
             let disposition = try await runtime.send(prompt)
             switch disposition {
             case .started where item.delivery == .pending || item.delivery == .accepted:
@@ -590,7 +600,7 @@ public struct TranscriptToolSummary: Equatable {
                 if item.delivery == .unknown { phase = .uncertain }
             }
             // A rejected input can be restored without overwriting new typing.
-            if item.delivery == .rejected { recoveredDrafts.append(.init(id: prompt.id, text: prompt.text, mode: prompt.mode, files: prompt.files)) }
+            if item.delivery == .rejected, guidanceCheck == nil { recoveredDrafts.append(.init(id: prompt.id, text: prompt.text, mode: prompt.mode, files: prompt.files)) }
         }
         if startingSubmission === item { startingSubmission = nil }
         if sendingSubmission === item { sendingSubmission = nil }
@@ -598,6 +608,7 @@ public struct TranscriptToolSummary: Equatable {
         if instance == origin { captureRow(item) }
         if !waitsForAcceptance { await resolveSubmission?(prompt.id, item.delivery) }
         onControlChanged?()
+        return item.delivery
     }
     public func stop() async {
         guard canStop, let runtime else { return }
@@ -1174,6 +1185,7 @@ public struct TranscriptToolSummary: Equatable {
         turn.timelineSegmentID = timelineSegmentID
         turn.anchorUserTimestampMs = user?.messageTimestampMs
         turn.modelSubmissionID = user?.submissionID
+        if let instance { guidanceBoundary?(instance, user?.submissionID, false) }
         activeTurn = turn
         user?.historyTurn = turn
         onHistoryChange?(nil, [], [turn.historyRecord], false, false)
@@ -1416,6 +1428,7 @@ public struct TranscriptToolSummary: Equatable {
         activeTurnHadFailure = false
         activeTurnHasVisibleOutput = false
         onHistoryChange?(nil, [], [turn.historyRecord], false, false)
+        if let instance { guidanceBoundary?(instance, turn.modelSubmissionID, true) }
         onTurnFinished?(turn)
     }
     /// Public for deterministic contract tests; every event carries its origin.

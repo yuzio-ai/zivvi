@@ -141,6 +141,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         agentConnectionStatuses[agentID] = status
     }
     @ObservationIgnored private let store: any WorkspaceStore
+    @ObservationIgnored public var guidanceTurnBoundary: (@MainActor (UUID, UUID, UUID?, Bool) -> Void)?
     @ObservationIgnored public var workOpeningFinished: ((SessionReference, UUID, Bool) -> Void)?
     public let tasks: (any TaskWorkspace)?
     public let history: (any HistoryReader)?
@@ -1378,6 +1379,25 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         })
     }
 
+    /// A user-approved semantic intent can use only its original connected, idle work instance.
+    public func sendGuidance(_ id: UUID, instance: UUID, prompt: UserPrompt,
+                             isValid: @escaping @MainActor () -> Bool) async -> DeliveryState {
+        guard initialized, !isOperating(on: id), let controller = execution(for: id),
+              controller.canReclaimIdleRuntime, prompt.files.isEmpty, prompt.handoffContext == nil else { return .rejected }
+        func matches() -> Bool {
+            guard !isShuttingDown, storageError == nil, controller.runtimeInstanceID == instance,
+                  execution(for: id) === controller, controller.connection == .connected,
+                  let session = state.sessions.first(where: { $0.id == id }), session.archivedAt == nil,
+                  session.remoteHistoryDeleted != true, session.pendingSelection == nil,
+                  session.handoff?.delivered != false, !session.submissions.contains(where: \.needsReview) else { return false }
+            return isValid()
+        }
+        guard matches() else { return .rejected }
+        sessionOperations.insert(id)
+        defer { endOperation(id) }
+        return await controller.send(prompt, continuingAfter: nil, guidanceCheck: matches)
+    }
+
     public func send(_ id: UUID, submitted: UserPrompt? = nil,
                      canResumeAfterAuthentication: (@MainActor () -> Bool)? = nil,
                      authenticationRequiredBeforeSubmission: (() -> Void)? = nil) async {
@@ -2338,6 +2358,9 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         view.controller.onApprovalRequested = { [weak self, weak controller = view.controller] request in
             guard let controller else { return }
             self?.onLiveApprovalRequested?(id, request, controller)
+        }
+        view.controller.guidanceBoundary = { [weak self] instance, submission, ended in
+            self?.guidanceTurnBoundary?(id, instance, submission, ended)
         }
         view.controller.onTurnFinished = { [weak self, weak controller = view.controller] turn in
             guard let self, let i = self.state.sessions.firstIndex(where: { $0.id == id }) else { return }

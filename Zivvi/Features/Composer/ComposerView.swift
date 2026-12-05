@@ -30,6 +30,8 @@ struct ComposerView: View {
     var pastedImagesDirectory: URL = AppSettings.defaultPastedImagesDirectory(stateDirectory: nil)
     var onPreviewImage: ((ImagePreviewSelection) -> Void)? = nil
     var isSubmittingHandoff = false
+    var guidedHandoff: GuidanceHandoffRoute? = nil
+    var handoffPresentation: ((GuidanceHandoffRoute, Bool) async -> Void)? = nil
     var settings: AppSettings? = nil
     @FocusState private var focused: Bool
     @State private var hasLiveEditorText = false
@@ -248,6 +250,13 @@ struct ComposerView: View {
             } else if panel == .context {
                 setPanel(nil)
             }
+        }
+        .task(id: guidedHandoff) {
+            guard let route = guidedHandoff else { return }
+            guard reference?.activeHistorySegment == route.segment, canConfigureModel, !savingModel,
+                  !controller.isDraftEditingLocked else { await handoffPresentation?(route, false); return }
+            opensHandoffEditor = false
+            show(.model)
         }
         .onChange(of: workspace.configurationRequest) { _, _ in
             if canConfigureModel {
@@ -562,10 +571,14 @@ struct ComposerView: View {
                 let availableWidth = composerWidth - 2 * AnchoredCardStyle.inset
                 let width = availableWidth > 0 ? min(maximumWidth, availableWidth) : maximumWidth
                 ModelConfigurationPanel(workspace: workspace, reference: reference, saving: $savingModel, width: width,
-                                        opensHandoff: opensHandoffEditor, settings: settings) {
+                                        opensHandoff: opensHandoffEditor, settings: settings,
+                                        guidedHandoff: guidedHandoff, handoffPresentation: handoffPresentation) {
                     setPanel(nil)
                 }
                 .id(reference.id)
+                .onDisappear {
+                    if let route = guidedHandoff { Task { await handoffPresentation?(route, false) } }
+                }
                 .lineLimit(nil)
             }
         }

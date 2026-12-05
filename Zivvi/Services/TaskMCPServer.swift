@@ -11,6 +11,7 @@ final class TaskMCPServer: @unchecked Sendable {
     private let listener: DispatchSourceRead
     private let domain: any TaskWorkspace
     private let access: WorkAccess
+    private let guidance: SemanticGuidanceChannel?
     private let onEvent: @Sendable (TaskToolEvent) -> Void
     private let lock = NSLock()
     private enum State { case opening, active, revoked }
@@ -18,9 +19,10 @@ final class TaskMCPServer: @unchecked Sendable {
     private var clients = Set<Int32>()
     private let admission = TaskMCPAdmission()
 
-    init(domain: any TaskWorkspace, access: WorkAccess,
+    init(domain: any TaskWorkspace, access: WorkAccess, guidance: SemanticGuidanceChannel? = nil,
          onEvent: @escaping @Sendable (TaskToolEvent) -> Void) throws {
         guard access.binding != nil, case .agent = access.author else { throw WorkRefusal.forbidden }
+        self.guidance = guidance
         self.domain = domain
         self.access = access
         self.onEvent = onEvent
@@ -65,6 +67,7 @@ final class TaskMCPServer: @unchecked Sendable {
         // The store checks the same handle under its transaction lock. When this returns
         // even a request already waiting for the store can no longer commit.
         access.revoke()
+        guidance?.revoke()
         lock.withLock {
             guard state != .revoked else { return }
             state = .revoked
@@ -111,7 +114,7 @@ final class TaskMCPServer: @unchecked Sendable {
                         let state = self.lock.withLock { self.state }
                         guard state != .revoked else { return }
                         let reply = await session.reply(to: data, domain: self.domain, access: self.access,
-                                                        active: state == .active, event: self.onEvent)
+                                                        active: state == .active, guidance: self.guidance, event: self.onEvent)
                         if let reply {
                             guard await TaskMCPSocket.write(reply, to: fd) else { return }
                             if let event = session.deliveryEvent { self.onEvent(event) }
@@ -201,6 +204,7 @@ private final class TaskMCPProtocol {
     init(admission: TaskMCPAdmission) { self.admission = admission }
 
     func reply(to data: Data, domain: any TaskWorkspace, access: WorkAccess, active: Bool,
+               guidance: SemanticGuidanceChannel?,
                event: @Sendable (TaskToolEvent) -> Void) async -> Data? {
         deliveryEvent = nil
         let json: Any
@@ -233,11 +237,13 @@ private final class TaskMCPProtocol {
             result = ["protocolVersion": negotiated,
                       "capabilities": ["tools": [String: Any]()],
                       "serverInfo": ["name": "zivvi-task", "version": "1"],
-                      "instructions": "When the user intends to manage tracked work, read task_management_skill and task_context."]
+                      "instructions": guidance == nil
+                        ? "When the user intends to manage tracked work, read task_management_skill and task_context."
+                        : "Read task_management_skill for optional suggestions from published plans. Creating a task needs a separate user confirmation."]
         case "ping": result = [:]
         case "tools/list" where stage == .ready:
             deliveryEvent = .discovered
-            result = ["tools": TaskMCPTool.allCases.map(\.descriptor)]
+            result = ["tools": (guidance == nil ? TaskMCPTool.workspace : TaskMCPTool.semantic).map(\.descriptor)]
         case "tools/call" where stage == .ready:
             let tool = (params["name"] as? String).flatMap(TaskMCPTool.init(rawValue:))
             if let delay = admission.retryAfterMilliseconds(for: tool) {
@@ -246,13 +252,13 @@ private final class TaskMCPProtocol {
                 result = limited
                 break
             }
-            guard let tool,
+            guard let tool, (guidance == nil ? TaskMCPTool.workspace : TaskMCPTool.semantic).contains(tool),
                   params["arguments"] == nil || params["arguments"] is [String: Any] else {
                 return rpcError(id, -32602, "Unknown tool or invalid parameters")
             }
             do {
                 result = try await tool.call(params["arguments"] as? [String: Any] ?? [:], domain: domain,
-                                             access: access, active: active, event: event)
+                                             access: access, active: active, guidance: guidance, event: event)
                 if tool == .skill { deliveryEvent = .skillRead }
             } catch let refusal as WorkRefusal {
                 guard let body = try? TaskMCPTool.refusal(refusal) else { return rpcError(id, -32603, "Tool unavailable") }

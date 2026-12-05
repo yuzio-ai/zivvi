@@ -1,6 +1,276 @@
 {
   "sourceLanguage" : "zh-Hans",
   "strings" : {
+    "普通会话的方案建议" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Plan suggestions in ordinary sessions"
+          }
+        }
+      }
+    },
+    "若智能体拒绝 MCP 配置，请关闭此项后重新发送。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "If the agent rejects the MCP configuration, turn this off and send again."
+          }
+        }
+      }
+    },
+    "查看方案来源" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "View plan source"
+          }
+        }
+      }
+    },
+    "可开始「%@」" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ready to start “%@”"
+          }
+        }
+      }
+    },
+    "可确认「%@」是否完成" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Check whether “%@” is complete"
+          }
+        }
+      }
+    },
+    "「%@」的验收待核对" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Review acceptance for “%@”"
+          }
+        }
+      }
+    },
+    "查看验收" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Review acceptance"
+          }
+        }
+      }
+    },
+    "「%@」有多个阶段可处理" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Multiple phases are available in “%@”"
+          }
+        }
+      }
+    },
+    "选择阶段" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a phase"
+          }
+        }
+      }
+    },
+    "原智能体不可用，可从已保存的工作接力" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The original agent is unavailable. Continue from saved work."
+          }
+        }
+      }
+    },
+    "选择智能体" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose an agent"
+          }
+        }
+      }
+    },
+    "将方案「%@」创建为任务？" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Create a task from “%@”?"
+          }
+        }
+      }
+    },
+    "智能体建议把已保存的方案创建为任务" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The agent suggests creating a task from the saved plan"
+          }
+        }
+      }
+    },
+    "正在核对建议操作" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Checking the suggested action"
+          }
+        }
+      }
+    },
+    "处理中" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Processing"
+          }
+        }
+      }
+    },
+    "建议操作的结果尚未确认" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The outcome of the suggested action is unknown"
+          }
+        }
+      }
+    },
+    "上次建议操作未完成" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The previous suggested action did not complete"
+          }
+        }
+      }
+    },
+    "原操作未完成，可在任务页手动处理" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The operation did not complete. You can continue in Tasks."
+          }
+        }
+      }
+    },
+    "打开任务页" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Tasks"
+          }
+        }
+      }
+    },
+    "工作条件已变更，请核对最新状态。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Work conditions changed. Review the latest state."
+          }
+        }
+      }
+    },
+    "审批请求" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Approval request"
+          }
+        }
+      }
+    },
+    "返回父会话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Return to parent conversation"
+          }
+        }
+      }
+    },
+    "未能保存建议操作" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unable to save the suggested action"
+          }
+        }
+      }
+    },
+    "建议操作已确认" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suggested action confirmed"
+          }
+        }
+      }
+    },
+    "显示工作建议 · %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show work suggestions · %@"
+          }
+        }
+      }
+    },
+    "用户确认工作建议" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "User confirmed the work suggestion"
+          }
+        }
+      }
+    },
+    "请读取本轮已确认的方案来源，使用任务工具创建对应任务，并报告实际提交结果。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Read the confirmed plan source for this turn, create its task with the task tool, and report the actual commit outcome."
+          }
+        }
+      }
+    },
     "只读历史" : {
       "localizations" : {
         "en" : {

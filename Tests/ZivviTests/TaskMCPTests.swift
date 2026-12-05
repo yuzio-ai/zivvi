@@ -122,7 +122,7 @@ final class TaskMCPTests: XCTestCase {
         XCTAssertEqual((try f.client.request("tools/list")["error"] as? [String: Any])?["code"] as? Int, -32002)
         try f.client.initialize()
         let listed = try XCTUnwrap((f.client.request("tools/list")["result"] as? [String: Any])?["tools"] as? [[String: Any]])
-        XCTAssertEqual(Set(listed.compactMap { $0["name"] as? String }), Set(TaskMCPTool.allCases.map(\.rawValue)))
+        XCTAssertEqual(Set(listed.compactMap { $0["name"] as? String }), Set(TaskMCPTool.workspace.map(\.rawValue)))
         let skill = try XCTUnwrap((f.client.tool("task_management_skill")["content"] as? [[String: String]])?.first?["text"])
         XCTAssertTrue(skill.contains("name: task-management"))
         XCTAssertEqual(try f.client.value("task_context")["reason"] as? String, "forbidden")

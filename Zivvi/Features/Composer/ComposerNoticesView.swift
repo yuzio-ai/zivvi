@@ -51,18 +51,27 @@ struct ComposerNoticeItem: Identifiable {
     let interaction: Interaction
     var dismiss: (() -> Void)? = nil
     var accessibilityID: String? = nil
+    var inspectSource: (() -> Void)? = nil
 }
 
 /// Vertical stack of Composer Notices participating in normal flow directly above ComposerView.
 /// Never overlays transcript content; collapses to zero height when empty.
 extension ComposerNoticeItem {
     @MainActor static func taskRelations(_ relations: [TaskDashboardModel.Relation],
+                                         guidanceOptions: [TaskDashboardModel.Relation] = [],
+                                         chooseGuidance: ((WorkContext) -> Void)? = nil,
                                          select: @escaping (WorkContext) -> Void) -> [Self] {
         if relations.count > 1 {
             let title = relations.first { $0.current }.map { String(localized: "当前工作 · \($0.label)") }
                 ?? String(localized: "关联任务与阶段 · \(relations.count)")
-            let options = relations.map { relation in
+            var options = relations.map { relation in
                 (id: "\(relation.id.taskID)/\(relation.id.phaseID?.uuidString ?? "")", title: relation.label, select: { select(relation.id) })
+            }
+            if let chooseGuidance {
+                options += guidanceOptions.map { relation in
+                    (id: "guide-\(relation.id.taskID)/\(relation.id.phaseID?.uuidString ?? "")",
+                     title: String(localized: "显示工作建议 · \(relation.label)"), select: { chooseGuidance(relation.id) })
+                }
             }
             return [.init(id: "work-relations", priority: 90, severity: .information, text: title, interaction: .choices(options))]
         }
@@ -81,29 +90,20 @@ struct ComposerNoticesStack: View {
 
     var body: some View {
         if !items.isEmpty {
-            let sorted = items.sorted { lhs, rhs in
-                if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
-                return lhs.severity < rhs.severity
-            }
+            let sorted = Self.visibleItems(items, maxHeight: maxHeight)
             Group {
-                if sorted.count > 4 && maxHeight > 60 {
-                    // Keep the highest-priority blocking item pinned, scroll the rest cleanly.
+                if sorted.count > 1 && CGFloat(sorted.count) * 33 > maxHeight {
                     VStack(alignment: .leading, spacing: 4) {
                         ComposerNoticeRow(item: sorted[0])
                         ScrollView {
                             VStack(alignment: .leading, spacing: 4) {
-                                ForEach(sorted.dropFirst()) { item in
-                                    ComposerNoticeRow(item: item)
-                                }
+                                ForEach(sorted.dropFirst()) { item in ComposerNoticeRow(item: item) }
                             }
-                        }
-                        .frame(maxHeight: max(56, maxHeight - 36))
+                        }.frame(maxHeight: max(24, maxHeight - 36))
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 4) {
-                        ForEach(sorted) { item in
-                            ComposerNoticeRow(item: item)
-                        }
+                        ForEach(sorted) { item in ComposerNoticeRow(item: item) }
                     }
                 }
             }
@@ -111,6 +111,17 @@ struct ComposerNoticesStack: View {
             .padding(.bottom, 6)
             .accessibilityIdentifier("composer-notices-stack")
         }
+    }
+
+    static func visibleItems(_ items: [ComposerNoticeItem], maxHeight: CGFloat) -> [ComposerNoticeItem] {
+        let sorted = items.sorted { lhs, rhs in
+                if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+                return lhs.severity < rhs.severity
+            }
+        if maxHeight < 106, CGFloat(sorted.count) * 33 > maxHeight {
+            return sorted.filter { $0.accessibilityID != "work-guidance" }
+        }
+        return sorted
     }
 }
 
@@ -137,6 +148,7 @@ private struct ComposerNoticeRow: View {
                     .foregroundStyle(textColor)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                sourceButton
                 if let dismiss = item.dismiss {
                     dismissButton(action: dismiss)
                 }
@@ -197,6 +209,7 @@ private struct ComposerNoticeRow: View {
                 .buttonStyle(FlatControlButtonStyle(treatment: .outlined, height: 24))
                 .disabled(isBusy)
                 .fixedSize()
+                sourceButton
                 if let dismiss = item.dismiss {
                     dismissButton(action: dismiss)
                 }
@@ -224,6 +237,17 @@ private struct ComposerNoticeRow: View {
         case .error: ZivviTheme.errorText
         case .warning: ZivviTheme.primaryText
         case .progress, .information: ZivviTheme.secondaryText
+        }
+    }
+
+    @ViewBuilder private var sourceButton: some View {
+        if let inspect = item.inspectSource {
+            Button(action: inspect) {
+                LightningIconView(.magnifyingglass, size: 13).frame(width: 22, height: 22)
+            }
+            .buttonStyle(FlatControlButtonStyle(inset: false, cornerRadius: 4))
+            .help("查看方案来源")
+            .accessibilityLabel("查看方案来源")
         }
     }
 

@@ -73,6 +73,7 @@ def parse_args():
                         choices=["object", "null", "array", "number-meta", "null-meta", "extra"], default="object")
     parser.add_argument("--task-eof-gate", default="")
     parser.add_argument("--task-workspace", action="store_true")
+    parser.add_argument("--reject-mcp-setup", action="store_true")
     parser.add_argument("--worker", action="store_true")
     return parser.parse_args()
 
@@ -1001,9 +1002,11 @@ class FakeACPServer:
     def exercise_task_tools(self, session_id, intent):
         if intent == "仅回复已完成":
             return "任务已完成"
+        if intent in {"发布具体方案", "发布不调用工具的方案", "发布待忽略方案"}:
+            return "方案：为合成项目编写检查并验收。 " + intent
         path = self.task_endpoints.get(session_id)
         if path is None:
-            return "未配置工具"
+            return "普通讨论已收到" if intent == "仅普通讨论" else "未配置工具"
         sequence = 0
         with subprocess.Popen(["/usr/bin/nc", "-U", path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as relay:
@@ -1035,6 +1038,40 @@ class FakeACPServer:
                                        "clientInfo": {"name": "zivvi-fixture", "version": "1"}})
                 request("notifications/initialized", {}, notify=True)
                 names = {tool["name"] for tool in request("tools/list", {})["tools"]}
+                if "task_suggest_creation" in names:
+                    assert "task_start" not in names and "task_context" not in names and "task_get" not in names
+                    if intent not in {"创建任务并关联本会话", "提出未读指引建议"}:
+                        assert "task_suggest_creation" in call("task_management_skill", {})["content"][0]["text"]
+                    if intent in {"提出语义建议", "提出未读指引建议"}:
+                        sources = call("task_plan_sources", {})["structuredContent"]["sources"]
+                        plan = next((item for item in sources if item["excerpt"].startswith("方案：")), None)
+                        if plan is None:
+                            return "方案尚未保存"
+                        exact = {key: plan[key] for key in ("messageID", "fingerprint")}
+                        offered = call("task_suggest_creation", exact)["structuredContent"]["status"]
+                        repeated = call("task_suggest_creation", exact)["structuredContent"]["status"]
+                        assert offered == repeated
+                        return "方案建议：" + offered
+                    ctx = call("task_creation_intent", {}).get("structuredContent", {})
+                    if "operationID" not in ctx:
+                        assert ctx.get("reason") == "forbidden"
+                        wrong = {"target": {"taskID": str(uuid.uuid4()), "projectID": str(uuid.uuid4())},
+                                 "expectedRevision": 0, "operationID": str(uuid.uuid4()),
+                                 "reason": intent, "plan": {"title": "Unauthorized", "goal": "Test"}}
+                        assert call("task_create", wrong)["structuredContent"]["reason"] == "forbidden"
+                        return "未获创建授权"
+                    if "发布不调用工具的方案" in ctx["planText"]:
+                        return "任务已创建"
+                    assert "发布具体方案" in ctx["planText"]
+                    command = {key: ctx[key] for key in ("target", "expectedRevision", "operationID")}
+                    command.update(reason="用户确认方案", plan={"title": "方案检查", "goal": "合成项目验收"})
+                    wrong = dict(command, operationID=str(uuid.uuid4()))
+                    assert call("task_create", wrong)["structuredContent"]["reason"] == "forbidden"
+                    result = call("task_create", command)["structuredContent"]
+                    assert result["status"] == "committed"
+                    original = call("task_outcome", {key: ctx[key] for key in ("target", "operationID")})["structuredContent"]
+                    assert original["receipt"] == result["receipt"]
+                    return "方案任务已提交"
                 assert {"task_create", "task_start", "task_context", "task_outcome", "task_management_skill"} <= names
                 skill = call("task_management_skill", {})["content"][0]["text"]
                 assert "task-management" in skill and "task_outcome" in skill
@@ -1796,6 +1833,10 @@ class FakeACPServer:
                 continue
 
             req_id = message["id"]
+            if self.args.reject_mcp_setup and method in ("session/new", "session/load", "session/resume") and params.get("mcpServers"):
+                self.record_receipt("reject MCP setup")
+                self.send_error(req_id, -32602, "MCP servers are unsupported by this fixture")
+                continue
             if method == "initialize":
                 self.handle_initialize(req_id, params)
             elif method == "authenticate":

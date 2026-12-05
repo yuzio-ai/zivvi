@@ -210,7 +210,7 @@ import XCTest
         XCTAssertEqual(settings.taskTools.grants[session.id]?.events, [.discovered, .skillRead, .invoked, .committed])
         await workspace.send(ordinary.id, submitted: .init(text: "创建任务并关联本会话"))
         try await wait("second session received no grant", receiptFile) {
-            self.contains("未配置工具", in: receiptFile) && workspace.execution(for: ordinary.id)?.phase == .idle
+            self.contains("未获创建授权", in: receiptFile) && workspace.execution(for: ordinary.id)?.phase == .idle
         }
         XCTAssertEqual(dashboard.records.count, 1)
         let tabs = WorkbenchTabsModel()
@@ -225,6 +225,60 @@ import XCTest
         XCTAssertEqual(settings.taskTools.grants[session.id]?.id, grant.id)
         XCTAssertNil(settings.taskTools.confirmedContext(for: ordinary, instance: instance))
         XCTAssertNil(settings.taskTools.confirmedContext(for: session, instance: UUID()))
+        // The ordinary session can offer concrete plans, but has no task grant.
+        await workspace.select(ordinary.id)
+        func ask(_ text: String, reply: String) async throws {
+            let before = (try? Data(contentsOf: receiptFile).count) ?? 0
+            await workspace.send(ordinary.id, submitted: .init(text: text))
+            try await wait(reply, receiptFile) {
+                guard workspace.execution(for: ordinary.id)?.phase == .idle,
+                      let data = try? Data(contentsOf: receiptFile), data.count > before else { return false }
+                return data.dropFirst(before).split(separator: 10).contains {
+                    let observation = try? JSONSerialization.jsonObject(with: Data($0)) as? [String: Any]
+                    return (observation?["detail"] as? [String: Any])?["reply"] as? String == reply
+                }
+            }
+        }
+        try await ask("发布待忽略方案", reply: "方案：为合成项目编写检查并验收。 发布待忽略方案")
+        try await ask("提出未读指引建议", reply: "方案建议：available")
+        let unproven = try XCTUnwrap(settings.guidance.entries.values.first)
+        XCTAssertFalse(settings.semanticGuidance.canCreate(unproven, workspace: workspace))
+        try await ask("提出语义建议", reply: "方案建议：available")
+        let ignored = try XCTUnwrap(settings.guidance.entries.values.first)
+        try settings.guidance.dismiss(ignored.item)
+        try await ask("发布待忽略方案", reply: "方案：为合成项目编写检查并验收。 发布待忽略方案")
+        try await ask("提出语义建议", reply: "方案建议：dismissed")
+        XCTAssertEqual(settings.guidance.entries.count, 1)
+        XCTAssertEqual(settings.guidance.entries[ignored.item.key]?.operationID, ignored.operationID)
+        try await ask("发布具体方案", reply: "方案：为合成项目编写检查并验收。 发布具体方案")
+        try await ask("提出语义建议", reply: "方案建议：available")
+        let proposed = try XCTUnwrap(settings.guidance.entries.values.first { $0.state == .available })
+        XCTAssertEqual(dashboard.records.count, 1)
+        XCTAssertTrue(settings.semanticGuidance.canCreate(proposed, workspace: workspace))
+        let execution = try XCTUnwrap(workspace.execution(for: ordinary.id))
+        execution.draft = "保留已有草稿"
+        execution.draftFiles = [receiptFile]
+        try await settings.semanticGuidance.create(proposed, workspace: workspace)
+        try await wait("confirmed scoped create", receiptFile) {
+            settings.guidance.entries[proposed.item.key]?.state == .succeeded && dashboard.records.count == 2 && execution.phase == .idle
+        }
+        XCTAssertEqual(execution.draft, "保留已有草稿")
+        XCTAssertEqual(execution.draftFiles, [receiptFile])
+        let created = try XCTUnwrap(dashboard.records.first { $0.id == proposed.item.target.taskID })
+        guard case let .create(source, _, _, _) = proposed.item.action else { return XCTFail("Expected plan") }
+        XCTAssertEqual(created.facts.links.map(\.anchor), [.message(source)])
+        XCTAssertEqual(created.changes.first?.operationID, proposed.operationID)
+        XCTAssertNil(settings.taskTools.grants[ordinary.id])
+
+        try await ask("发布不调用工具的方案", reply: "方案：为合成项目编写检查并验收。 发布不调用工具的方案")
+        try await ask("提出语义建议", reply: "方案建议：available")
+        let skipped = try XCTUnwrap(settings.guidance.entries.values.first { $0.state == .available })
+        try await settings.semanticGuidance.create(skipped, workspace: workspace)
+        try await wait("ended without writing", receiptFile) {
+            settings.guidance.entries[skipped.item.key]?.state == .failed && execution.phase == .idle
+        }
+        try await ask("创建任务并关联本会话", reply: "未获创建授权")
+        XCTAssertEqual(dashboard.records.count, 2)
         let impact = await workspace.execution(for: session.id)?.sharedConnectionImpact()
         XCTAssertEqual(impact?.runtimeIDs.count, 2)
         let server = try XCTUnwrap(settings.taskTools.grants[session.id]?.server)
@@ -246,6 +300,72 @@ import XCTest
         let offline = WorkHistoryLocation(projectID: project.id, anchor: .message(last.reference), origin: target)
         let local = try await WorkHistorySlice.read(offline, session: saved.sessions.first { $0.id == session.id }, reader: reopened)
         XCTAssertEqual(local.page.messages.first?.reference, last.reference)
+    }
+
+    func testMCPIncompatibleAgentCanReopenOrdinaryDiscussionAfterExplicitOptOut() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let suite = "test.zivvi.guidance." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults, arguments: ["--state-dir", root.path], applicationSupport: root)
+        let store = try SwiftDataWorkspaceStore(url: settings.stateURL)
+        let project = ProjectRecord(path: root.path)
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Verification/Fixtures/fake-acp.py")
+        let receiptFile = root.appendingPathComponent("observations.jsonl")
+        let profile = RuntimeAgentProfile(id: "acp:mcp-incompatible-fixture", name: "Synthetic", executablePath: "/usr/bin/python3",
+                arguments: [fixture.path, "--task-workspace", "--reject-mcp-setup", "--receipt-path", receiptFile.path])
+        let session = SessionReference(projectID: project.id, runtimeID: profile.id)
+        let explicit = SessionReference(projectID: project.id, runtimeID: profile.id)
+        var snapshot = WorkspaceSnapshot()
+        snapshot.projects = [project]
+        snapshot.sessions = [session, explicit]
+        snapshot.preferences.acpAgents = [profile]
+        snapshot.revision = 1
+        try await store.save(snapshot)
+        guard case .acquired(let lock) = try WorkspaceLaunchLock.acquire(for: settings.stateURL) else {
+            return XCTFail("isolated launch lock")
+        }
+        let workspace = try await settings.bootstrap(with: lock, store: store)
+        addTeardownBlock { @MainActor in
+            _ = await workspace.disconnectAll(force: true)
+            _ = await settings.stopACPConnections(force: true)
+        }
+        func count(_ event: String) -> Int {
+            let data = (try? Data(contentsOf: receiptFile)) ?? Data()
+            return data.split(separator: 10).filter { line in
+                let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any]
+                return object?["event"] as? String == event
+            }.count
+        }
+
+        await workspace.select(session.id)
+        XCTAssertTrue(settings.planSuggestionsEnabled(for: profile.id))
+        await workspace.send(session.id, submitted: .init(text: "仅普通讨论"))
+        XCTAssertEqual(count("reject MCP setup"), 1)
+        XCTAssertEqual(count("session/prompt"), 0)
+        settings.setPlanSuggestionsEnabled(false, for: profile.id)
+        let cold = AppSettings(defaults: defaults, arguments: ["--state-dir", root.path], applicationSupport: root)
+        XCTAssertFalse(cold.planSuggestionsEnabled(for: profile.id))
+        XCTAssertTrue(cold.planSuggestionsEnabled(for: "acp:other"))
+        XCTAssertEqual(count("session/prompt"), 0)
+        await workspace.send(session.id, submitted: .init(text: "仅普通讨论"))
+        try await wait("ordinary conversation with no MCP descriptors", receiptFile) {
+            self.contains("普通讨论已收到", in: receiptFile)
+        }
+        XCTAssertEqual(count("reject MCP setup"), 1)
+        XCTAssertEqual(count("session/prompt"), 1)
+
+        // The ordinary-conversation preference leaves the old explicit grant intact.
+        await workspace.select(explicit.id)
+        settings.taskTools.authorize(.init(projectID: project.id, taskID: UUID()), for: explicit)
+        await workspace.send(explicit.id, submitted: .init(text: "请求任务操作"))
+        XCTAssertEqual(count("reject MCP setup"), 2)
+        XCTAssertEqual(count("session/prompt"), 1)
+        let tasks = try await store.tasks(access: .init(userIn: project.id))
+        XCTAssertTrue(tasks.isEmpty)
     }
 
     private func contains(_ reply: String, in file: URL) -> Bool {

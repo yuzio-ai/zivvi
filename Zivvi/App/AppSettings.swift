@@ -76,6 +76,8 @@ struct ACPNewAgentVerification: Sendable {
     }
 
     private static let antigravityQuotaPreference = "show-antigravity-quota"
+    private static let disabledPlanSuggestionsKey = "agents-without-plan-suggestions"
+    private var agentsWithoutPlanSuggestions: Set<String>
     private let defaults: UserDefaults
     let notifications: TurnNotifications
     var showsAntigravityQuota: Bool {
@@ -116,6 +118,8 @@ struct ACPNewAgentVerification: Sendable {
     @ObservationIgnored private var openingAuthenticationControl = false
     @ObservationIgnored private var authenticationShuttingDown = false
     let taskTools = TaskToolGrants()
+    let guidance: GuidanceJournal
+    let semanticGuidance: SemanticGuidance
     var acpAgents: [RuntimeAgentProfile] = [] {
         didSet {
             acpClientPermissions.update(acpAgents)
@@ -179,6 +183,7 @@ struct ACPNewAgentVerification: Sendable {
     ) {
         self.probeACPHandshake = probeACPHandshake
         self.defaults = defaults
+        agentsWithoutPlanSuggestions = Set(defaults.stringArray(forKey: Self.disabledPlanSuggestionsKey) ?? [])
         self.composerSendShortcut = composerSendShortcut ?? .saved(in: defaults)
         notifications = TurnNotifications(defaults: defaults)
         showsAntigravityQuota = defaults.bool(forKey: Self.antigravityQuotaPreference)
@@ -200,6 +205,9 @@ struct ACPNewAgentVerification: Sendable {
         initialWorkspace = option("--workspace").map { URL(fileURLWithPath: $0) }
         let stateDirectory = option("--state-dir").map { URL(fileURLWithPath: $0).standardizedFileURL }
         stateURL = Self.workspaceStoreURL(stateDirectory: stateDirectory, applicationSupport: applicationSupport)
+        let journal = GuidanceJournal(url: stateURL.appendingPathExtension("guidance"))
+        guidance = journal
+        semanticGuidance = SemanticGuidance(journal: journal)
         pastedImagesDirectory = Self.defaultPastedImagesDirectory(stateDirectory: stateDirectory,
                                                                  applicationSupport: applicationSupport)
     }
@@ -244,6 +252,7 @@ struct ACPNewAgentVerification: Sendable {
         return panel.runModal() == .OK ? panel.urls.map(\.standardizedFileURL.path) : []
     }
     func bootstrap(with lock: WorkspaceLaunchLock, store providedStore: (any WorkspaceStore)? = nil) async throws -> WorkspaceController {
+        guidance.reload(afterAcquiringWorkspaceLock: true)
         let url = lock.storeURL
         let cleanupRoot = url.appendingPathExtension("handoff-cleanup")
         let store: any WorkspaceStore
@@ -271,9 +280,14 @@ struct ACPNewAgentVerification: Sendable {
             config.permissionStore = acpClientPermissions
             if let id = launch.handoffCleanupID { config.handoffCleanup = .init(root: cleanupRoot, id: id) }
             let evidence = ACPEvidenceTicket(acpConfigurationRevision(for: agent.id))
-            let endpoint = launch.isWorkExecution ? (store as? any TaskWorkspace).flatMap {
-                taskTools.endpoint(for: reference, domain: $0)
-            } : nil
+            let endpoint: ACPWorkToolsEndpoint?
+            if launch.isWorkExecution, let domain = store as? any TaskWorkspace {
+                semanticGuidance.revoke(reference.id)
+                if taskTools.grants[reference.id] != nil { endpoint = taskTools.endpoint(for: reference, domain: domain) }
+                else if planSuggestionsEnabled(for: reference.runtimeID), let guided = domain as? any GuidedTaskWorkspace {
+                    endpoint = semanticGuidance.endpoint(for: reference, domain: guided)
+                } else { endpoint = nil }
+            } else { endpoint = nil }
             let runtime = ACPRuntime(
                 configuration: config,
                 pool: acpPool, workTools: endpoint,
@@ -289,11 +303,18 @@ struct ACPNewAgentVerification: Sendable {
                     self?.recordACPEvidence(canUse, for: agent.id, revision: evidence.revision)
                 }
             )
-            if endpoint != nil { taskTools.bind(runtime.instanceID, to: reference.id) }
+            if endpoint != nil {
+                taskTools.bind(runtime.instanceID, to: reference.id)
+                semanticGuidance.bind(runtime.instanceID, to: reference.id)
+            }
             return runtime
         })
         workspace.workOpeningFinished = { [weak self] reference, instance, confirmed in
             self?.taskTools.finish(reference, instance: instance, confirmed: confirmed)
+            self?.semanticGuidance.finish(reference, instance: instance, confirmed: confirmed)
+        }
+        workspace.guidanceTurnBoundary = { [weak self] sessionID, instance, submission, ended in
+            self?.semanticGuidance.boundary(sessionID, instance: instance, submission: submission, ended: ended)
         }
         workspace.generateSessionTitle = { [weak self] settings, text in
             await self?.generateTitle(settings, text: text)
@@ -304,6 +325,12 @@ struct ACPNewAgentVerification: Sendable {
         self.workspace = workspace
         await workspace.start()
         if workspace.initialized, workspace.storageError == nil {
+            try? guidance.prune(sessions: workspace.state.sessions, projects: workspace.state.projects)
+            if let domain = workspace.tasks {
+                for entry in guidance.entries.values where entry.state == .unknown {
+                    try? await guidance.recover(entry, domain: domain)
+                }
+            }
             let ids = Set(workspace.state.sessions.compactMap(\.handoffCleanupID))
             await Task.detached { ACPHandoffCleanup.pruneConfirmed(in: cleanupRoot, retaining: ids) }.value
         }
@@ -1113,10 +1140,22 @@ struct ACPNewAgentVerification: Sendable {
         }
     }
 
+    func planSuggestionsEnabled(for agent: String) -> Bool { !agentsWithoutPlanSuggestions.contains(agent) }
+
+    func setPlanSuggestionsEnabled(_ enabled: Bool, for agent: String) {
+        if enabled { agentsWithoutPlanSuggestions.remove(agent) }
+        else {
+            agentsWithoutPlanSuggestions.insert(agent)
+            semanticGuidance.revoke(agent: agent)
+        }
+        defaults.set(agentsWithoutPlanSuggestions.sorted(), forKey: Self.disabledPlanSuggestionsKey)
+    }
+
     func removeACPAgent(id: String) async -> Bool {
         guard let workspace, beginACPSettingsOperation(.configuration, for: id) else { return false }
         defer { acpSettingsOperations[id] = nil }
         guard await workspace.removeACPAgent(id: id) else { return false }
+        if !planSuggestionsEnabled(for: id) { setPlanSuggestionsEnabled(true, for: id) }
         acpAgents.removeAll { $0.id == id }
         return true
     }
@@ -1146,6 +1185,7 @@ struct ACPNewAgentVerification: Sendable {
         let currentIDs = Set(acpAgents.map(\.id))
         for id in oldByID.keys where !currentIDs.contains(id) {
             taskTools.revoke(agent: id)
+            semanticGuidance.revoke(agent: id)
             acpCheckTasks.removeValue(forKey: id)?.task.cancel()
             acpCheckResults.removeValue(forKey: id)
             acpCheckFinishedAt.removeValue(forKey: id)
@@ -1179,6 +1219,7 @@ struct ACPNewAgentVerification: Sendable {
 
     private func advanceACPConfigurationRevision(for agentID: String, cancelCheck: Bool = true) {
         taskTools.revoke(agent: agentID)
+        semanticGuidance.revoke(agent: agentID)
         if cancelCheck { cancelACPCheck(agentID) }
         acpLatestModelOptions[agentID] = nil
         acpLatestReasoningOptions[agentID] = nil
