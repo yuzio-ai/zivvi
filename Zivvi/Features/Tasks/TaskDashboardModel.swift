@@ -21,6 +21,75 @@ struct TaskDashboardGroup: Identifiable {
     var showingArchived = false
     var collapsed: Set<TaskDashboardGroupID> = []
     var topRow: UUID?
+    var phaseExpansion: [WorkContext: Bool] = [:]
+    var detailPositions: [UUID: CGFloat] = [:]
+    var phaseJump: (id: UUID, context: WorkContext)?
+    var historyExpanded: Set<UUID> = []
+    struct ExecutionLocation: Hashable {
+        let context: WorkContext
+        let id: UUID
+    }
+    var expandedExecutions: Set<ExecutionLocation> = []
+
+    func showExecution(_ location: ExecutionLocation) {
+        guard let task = records.first(where: { $0.projectID == location.context.projectID && $0.id == location.context.taskID }) else { return }
+        let facts: WorkFacts?
+        if let phase = location.context.phaseID { facts = task.phases.first { $0.id == phase }?.facts }
+        else { facts = task.facts }
+        guard facts?.executions.contains(where: { $0.id == location.id }) == true else { return }
+        if selectedTask?.id != task.id { reveal(location.context) }
+        if location.context.phaseID != nil { phaseExpansion[location.context] = true }
+        expandedExecutions.insert(location)
+    }
+
+    func reveal(_ target: WorkContext, restoring: Bool = false) {
+        guard let task = records.first(where: { $0.projectID == target.projectID && $0.id == target.taskID }),
+              target.phaseID == nil || task.phases.contains(where: { $0.id == target.phaseID }) else { return }
+        selectedContext = target
+        phaseJump = nil
+        if target.phaseID != nil && !restoring {
+            phaseExpansion[target] = true
+            phaseJump = (UUID(), target)
+        }
+        outcome = nil
+    }
+
+    struct Relation: Identifiable {
+        let id: WorkContext
+        let label: String
+        let current: Bool
+    }
+
+    func relations(projectID: UUID, anchor: WorkAnchor, current: WorkContext?, ancestors: [WorkAnchor] = []) -> [Relation] {
+        var result: [Relation] = []
+        let wholeRoot = anchor == .session(anchor.sessionID)
+        let parentScopes = Set(ancestors)
+        for task in records where task.projectID == projectID {
+            func append(_ phase: WorkPhase?) {
+                let context = WorkContext(projectID: projectID, taskID: task.id, phaseID: phase?.id)
+                let facts = phase?.facts ?? task.facts
+                let anchors = facts.links.map(\.anchor) + facts.executions.compactMap(\.sourceAnchor) +
+                    (facts.assessment?.evidence.map(\.anchor) ?? [])
+                let matches = anchors.filter { saved in
+                    guard !task.unavailable.contains(saved), saved.sessionID == anchor.sessionID else { return false }
+                    if wholeRoot { return true }
+                    guard saved.segment == nil || saved.segment == anchor.segment else { return false }
+                    if saved.childID == anchor.childID { return true }
+                    guard let segment = anchor.segment else { return false }
+                    return parentScopes.contains(saved.childID.map { .child(segment, $0) } ?? .segment(segment))
+                }
+                guard !matches.isEmpty || context == current else { return }
+                var label = [task.facts.plan.title, phase?.facts.plan.title].compactMap { $0 }.joined(separator: " · ")
+                if !matches.isEmpty, !matches.contains(where: { $0.childID == anchor.childID }) {
+                    label = wholeRoot ? String(localized: "子会话关联 · \(label)") : String(localized: "上级会话关联 · \(label)")
+                }
+                result.append(.init(id: context, label: label, current: context == current))
+            }
+            append(nil)
+            for phase in task.phases { append(phase) }
+        }
+        return result
+    }
     private(set) var selectedContext: WorkContext?
     private(set) var inFlight = false
     private(set) var uncertainRequest: WorkRequest?
@@ -55,10 +124,12 @@ struct TaskDashboardGroup: Identifiable {
 
     func projectName(_ id: UUID) -> String { projects.first { $0.id == id }?.displayName ?? id.uuidString }
     func open(_ task: WorkTask) {
+        phaseJump = nil
         selectedContext = .init(projectID: task.projectID, taskID: task.id)
         outcome = nil
     }
     func back() {
+        phaseJump = nil
         selectedContext = nil
         outcome = nil
     }

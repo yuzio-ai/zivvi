@@ -5,17 +5,11 @@ struct TaskDashboardView: View {
     let workspace: WorkspaceController
     let model: TaskDashboardModel
 
-    private struct ProjectIdentity: Hashable {
-        let id: UUID
-        let name: String
-    }
+    var openHistory: ((TaskHistoryDestination) -> Void)?
 
     var body: some View {
-        TaskDashboardPage(model: model, sessions: workspace.state.sessions, domain: workspace.tasks) {
+        TaskDashboardPage(model: model, sessions: workspace.state.sessions, domain: workspace.tasks, openHistory: openHistory) {
             await model.reload(projects: workspace.state.projects, domain: workspace.tasks)
-        }
-        .task(id: workspace.state.projects.map { ProjectIdentity(id: $0.id, name: $0.displayName) }) {
-            await model.watch(projects: workspace.state.projects, domain: workspace.tasks)
         }
     }
 }
@@ -24,6 +18,7 @@ struct TaskDashboardPage: View {
     @Bindable var model: TaskDashboardModel
     let sessions: [SessionReference]
     let domain: (any TaskWorkspace)?
+    var openHistory: ((TaskHistoryDestination) -> Void)? = nil
     let retry: () async -> Void
     @State private var intent: TaskDashboardIntent?
     @State private var creating = false
@@ -42,7 +37,7 @@ struct TaskDashboardPage: View {
                 }
             case .ready:
                 if let task = model.selectedTask {
-                    TaskExecutionRail(task: task, project: model.projectName(task.projectID), sessions: sessions, actionsEnabled: domain != nil && !model.inFlight && model.uncertainRequest == nil, back: model.back) {
+                    TaskExecutionRail(model: model, openHistory: openHistory, task: task, project: model.projectName(task.projectID), sessions: sessions, actionsEnabled: domain != nil && !model.inFlight && model.uncertainRequest == nil, back: model.back) {
                         intent = $0
                     }
                     .id(task.id)

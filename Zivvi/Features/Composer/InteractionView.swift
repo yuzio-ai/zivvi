@@ -2089,6 +2089,7 @@ struct SessionDirectedMessageView: View {
 
 struct SubagentPanel: View {
     let controller: SessionController
+    var openSavedChild: ((HistoryChild) -> Void)? = nil
     var savedToolOutput: ((RuntimeSubagent, HistoryItem) -> ToolOutputSelection.Loader?)? = nil
     @State private var expanded = false
     @State private var selected: Data?
@@ -2107,6 +2108,10 @@ struct SubagentPanel: View {
                     }
                     if let selected, let session = available.first(where: { $0.id == selected }) {
                         ZivviDivider()
+                        if let saved = controller.savedChildIdentity(session), let openSavedChild {
+                            Button("打开子会话历史") { openSavedChild(saved) }
+                                .buttonStyle(FlatControlButtonStyle())
+                        } else { Text("尚无已保存的子会话位置").zivviFont(.caption) }
                         SubagentDetails(session: session, controller: controller, width: contentWidth, selected: $selected, savedToolOutput: savedToolOutput)
                             .id(session.id)
                     }

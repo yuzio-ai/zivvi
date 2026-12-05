@@ -75,7 +75,15 @@ extension WorkAuthor {
     }
 }
 
-/// Retains the full local identity for Phase 4 even when two links name the same session.
+extension WorkExecution {
+    var sourceAnchor: WorkAnchor? {
+        if let turn { return .turn(turn) }
+        guard case .agent(_, let segment, let child) = reportedBy else { return nil }
+        return child.map { .child(segment, $0) } ?? .segment(segment)
+    }
+}
+
+/// The task context is the return address; the complete anchor identifies the saved work.
 struct TaskHistoryDestination: Hashable {
     let context: WorkContext
     let anchor: WorkAnchor

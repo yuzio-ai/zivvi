@@ -1,4 +1,5 @@
 import SwiftUI
+import OrchestrationCore
 
 /// Two independent classification dimensions for Composer Notices (Workbench 2.0 Section 13):
 /// 1) Status semantics (Information / Progress / Warning / Error)
@@ -36,6 +37,7 @@ struct ComposerNoticeItem: Identifiable {
     enum Interaction {
         /// Pure display: no background, no chevron, not focusable as a button.
         case informational
+        case choices([(id: String, title: String, select: () -> Void)])
         /// Entire row is clickable: subtle neutral surface + always-visible trailing chevron.
         case actionableRow(hint: String, action: () -> Void)
         /// Display notice with an explicit trailing button (prevents accidental triggers).
@@ -53,6 +55,26 @@ struct ComposerNoticeItem: Identifiable {
 
 /// Vertical stack of Composer Notices participating in normal flow directly above ComposerView.
 /// Never overlays transcript content; collapses to zero height when empty.
+extension ComposerNoticeItem {
+    @MainActor static func taskRelations(_ relations: [TaskDashboardModel.Relation],
+                                         select: @escaping (WorkContext) -> Void) -> [Self] {
+        if relations.count > 1 {
+            let title = relations.first { $0.current }.map { String(localized: "当前工作 · \($0.label)") }
+                ?? String(localized: "关联任务与阶段 · \(relations.count)")
+            let options = relations.map { relation in
+                (id: "\(relation.id.taskID)/\(relation.id.phaseID?.uuidString ?? "")", title: relation.label, select: { select(relation.id) })
+            }
+            return [.init(id: "work-relations", priority: 90, severity: .information, text: title, interaction: .choices(options))]
+        }
+        return relations.map { relation in
+            ComposerNoticeItem(id: "work-\(relation.id.taskID)-\(relation.id.phaseID?.uuidString ?? "")",
+                               priority: relation.current ? 90 : 95, severity: .information,
+                               text: relation.current ? String(localized: "当前工作 · \(relation.label)") : String(localized: "关联任务 · \(relation.label)"),
+                               interaction: .actionableRow(hint: String(localized: "打开任务"), action: { select(relation.id) }))
+        }
+    }
+}
+
 struct ComposerNoticesStack: View {
     let items: [ComposerNoticeItem]
     let maxHeight: CGFloat
@@ -98,6 +120,15 @@ private struct ComposerNoticeRow: View {
 
     var body: some View {
         switch item.interaction {
+        case .choices(let options):
+            Menu {
+                ForEach(options, id: \.id) { option in Button(option.title, action: option.select) }
+            } label: {
+                Label(item.text, systemImage: "checklist").lineLimit(1)
+            }
+            .menuStyle(.borderlessButton)
+            .zivviFont(.caption)
+            .accessibilityIdentifier(item.accessibilityID ?? "notice-\(item.id)")
         case .informational:
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 leadingIcon

@@ -117,7 +117,7 @@ import OrchestrationCore
                 }.keyboardShortcut("n").disabled(workspace?.canManageProjects != true)
             }
             CommandMenu("会话") {
-                Button("聚焦任务输入") { workspace?.focusInput() }.keyboardShortcut("l").disabled(workspace?.viewed == nil || delegate.tabsModel.activeDestination == .tasks)
+                Button("聚焦任务输入") { workspace?.focusInput() }.keyboardShortcut("l").disabled(workspace?.viewed == nil || delegate.tabsModel.browsingSavedWork)
                 if let workspace, workspace.executionIDs.count == 1, let id = workspace.executionIDs.first {
                     Button("返回执行会话") { delegate.tabsModel.reveal(id, in: workspace) }
                         .keyboardShortcut("r", modifiers: [.command, .shift])
@@ -131,7 +131,7 @@ import OrchestrationCore
                     }
                 }
                 Button("智能体与模型…") { workspace?.configurationRequest += 1 }
-                    .keyboardShortcut("m", modifiers: [.command, .shift]).disabled(delegate.tabsModel.activeDestination == .tasks || workspace?.selected == nil || workspace?.viewed.map { workspace?.isOperating(on: $0.id) == true } == true)
+                    .keyboardShortcut("m", modifiers: [.command, .shift]).disabled(delegate.tabsModel.browsingSavedWork || workspace?.selected == nil || workspace?.viewed.map { workspace?.isOperating(on: $0.id) == true } == true)
                 Button("查看 / 关闭会话用量") { if let workspace { delegate.tabsModel.toggleStatistics(in: workspace) } }
                     .keyboardShortcut("u", modifiers: [.command, .shift]).disabled(workspace?.selected == nil)
                 Divider()
@@ -142,7 +142,7 @@ import OrchestrationCore
                     }
                 }
                 .keyboardShortcut(".", modifiers: .command)
-                .disabled(delegate.tabsModel.activeDestination == .tasks || selectedID.map { workspace?.canStop($0) == true } != true)
+                .disabled(delegate.tabsModel.browsingSavedWork || selectedID.map { workspace?.canStop($0) == true } != true)
             }
         }
     }

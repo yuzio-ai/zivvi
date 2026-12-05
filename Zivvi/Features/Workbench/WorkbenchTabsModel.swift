@@ -192,6 +192,26 @@ final class WorkbenchTabsModel {
     var conversationTabs: [UUID] { centralTabs.compactMap(\.sessionID) }
     var activeConversationID: UUID? { activeDestination?.sessionID }
 
+    private(set) var historyLocations: [UUID: WorkHistoryLocation] = [:]
+    var activeHistory: WorkHistoryLocation? { activeConversationID.flatMap { historyLocations[$0] } }
+    var browsingSavedWork: Bool { activeDestination == .tasks || activeHistory != nil }
+
+    @ObservationIgnored private var positions: [WorkHistoryLocation: WorkHistoryReadingPosition] = [:]
+    func position(for location: WorkHistoryLocation) -> WorkHistoryReadingPosition {
+        if let position = positions[location] { return position }
+        let position = WorkHistoryReadingPosition()
+        positions[location] = position
+        return position
+    }
+
+    func openHistory(_ location: WorkHistoryLocation, restore: Bool = false, ifCurrent revision: UUID? = nil) {
+        if let revision, navigationRevision != revision { return }
+        if !restore { positions[location] = WorkHistoryReadingPosition() }
+        navigationRevision = UUID()
+        historyLocations[location.anchor.sessionID] = location
+        activate(.session(location.anchor.sessionID))
+    }
+
     // MARK: - Editor Tabs
     private(set) var editorTabs: [EditorTab] = []
     private(set) var activeEditorTabID: String? {
@@ -219,7 +239,7 @@ final class WorkbenchTabsModel {
     // MARK: - Conversation Tab Actions
 
     func syncActiveConversation(_ sessionID: UUID?) {
-        guard activeDestination != .tasks else { return }
+        guard !browsingSavedWork else { return }
         if let sessionID { activate(.session(sessionID)) }
         else { activeDestination = nil }
     }
@@ -235,6 +255,7 @@ final class WorkbenchTabsModel {
     }
 
     func openConversation(_ sessionID: UUID) {
+        historyLocations[sessionID] = nil
         navigationRevision = UUID()
         activate(.session(sessionID))
     }
@@ -252,7 +273,7 @@ final class WorkbenchTabsModel {
     }
 
     func toggleStatistics(in workspace: WorkspaceController) {
-        if activeDestination == .tasks, let id = workspace.selected?.id {
+        if browsingSavedWork, let id = workspace.selected?.id {
             openConversation(id)
             workspace.usageExpanded = true
         } else { workspace.usageExpanded.toggle() }
@@ -260,7 +281,7 @@ final class WorkbenchTabsModel {
 
     func backgroundRuns(in workspace: WorkspaceController) -> [UUID] {
         workspace.executionIDs.filter { id in
-            guard id != activeConversationID, let execution = workspace.execution(for: id) else { return false }
+            guard (activeHistory != nil || id != activeConversationID), let execution = workspace.execution(for: id) else { return false }
             return execution.connection != .connected || execution.phase.isActive ||
                 !execution.queue.isEmpty || !execution.interactions.isEmpty
         }
@@ -279,6 +300,8 @@ final class WorkbenchTabsModel {
 
     @discardableResult
     func closeConversation(_ sessionID: UUID) -> UUID? {
+        positions = positions.filter { $0.key.anchor.sessionID != sessionID }
+        historyLocations[sessionID] = nil
         close(.session(sessionID))
         return activeConversationID
     }

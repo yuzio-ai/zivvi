@@ -46,6 +46,7 @@ import XCTest
         await workspace.send(session.id, submitted: .init(text: "处理工作"))
         let controller = try XCTUnwrap(workspace.execution(for: session.id))
         controller.draft = "保留的草稿"
+        controller.draftFiles = [root.appendingPathComponent("pending.txt")]
         let tabs = WorkbenchTabsModel()
         tabs.openConversation(session.id)
         tabs.openTasks()
@@ -58,6 +59,11 @@ import XCTest
         XCTAssertEqual(tabs.activeDestination, .session(session.id))
         XCTAssertTrue(workspace.usageExpanded)
         tabs.openTasks()
+        tabs.openHistory(.init(projectID: project.id, anchor: .segment(session.activeHistorySegment)))
+        XCTAssertTrue(tabs.browsingSavedWork)
+        XCTAssertEqual(tabs.backgroundRuns(in: workspace), [session.id])
+        XCTAssertEqual(controller.draftFiles.map(\.lastPathComponent), ["pending.txt"])
+        XCTAssertEqual(workspace.executionIDs, [session.id])
         let obsolete = tabs.reveal(session.id, in: workspace)
         tabs.openTasks()
         await obsolete.value
@@ -207,6 +213,18 @@ import XCTest
             self.contains("未配置工具", in: receiptFile) && workspace.execution(for: ordinary.id)?.phase == .idle
         }
         XCTAssertEqual(dashboard.records.count, 1)
+        let tabs = WorkbenchTabsModel()
+        let grant = try XCTUnwrap(settings.taskTools.grants[session.id])
+        let instance = try XCTUnwrap(workspace.execution(for: session.id)?.runtimeInstanceID)
+        let selectedBefore = workspace.selected?.id
+        tabs.openHistory(.init(projectID: project.id, anchor: .segment(ordinary.activeHistorySegment)))
+        let foreign = try XCTUnwrap(tabs.activeHistory)
+        _ = try await WorkHistorySlice.read(foreign, session: ordinary, reader: workspace.history)
+        XCTAssertEqual(workspace.selected?.id, selectedBefore)
+        XCTAssertEqual(settings.taskTools.confirmedContext(for: session, instance: instance), target)
+        XCTAssertEqual(settings.taskTools.grants[session.id]?.id, grant.id)
+        XCTAssertNil(settings.taskTools.confirmedContext(for: ordinary, instance: instance))
+        XCTAssertNil(settings.taskTools.confirmedContext(for: session, instance: UUID()))
         let impact = await workspace.execution(for: session.id)?.sharedConnectionImpact()
         XCTAssertEqual(impact?.runtimeIDs.count, 2)
         let server = try XCTUnwrap(settings.taskTools.grants[session.id]?.server)
@@ -224,7 +242,10 @@ import XCTest
         await restarted.reload(projects: saved.projects, domain: reopened)
         XCTAssertEqual(restarted.records, dashboard.records)
         let history = try await reopened.historyTail(session.activeHistorySegment, childID: nil, before: nil, limit: 40)
-        XCTAssertFalse(history.messages.isEmpty)
+        let last = try XCTUnwrap(history.messages.last)
+        let offline = WorkHistoryLocation(projectID: project.id, anchor: .message(last.reference), origin: target)
+        let local = try await WorkHistorySlice.read(offline, session: saved.sessions.first { $0.id == session.id }, reader: reopened)
+        XCTAssertEqual(local.page.messages.first?.reference, last.reference)
     }
 
     private func contains(_ reply: String, in file: URL) -> Bool {

@@ -55,6 +55,8 @@ final class TaskMCPServer: @unchecked Sendable {
         listener.resume()
     }
 
+    var isActive: Bool { lock.withLock { state == .active } }
+
     func activate() {
         lock.withLock { if state == .opening { state = .active } }
     }

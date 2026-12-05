@@ -2501,6 +2501,12 @@ extension SessionController {
         }
     }
 
+    public func savedChildIdentity(_ child: RuntimeSubagent) -> HistoryChild? {
+        guard let id = UUID(uuidString: child.sessionID), let saved = savedChildren[id],
+              subagents.contains(where: { $0.id == child.id }) else { return nil }
+        return saved.0
+    }
+
     func committedChildReference(_ item: HistoryItem, in child: RuntimeSubagent) -> HistoryMessageReference? {
         guard let local = UUID(uuidString: child.sessionID) else { return nil }
         return childTimelines[local]?.references[item.id]

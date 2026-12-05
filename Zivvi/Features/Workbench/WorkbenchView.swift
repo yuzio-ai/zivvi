@@ -102,8 +102,11 @@ struct WorkbenchView: View {
 
     private var observedWindowContent: some View {
         windowWithEditorObservers
-            .onChange(of: tabsModel.activeDestination, initial: true) { _, destination in
-                workspace.isTaskPageVisible = destination == .tasks
+            .task(id: workspace.state.projects) {
+                await dashboard.watch(projects: workspace.state.projects, domain: workspace.tasks)
+            }
+            .onChange(of: tabsModel.browsingSavedWork, initial: true) { _, browsing in
+                workspace.isTaskPageVisible = browsing
             }
             .onChange(of: workspace.newSessionRequest) { _, _ in requestNewSession() }
             .onChange(of: workspace.openProjectRequest) { _, _ in openProject() }
@@ -145,7 +148,7 @@ struct WorkbenchView: View {
             }
             .onChange(of: workspace.state.sessions.map(\.id)) { _, _ in
                 let activeIDs = Set(workspace.state.sessions.filter { $0.archivedAt == nil }.map(\.id))
-                tabsModel.pruneConversations(validIDs: activeIDs)
+                tabsModel.pruneConversations(validIDs: activeIDs.union(tabsModel.historyLocations.keys))
             }
             .onChange(of: showsWorkspaceHome) { _, showsHome in
                 if !showsHome { workspaceHomeCreationFailed = false }
@@ -326,7 +329,10 @@ struct WorkbenchView: View {
                     showsEditorArea: showsEditorArea,
                     editorWidth: resolvedEditorWidth,
                     isLightboxPresented: imagePreview != nil,
-                    onSelectSession: { selectSessionInTabs($0) },
+                    onSelectSession: { id in
+                        if let history = tabsModel.historyLocations[id] { tabsModel.openHistory(history, restore: true) }
+                        else { selectSessionInTabs(id) }
+                    },
                     onCloseSession: { closeConversationTab($0) },
                     onNewSession: { requestNewSession() },
                     onManageSession: requestSessionManagement,
@@ -525,16 +531,20 @@ struct WorkbenchView: View {
     }
 
     private func closeConversationTab(_ id: UUID) {
+        let wasHistory = tabsModel.historyLocations[id] != nil
         let wasActive = tabsModel.activeConversationID == id
         let next = tabsModel.closeConversation(id)
         guard wasActive || workspace.state.selectedSessionID == id else { return }
+        if tabsModel.browsingSavedWork { return }
         if let next {
             Task {
-                guard tabsModel.activeConversationID == next else { return }
+                guard tabsModel.activeConversationID == next, !tabsModel.browsingSavedWork else { return }
                 await workspace.select(next)
             }
-        } else {
+        } else if !wasHistory {
             workspace.clearSelection(for: id)
+        } else if let selected = workspace.selected {
+            tabsModel.openConversation(selected.id)
         }
     }
 
@@ -639,7 +649,7 @@ struct WorkbenchView: View {
     }
 
     private var showsWorkspaceHome: Bool {
-        tabsModel.activeDestination != .tasks && workspace.initialized && workspace.storageError == nil &&
+        !tabsModel.browsingSavedWork && workspace.initialized && workspace.storageError == nil &&
             workspace.state.selectedSessionID == nil && workspace.viewed == nil &&
             !(showsEditorArea && tabsModel.activeEditorTab != nil)
     }
@@ -654,11 +664,24 @@ struct WorkbenchView: View {
         return ZStack {
             if tabsModel.activeDestination == .tasks {
                 VStack(spacing: 0) {
-                    TaskDashboardView(workspace: workspace, model: dashboard)
+                    TaskDashboardView(workspace: workspace, model: dashboard) { item in
+                        guard !item.unavailable, let session = workspace.state.sessions.first(where: {
+                            $0.projectID == item.context.projectID && $0.id == item.anchor.sessionID
+                        }) else { return }
+                        tabsModel.openHistory(WorkHistoryLocation(projectID: item.context.projectID, anchor: item.anchor, origin: item.context).pinRoot(in: session))
+                    }
                     TaskGrantBar(workspace: workspace, settings: settings, task: dashboard.selectedTask)
                 }
+            } else if let location = tabsModel.activeHistory {
+                historyView(location).id(tabsModel.navigationRevision)
             } else if let viewed = workspace.viewed {
                 SessionDetail(workspace: workspace, settings: settings, presentation: viewed,
+                              taskNotices: taskNotices(for: viewed),
+                              openSavedChild: { child in
+                                  guard let session = workspace.state.sessions.first(where: { $0.id == viewed.id }),
+                                        session.historySegments.contains(child.segment) else { return }
+                                  tabsModel.openHistory(.init(projectID: session.projectID, anchor: .child(child.segment, child.id)))
+                              },
                               windowScrollState: readingPositions.state(for: viewed.id),
                               blocksComposerPanels: modal != nil || actionAfterSheet != nil || preparingToQuit || imagePreview != nil,
                               excludedTrailingWidth: excludedTrailingWidth,
@@ -694,6 +717,36 @@ struct WorkbenchView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Remove the live session view before returning home. Its record may already be gone.
         .animation(showsHome || reduceMotion ? nil : .easeInOut(duration: 0.22), value: showsHome)
+    }
+
+    private func showTask(_ context: WorkContext, restoring: Bool = false) {
+        dashboard.reveal(context, restoring: restoring)
+        if dashboard.selectedContext == context { tabsModel.openTasks() }
+    }
+
+    private func taskNotices(for view: SessionPresentation) -> [ComposerNoticeItem] {
+        guard let session = workspace.state.sessions.first(where: { $0.id == view.id }) else { return [] }
+        let current = settings.taskTools.confirmedContext(for: session, instance: view.controller.runtimeInstanceID)
+        let relations = dashboard.relations(projectID: session.projectID, anchor: .session(session.id), current: current)
+        return ComposerNoticeItem.taskRelations(relations) { showTask($0) }
+    }
+
+    private func historyView(_ location: WorkHistoryLocation) -> some View {
+        let session = workspace.state.sessions.first { $0.id == location.anchor.sessionID && $0.projectID == location.projectID }
+        let task = dashboard.records.first { $0.id == location.origin?.taskID && $0.projectID == location.projectID }
+        let originLabel = task.flatMap { task in
+            location.origin?.phaseID.flatMap { id in task.phases.first { $0.id == id }?.facts.plan.title } ?? task.facts.plan.title
+        }
+        let revision = tabsModel.navigationRevision
+        let invalid = task?.unavailable.contains(location.anchor) == true
+        return WorkHistoryView(location: location, session: session, invalidated: invalid, reader: workspace.history,
+                               relations: { dashboard.relations(projectID: location.projectID, anchor: location.anchor, current: nil, ancestors: $0) },
+                               originLabel: originLabel, position: tabsModel.position(for: location), open: { anchor in
+            guard tabsModel.activeHistory == location, workspace.state.sessions.contains(where: { $0.id == location.anchor.sessionID && $0.projectID == location.projectID }) else { return }
+            tabsModel.openHistory(location.at(anchor), ifCurrent: revision)
+        }, openTask: showTask, live: session.flatMap { ref in
+            ref.archivedAt == nil && workspace.viewed?.id == ref.id ? { tabsModel.openConversation(ref.id) } : nil
+        })
     }
 
     private func presentImagePreview(_ selection: ImagePreviewSelection) {
@@ -1118,7 +1171,7 @@ struct WorkbenchView: View {
     }
 
     private var automaticInteraction: RuntimeInteraction? {
-        guard !preparingToQuit, let id = workspace.viewed?.id,
+        guard !tabsModel.browsingSavedWork, !preparingToQuit, let id = workspace.viewed?.id,
               id == workspace.selected?.id, let controller = workspace.execution(for: id),
               controller.phase != .stopping else { return nil }
         return controller.interactions.first
@@ -1155,6 +1208,8 @@ struct SessionDetail: View {
     let workspace: WorkspaceController
     let settings: AppSettings
     let presentation: SessionPresentation
+    var taskNotices: [ComposerNoticeItem] = []
+    var openSavedChild: ((HistoryChild) -> Void)? = nil
     var windowScrollState: TranscriptScrollState? = nil
     var blocksComposerPanels = false
     var excludedTrailingWidth: CGFloat = 0
@@ -1569,7 +1624,7 @@ struct SessionDetail: View {
                 }
             }
             if !presentation.controller.subagents.isEmpty {
-                SubagentPanel(controller: presentation.controller, savedToolOutput: { child, item in
+                SubagentPanel(controller: presentation.controller, openSavedChild: openSavedChild, savedToolOutput: { child, item in
                     guard let location = workspace.childToolLocation(for: item, child: child, in: presentation.id) else { return nil }
                     return { try await workspace.savedToolOutput(at: location) }
                 })
@@ -1816,7 +1871,7 @@ struct SessionDetail: View {
             ))
         }
 
-        return notices
+        return notices + taskNotices
     }
 
     private var earlierHistoryNotice: ComposerNoticeItem? {
@@ -1844,7 +1899,7 @@ struct SessionDetail: View {
                             text: String(localized: "此会话已归档。可在「设置 → 已归档」中取消归档。"),
                             interaction: .informational
                         )
-                    ] + [earlierHistoryNotice].compactMap { $0 },
+                    ] + [earlierHistoryNotice].compactMap { $0 } + taskNotices,
                     maxHeight: maxNoticesHeight
                 )
                 .padding(.bottom, 10)

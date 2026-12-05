@@ -1,6 +1,306 @@
 {
   "sourceLanguage" : "zh-Hans",
   "strings" : {
+    "只读历史" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Read-only history"
+          }
+        }
+      }
+    },
+    "已归档 · 只读历史" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archived · Read-only history"
+          }
+        }
+      }
+    },
+    "已记录状态 · %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recorded status · %@"
+          }
+        }
+      }
+    },
+    "会话提示" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Session notice"
+          }
+        }
+      }
+    },
+    "上级会话关联 · %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Linked via parent · %@"
+          }
+        }
+      }
+    },
+    "子会话关联 · %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Linked via child · %@"
+          }
+        }
+      }
+    },
+    "附件不可用 · %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Attachment unavailable · %@"
+          }
+        }
+      }
+    },
+    "输出已截断" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Output truncated"
+          }
+        }
+      }
+    },
+    "打开子会话历史" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open saved child session"
+          }
+        }
+      }
+    },
+    "尚无已保存的子会话位置" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Child session history has not been saved"
+          }
+        }
+      }
+    },
+    "当前工作 · %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Current work · %@"
+          }
+        }
+      }
+    },
+    "关联任务 · %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Linked task · %@"
+          }
+        }
+      }
+    },
+    "关联任务与阶段 · %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Linked tasks and phases · %lld"
+          }
+        }
+      }
+    },
+    "打开任务" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open task"
+          }
+        }
+      }
+    },
+    "本地历史已删除" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Local history deleted"
+          }
+        }
+      }
+    },
+    "历史引用已失效" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "History reference invalidated"
+          }
+        }
+      }
+    },
+    "目标不存在" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Destination not found"
+          }
+        }
+      }
+    },
+    "无法定位精确锚点" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exact history location unavailable"
+          }
+        }
+      }
+    },
+    "历史读取失败" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn’t read history"
+          }
+        }
+      }
+    },
+    "返回会话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Return to conversation"
+          }
+        }
+      }
+    },
+    "尚无已保存内容" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No content saved yet"
+          }
+        }
+      }
+    },
+    "正在读取历史" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reading saved history"
+          }
+        }
+      }
+    },
+    "直接父会话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Parent session"
+          }
+        }
+      }
+    },
+    "根会话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Root session"
+          }
+        }
+      }
+    },
+    "当前会话段" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Current segment"
+          }
+        }
+      }
+    },
+    "关联任务" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Linked tasks"
+          }
+        }
+      }
+    },
+    "目标消息" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Target message"
+          }
+        }
+      }
+    },
+    "关闭标签" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Close tab"
+          }
+        }
+      }
+    },
+    "上一页" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Previous page"
+          }
+        }
+      }
+    },
+    "下一页" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Next page"
+          }
+        }
+      }
+    },
     "授权任务 · %@" : {
       "localizations" : {
         "en" : {

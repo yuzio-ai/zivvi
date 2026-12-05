@@ -19,6 +19,14 @@ import OrchestrationCore
 
     private(set) var grants: [UUID: Grant] = [:]
 
+    func confirmedContext(for reference: SessionReference, instance: UUID?) -> WorkContext? {
+        guard let instance, let grant = grants[reference.id], grant.instance == instance,
+              grant.openConfirmed, !grant.unavailable, grant.server?.isActive == true, reference.archivedAt == nil,
+              grant.segment == reference.activeHistorySegment, grant.target.projectID == reference.projectID,
+              grant.agent == reference.runtimeID else { return nil }
+        return grant.target
+    }
+
     func authorize(_ target: WorkContext, for reference: SessionReference) {
         guard reference.projectID == target.projectID, reference.archivedAt == nil else { return }
         revoke(reference.id)

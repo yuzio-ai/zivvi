@@ -2,13 +2,17 @@ import SwiftUI
 import OrchestrationCore
 
 struct TaskExecutionRail: View {
+    let model: TaskDashboardModel
+    var openHistory: ((TaskHistoryDestination) -> Void)?
     let task: WorkTask
     let project: String
     let sessions: [SessionReference]
     let actionsEnabled: Bool
     let back: () -> Void
     let act: (TaskDashboardIntent) -> Void
-    @State private var expansion: [UUID: Bool] = [:]
+    @State private var scroll = ScrollPosition(idType: UUID.self)
+    @State private var restored = false
+
 
     var body: some View {
         ScrollView {
@@ -30,6 +34,7 @@ struct TaskExecutionRail: View {
                     }.zivviFont(.callout).foregroundStyle(ZivviTheme.secondaryText)
                 }
                 facts(phase: nil)
+                    .id(task.id)
                 ForEach(task.phases) { phase in
                     ZivviDivider(color: ZivviTheme.subtleDivider)
                     HStack(alignment: .top, spacing: 8) {
@@ -38,7 +43,7 @@ struct TaskExecutionRail: View {
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
-                                Button { expansion[phase.id] = !expanded(phase) } label: {
+                                Button { model.phaseExpansion[context(phase)] = !expanded(phase) } label: {
                                     HStack(spacing: 6) {
                                         Text(verbatim: phase.facts.plan.title).zivviFont(.headline)
                                             .multilineTextAlignment(.leading)
@@ -54,10 +59,11 @@ struct TaskExecutionRail: View {
                             if expanded(phase) { facts(phase: phase) }
                         }
                     }
+                    .id(phase.id)
                 }
                 if !task.changes.isEmpty {
                     ZivviDivider(color: ZivviTheme.subtleDivider)
-                    DisclosureGroup("变更历史") {
+                    DisclosureGroup("变更历史", isExpanded: Binding(get: { model.historyExpanded.contains(task.id) }, set: { if $0 { model.historyExpanded.insert(task.id) } else { model.historyExpanded.remove(task.id) } })) {
                         VStack(alignment: .leading, spacing: 8) {
                             ForEach(task.changes.reversed(), id: \.stamp.revision) { change in
                                 VStack(alignment: .leading, spacing: 3) {
@@ -83,15 +89,31 @@ struct TaskExecutionRail: View {
                     .disclosureGroupStyle(FlatDisclosureStyle(chevronEdge: .leading))
                 }
             }
+            .scrollTargetLayout()
             .textSelection(.enabled)
             .padding(ZivviSpacing.dialogSectionGap)
             .frame(maxWidth: WorkbenchReadingColumn.maximumWidth, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
+        .scrollPosition($scroll)
+        .onChange(of: model.phaseJump?.id, initial: true) { _, _ in
+            if let jump = model.phaseJump, jump.context.taskID == task.id, let phase = jump.context.phaseID {
+                scroll.scrollTo(id: phase, anchor: .top)
+                model.phaseJump = nil
+            } else if !restored, let y = model.detailPositions[task.id] { scroll.scrollTo(y: y) }
+            restored = true
+        }
+        .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { _, y in
+            if restored { model.detailPositions[task.id] = y }
+        }
+    }
+
+    private func context(_ phase: WorkPhase) -> WorkContext {
+        .init(projectID: task.projectID, taskID: task.id, phaseID: phase.id)
     }
 
     private func expanded(_ phase: WorkPhase) -> Bool {
-        expansion[phase.id] ?? (phase.state == .active || phase.facts.acceptance == .invalidated)
+        model.phaseExpansion[context(phase)] ?? (phase.state == .active || phase.facts.acceptance == .invalidated)
     }
 
     @ViewBuilder private func actions(phase: WorkPhase?) -> some View {
@@ -109,8 +131,8 @@ struct TaskExecutionRail: View {
     }
 
     private func facts(phase: WorkPhase?) -> some View {
-        TaskWorkFactsView(context: .init(projectID: task.projectID, taskID: task.id, phaseID: phase?.id),
-                          task: task, facts: phase?.facts ?? task.facts, sessions: sessions)
+        TaskWorkFactsView(model: model, context: .init(projectID: task.projectID, taskID: task.id, phaseID: phase?.id),
+                          task: task, facts: phase?.facts ?? task.facts, sessions: sessions, openHistory: openHistory)
     }
 }
 
@@ -124,10 +146,12 @@ private extension WorkLink {
 }
 
 private struct TaskWorkFactsView: View {
+    let model: TaskDashboardModel
     let context: WorkContext
     let task: WorkTask
     let facts: WorkFacts
     let sessions: [SessionReference]
+    var openHistory: ((TaskHistoryDestination) -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
@@ -159,11 +183,23 @@ private struct TaskWorkFactsView: View {
             if !facts.executions.isEmpty {
                 section("执行记录") {
                     ForEach(facts.executions, id: \.id) { execution in
+                        let record = TaskDashboardModel.ExecutionLocation(context: context, id: execution.id)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: execution.activity).zivviFont(.body, weight: .medium)
+                            DisclosureGroup(isExpanded: Binding(get: { model.expandedExecutions.contains(record) }, set: { expanded in
+                                if expanded { model.showExecution(record) }
+                                else { model.expandedExecutions.remove(record) }
+                            })) {
+                                Text(verbatim: execution.lastUpdate.reason)
+                                Text(verbatim: execution.lastUpdate.date.formatted())
+                                Text(verbatim: execution.id.uuidString).textSelection(.enabled)
+                            } label: {
+                                Text(verbatim: execution.activity).zivviFont(.body, weight: .medium)
+                            }.disclosureGroupStyle(FlatDisclosureStyle(chevronEdge: .leading))
                             Text(execution.state.dashboardLabel)
                             if let turn = execution.turn {
                                 reference(.turn(turn), purpose: String(localized: "Runtime 观测"))
+                            } else if let source = execution.sourceAnchor {
+                                reference(source, purpose: execution.reportedBy.dashboardLabel)
                             } else {
                                 Text(verbatim: execution.reportedBy.dashboardLabel)
                             }
@@ -193,15 +229,25 @@ private struct TaskWorkFactsView: View {
     private func reference(_ anchor: WorkAnchor, purpose: String) -> some View {
         let item = TaskHistoryDestination(context: context, anchor: anchor, task: task)
         let session = sessions.first { $0.id == anchor.sessionID && $0.projectID == context.projectID }
-        return VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: purpose)
-            if let session { Text(verbatim: session.displayTitle) }
-            HStack(spacing: 4) {
-                Text(item.kind)
-                Text(verbatim: String(item.localID.uuidString.prefix(8)))
-                if item.unavailable || session == nil { Text("历史不可用") }
-            }.zivviFont(.caption).foregroundStyle(ZivviTheme.secondaryText)
-        }.accessibilityElement(children: .combine)
+        return Button { openHistory?(item) } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: purpose)
+                    if let session { Text(verbatim: session.displayTitle) }
+                    HStack(spacing: 4) {
+                        Text(item.kind)
+                        Text(verbatim: String(item.localID.uuidString.prefix(8)))
+                        if session == nil { Text("本地历史已删除") }
+                        else if item.unavailable { Text("历史引用已失效") }
+                    }.zivviFont(.caption).foregroundStyle(ZivviTheme.secondaryText)
+                }
+                Spacer()
+                if !item.unavailable && session != nil { Image(systemName: "chevron.forward").accessibilityHidden(true) }
+            }
+        }
+        .buttonStyle(FlatControlButtonStyle(inset: false))
+        .disabled(openHistory == nil || item.unavailable || session == nil)
+        .accessibilityElement(children: .combine)
     }
 }
 

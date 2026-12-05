@@ -75,6 +75,12 @@ struct ConversationTabBar: View {
                                     tabsModel.moveConversation(draggedID: dropped, before: id)
                                     return true
                                 }
+                            } else if let id = destination.sessionID, tabsModel.historyLocations[id] != nil {
+                                HStack {
+                                    Button("本地历史已删除") { onSelectSession(id) }
+                                    Button { onCloseSession(id) } label: { Image(systemName: "xmark") }
+                                        .accessibilityLabel("关闭标签")
+                                }.buttonStyle(FlatControlButtonStyle())
                             }
                         }
                     }

@@ -144,6 +144,9 @@ import XCTest
 
     func testOffscreenPreviewsRenderAtNarrowAndWideDimensions() async throws {
         let examples: [(String, AnyView, Int, Int, ColorScheme)] = [
+            ("Phase4-notices", AnyView(WorkRelationNoticePreview()), 320, 105, .light),
+            ("Phase4-deep-child", AnyView(WorkHistoryPreview()), 340, 440, .dark),
+            ("Phase4-missing", AnyView(WorkHistoryPreview(missing: true)), 540, 420, .light),
             ("longTitle", AnyView(TaskDashboardPreview(scenario: .longTitle)), 320, 440, .light),
             ("parallel", AnyView(TaskDashboardPreview(scenario: .parallel)), 600, 600, .dark),
             ("invalidated", AnyView(TaskDashboardPreview(scenario: .invalidated)), 600, 600, .light),
@@ -169,7 +172,7 @@ import XCTest
             XCTAssertEqual(bitmap.size.width, rect.width, accuracy: 1)
             XCTAssertEqual(bitmap.size.height, rect.height, accuracy: 1)
             let image = try XCTUnwrap(bitmap.cgImage)
-            let lower = try XCTUnwrap(image.cropping(to: CGRect(x: 12, y: image.height / 3, width: image.width - 24, height: image.height / 2)))
+            let lower = try XCTUnwrap(image.cropping(to: CGRect(x: 12, y: name.hasPrefix("Phase4") ? 0 : image.height / 3, width: image.width - 24, height: image.height / 2)))
             let pixels = NSBitmapImageRep(cgImage: lower)
             let reference = try XCTUnwrap(pixels.colorAt(x: 1, y: 1)?.usingColorSpace(.deviceRGB)).redComponent
             var ink = 0
