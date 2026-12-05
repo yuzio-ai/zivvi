@@ -49,7 +49,7 @@ final class ACPSharedHost: @unchecked Sendable {
 
     func attach(_ endpoint: ACPConnection) throws {
         try lock.withLock {
-            guard !retiring, !ended, !incompatible, root.client.isRunning,
+            guard !retiring, !ended, !incompatible, root.client.isRunning, !root.client.isTransportEnding,
                   !endpoint.isControl || acceptsNewControls else { throw unavailable() }
             if let receipt = endpoint.configuration.handoffCleanup {
                 try receipt.recordSharedConnection(id)
@@ -85,6 +85,7 @@ final class ACPSharedHost: @unchecked Sendable {
     func revokeControls(retiringHost: Bool = false, keepExistingSessions: Bool = false) {
         let controls = lock.withLock { () -> [ACPConnection] in
             if retiringHost {
+                for endpoint in endpoints.values { endpoint.revokeWorkTools() }
                 retiring = true
                 keepsExistingSessions = keepExistingSessions
             }
@@ -229,6 +230,7 @@ final class ACPSharedHost: @unchecked Sendable {
     func authorizeForce(matching runtimeIDs: Set<UUID>) -> Bool {
         lock.withLock {
             guard endpointIDs == runtimeIDs, !ended || !pendingCleanup.isEmpty else { return false }
+            for endpoint in endpoints.values { endpoint.revokeWorkTools() }
             retiring = true
             admissionLock.withLock { admitsNewWork = false }
             return true
@@ -251,12 +253,12 @@ final class ACPSharedHost: @unchecked Sendable {
     }
 
     func shutdown(force: Bool) throws {
+        retire()
         try shutdownLock.withLock {
             let failed = lock.withLock {
                 guard !force, !ended, !root.client.isRunning || root.client.isTransportEnding else { return false }
                 return root.client.dispatchFinalInbound(route)
             }
-            retire()
             if force, root.client.isRunning { root.client.crash() }
             do {
                 try root.client.close(timeout: force ? 2 : 5)
@@ -277,9 +279,13 @@ final class ACPSharedHost: @unchecked Sendable {
             let observation = lock.withLock { () -> (ended: Bool, failed: Bool)? in
                 guard !ended else { return nil }
                 let batch = root.client.rpc.drainInbound()
+                let stopped = !root.client.isRunning
+                if batch.ended || batch.failure != nil || stopped {
+                    for endpoint in endpoints.values { endpoint.revokeWorkTools() }
+                }
                 route(batch.messages)
                 if batch.ended || batch.failure != nil { return (true, batch.failure != nil) }
-                if !root.client.isRunning {
+                if stopped {
                     return (true, root.client.dispatchFinalInbound(route))
                 }
                 for endpoint in endpoints.values { endpoint.expirePendingInteractions() }

@@ -1,0 +1,236 @@
+import SwiftUI
+import OrchestrationCore
+
+struct TaskExecutionRail: View {
+    let task: WorkTask
+    let project: String
+    let sessions: [SessionReference]
+    let actionsEnabled: Bool
+    let back: () -> Void
+    let act: (TaskDashboardIntent) -> Void
+    @State private var expansion: [UUID: Bool] = [:]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: ZivviSpacing.dialogSectionGap) {
+                HStack {
+                    Button(action: back) { Label("任务列表", systemImage: "chevron.backward") }
+                        .buttonStyle(FlatControlButtonStyle())
+                    Text(verbatim: project).lineLimit(1).foregroundStyle(ZivviTheme.secondaryText)
+                    Spacer()
+                    actions(phase: nil)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(verbatim: task.facts.plan.title).zivviFont(.title2, weight: .semibold)
+                        .accessibilityAddTraits(.isHeader)
+                    HStack {
+                        Text(task.state.dashboardLabel)
+                        if let progress = task.progress { Text("\(progress.completed)/\(progress.required) 个阶段") }
+                        if task.archived { Text("已归档") }
+                    }.zivviFont(.callout).foregroundStyle(ZivviTheme.secondaryText)
+                }
+                facts(phase: nil)
+                ForEach(task.phases) { phase in
+                    ZivviDivider(color: ZivviTheme.subtleDivider)
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: phase.state.dashboardSymbol)
+                            .foregroundStyle(phase.state == .active ? ZivviTheme.iconYellow : ZivviTheme.secondaryText)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Button { expansion[phase.id] = !expanded(phase) } label: {
+                                    HStack(spacing: 6) {
+                                        Text(verbatim: phase.facts.plan.title).zivviFont(.headline)
+                                            .multilineTextAlignment(.leading)
+                                        FlatDisclosureChevron(expanded: expanded(phase))
+                                    }
+                                }
+                                .buttonStyle(FlatControlButtonStyle(inset: false))
+                                .accessibilityValue(expanded(phase) ? Text("已展开") : Text("已折叠"))
+                                Spacer()
+                                actions(phase: phase)
+                            }
+                            Text(phase.state.dashboardLabel).zivviFont(.caption).foregroundStyle(ZivviTheme.secondaryText)
+                            if expanded(phase) { facts(phase: phase) }
+                        }
+                    }
+                }
+                if !task.changes.isEmpty {
+                    ZivviDivider(color: ZivviTheme.subtleDivider)
+                    DisclosureGroup("变更历史") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(task.changes.reversed(), id: \.stamp.revision) { change in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    if let id = change.phaseID, let phase = task.phases.first(where: { $0.id == id }) {
+                                        Text(verbatim: phase.facts.plan.title).zivviFont(.caption, weight: .semibold)
+                                    }
+                                    switch change.kind {
+                                    case .historyChanged:
+                                        Text("历史引用已变更")
+                                    case .command(.decide(let decision)):
+                                        Text(verbatim: decision)
+                                    case .command(let command):
+                                        Text(command.dashboardLabel)
+                                    }
+                                    if case .command = change.kind { Text(verbatim: change.stamp.reason) }
+                                    Text(verbatim: "\(change.stamp.author.dashboardLabel) · \(change.stamp.date.formatted())")
+                                        .foregroundStyle(ZivviTheme.secondaryText)
+                                }
+                                .zivviFont(.caption)
+                            }
+                        }.padding(.top, 6)
+                    }
+                    .disclosureGroupStyle(FlatDisclosureStyle(chevronEdge: .leading))
+                }
+            }
+            .textSelection(.enabled)
+            .padding(ZivviSpacing.dialogSectionGap)
+            .frame(maxWidth: WorkbenchReadingColumn.maximumWidth, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func expanded(_ phase: WorkPhase) -> Bool {
+        expansion[phase.id] ?? (phase.state == .active || phase.facts.acceptance == .invalidated)
+    }
+
+    @ViewBuilder private func actions(phase: WorkPhase?) -> some View {
+        let items = TaskDashboardAction.suggestions(task: task, phase: phase)
+        if !items.isEmpty {
+            Menu {
+                ForEach(items, id: \.self) { action in
+                    Button(action.title) { act(.init(action, task: task, phase: phase)) }
+                }
+            } label: { Image(systemName: "ellipsis.circle") }
+            .menuStyle(.borderlessButton).fixedSize()
+            .disabled(!actionsEnabled)
+            .accessibilityLabel(phase == nil ? Text("任务操作") : Text("阶段操作"))
+        }
+    }
+
+    private func facts(phase: WorkPhase?) -> some View {
+        TaskWorkFactsView(context: .init(projectID: task.projectID, taskID: task.id, phaseID: phase?.id),
+                          task: task, facts: phase?.facts ?? task.facts, sessions: sessions)
+    }
+}
+
+private struct DashboardLinkIdentity: Hashable {
+    let anchor: WorkAnchor
+    let purpose: String
+}
+
+private extension WorkLink {
+    var dashboardID: DashboardLinkIdentity { .init(anchor: anchor, purpose: purpose) }
+}
+
+private struct TaskWorkFactsView: View {
+    let context: WorkContext
+    let task: WorkTask
+    let facts: WorkFacts
+    let sessions: [SessionReference]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ZivviSpacing.dialogItemGap) {
+            Text(verbatim: facts.plan.goal)
+            if let requirement = facts.plan.requirement {
+                section("验收条件") {
+                    Text(verbatim: requirement)
+                    Text(facts.acceptance.dashboardLabel).zivviFont(.callout, weight: .semibold)
+                    if let candidate = facts.plan.candidate {
+                        Text("候选 · \(candidate)")
+                    }
+                    if let assessment = facts.assessment {
+                        Text(verbatim: assessment.coverage)
+                        Text(verbatim: assessment.stamp.author.dashboardLabel)
+                            .foregroundStyle(ZivviTheme.secondaryText)
+                        ForEach(assessment.evidence, id: \.anchor) { evidence in
+                            reference(evidence.anchor, purpose: String(localized: "验收证据"))
+                        }
+                    }
+                }
+            }
+            if !facts.links.isEmpty {
+                section("关联历史") {
+                    ForEach(facts.links, id: \.dashboardID) { link in
+                        reference(link.anchor, purpose: link.purpose)
+                    }
+                }
+            }
+            if !facts.executions.isEmpty {
+                section("执行记录") {
+                    ForEach(facts.executions, id: \.id) { execution in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: execution.activity).zivviFont(.body, weight: .medium)
+                            Text(execution.state.dashboardLabel)
+                            if let turn = execution.turn {
+                                reference(.turn(turn), purpose: String(localized: "Runtime 观测"))
+                            } else {
+                                Text(verbatim: execution.reportedBy.dashboardLabel)
+                            }
+                            if execution.lastUpdate.author != execution.reportedBy {
+                                Text("更新来源 · \(execution.lastUpdate.author.dashboardLabel)")
+                            }
+                        }
+                        .padding(.bottom, 3)
+                    }
+                }
+            }
+            ForEach(facts.blockers.filter { !$0.resolved }, id: \.id) { blocker in
+                Label(blocker.issue, systemImage: "exclamationmark.circle")
+            }
+            if let next = facts.plan.nextStep { section("下一步") { Text(verbatim: next) } }
+        }.zivviFont(.callout)
+    }
+
+    private func section<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).zivviFont(.caption, weight: .semibold).foregroundStyle(ZivviTheme.secondaryText)
+                .accessibilityAddTraits(.isHeader)
+            content()
+        }.padding(.top, 3)
+    }
+
+    private func reference(_ anchor: WorkAnchor, purpose: String) -> some View {
+        let item = TaskHistoryDestination(context: context, anchor: anchor, task: task)
+        let session = sessions.first { $0.id == anchor.sessionID && $0.projectID == context.projectID }
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: purpose)
+            if let session { Text(verbatim: session.displayTitle) }
+            HStack(spacing: 4) {
+                Text(item.kind)
+                Text(verbatim: String(item.localID.uuidString.prefix(8)))
+                if item.unavailable || session == nil { Text("历史不可用") }
+            }.zivviFont(.caption).foregroundStyle(ZivviTheme.secondaryText)
+        }.accessibilityElement(children: .combine)
+    }
+}
+
+private extension WorkCommand {
+    var dashboardLabel: LocalizedStringKey {
+        switch self {
+        case .create: "创建任务"
+        case .start: "开始工作"
+        case .pause: "暂停任务"
+        case .resume: "恢复任务"
+        case .complete: "确认完成"
+        case .cancel: "取消工作"
+        case .reopen: "重新打开"
+        case .archive: "归档任务"
+        case .unarchive: "移出归档"
+        case .delete: "删除任务"
+        case .edit: "调整计划"
+        case .addPhase: "新增阶段"
+        case .reorder: "调整阶段顺序"
+        case .skip: "跳过阶段"
+        case .link: "关联历史"
+        case .reportExecution: "报告执行结果"
+        case .reconcileExecution: "纠正执行结果"
+        case .observeExecution: "记录轮次观测"
+        case .assess(let passed, _, _): passed ? "验收通过" : "验收未通过"
+        case .invalidate: "标记验收失效"
+        case .decide: "决定"
+        case .block: "记录阻塞"
+        case .resolve: "解除阻塞"
+        }
+    }
+}

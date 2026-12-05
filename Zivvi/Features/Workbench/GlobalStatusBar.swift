@@ -10,6 +10,8 @@ struct GlobalStatusBar: View {
     let showsAntigravityQuota: Bool
     let openSettings: () -> Void
     let toggleDashboard: () -> Void
+    var openTasks: () -> Void = {}
+    var showingTasks = false
 
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
@@ -97,47 +99,11 @@ struct GlobalStatusBar: View {
                 id: "status-bar-settings",
                 action: openSettings
             )
-            statusBarButton(
-                title: "仪表盘",
-                brandIcon: .energy,
-                showsLabel: !isCompact,
-                isSelected: workspace.usageExpanded,
-                disabled: workspace.viewed == nil,
-                helpText: workspace.viewed == nil ? String(localized: "打开会话后查看上下文与用量统计") : String(localized: "当前会话统计（⇧⌘U）"),
-                id: "status-bar-dashboard",
-                action: toggleDashboard
-            )
+            WorkbenchStatusDestinations(compact: isCompact, hasSession: workspace.viewed != nil,
+                                        statisticsOpen: workspace.usageExpanded, showingTasks: showingTasks,
+                                        toggleStatistics: toggleDashboard, openTasks: openTasks)
             upgradeButton
         }
-    }
-
-    private func statusBarButton(
-        title: LocalizedStringKey,
-        brandIcon: LightningBrandIcon,
-        showsLabel: Bool,
-        isSelected: Bool = false,
-        disabled: Bool = false,
-        helpText: String? = nil,
-        id: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                LightningBrandIconView(brandIcon, size: 13)
-                if showsLabel {
-                    Text(title)
-                        .zivviFont(.caption2)
-                }
-            }
-            .foregroundStyle(isSelected ? ZivviTheme.primaryText : ZivviTheme.secondaryText)
-            .padding(.horizontal, 6)
-            .frame(height: 22)
-        }
-        .buttonStyle(FlatControlButtonStyle(isSelected: isSelected, inset: false, cornerRadius: 5))
-        .disabled(disabled)
-        .help(helpText.map(Text.init) ?? Text(title))
-        .accessibilityLabel(title)
-        .accessibilityIdentifier(id)
     }
 
     private var upgradeButton: some View {
@@ -537,4 +503,68 @@ private struct QuotaPoolDetailPopover: View {
         }
         .anchoredPopoverCard(width: 288)
     }
+}
+
+
+private struct WorkbenchStatusDestinations: View {
+    let compact: Bool
+    let hasSession: Bool
+    let statisticsOpen: Bool
+    let showingTasks: Bool
+    let toggleStatistics: () -> Void
+    let openTasks: () -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            statusBarButton(title: "仪表盘", brandIcon: .energy, showsLabel: !compact,
+                            isSelected: statisticsOpen && !showingTasks, disabled: !hasSession,
+                            helpText: hasSession ? String(localized: "当前会话统计（⇧⌘U）") : String(localized: "打开会话后查看上下文与用量统计"),
+                            id: "status-bar-dashboard", action: toggleStatistics)
+            statusBarButton(title: "任务", brandIcon: .queue, showsLabel: !compact,
+                            isSelected: showingTasks, id: "status-bar-tasks", action: openTasks)
+        }
+    }
+}
+
+#if DEBUG
+struct WorkbenchStatusPreview: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            WorkbenchStatusDestinations(compact: false, hasSession: true, statisticsOpen: false,
+                                        showingTasks: true, toggleStatistics: {}, openTasks: {})
+            WorkbenchStatusDestinations(compact: true, hasSession: false, statisticsOpen: false,
+                                        showingTasks: false, toggleStatistics: {}, openTasks: {})
+        }.padding().background(ZivviTheme.pageBackground)
+    }
+}
+#Preview("Global task entry") { WorkbenchStatusPreview() }
+#endif
+
+@MainActor private func statusBarButton(
+    title: LocalizedStringKey,
+    brandIcon: LightningBrandIcon,
+    showsLabel: Bool,
+    isSelected: Bool = false,
+    disabled: Bool = false,
+    helpText: String? = nil,
+    id: String,
+    action: @escaping () -> Void
+) -> some View {
+    Button(action: action) {
+        HStack(spacing: 4) {
+            LightningBrandIconView(brandIcon, size: 13)
+            if showsLabel {
+                Text(title)
+                    .zivviFont(.caption2)
+            }
+        }
+        .foregroundStyle(isSelected ? ZivviTheme.primaryText : ZivviTheme.secondaryText)
+        .padding(.horizontal, 6)
+        .frame(height: 22)
+    }
+    .buttonStyle(FlatControlButtonStyle(isSelected: isSelected, inset: false, cornerRadius: 5))
+    .disabled(disabled)
+    .help(helpText.map(Text.init) ?? Text(title))
+    .accessibilityLabel(title)
+    .accessibilityIdentifier(id)
 }

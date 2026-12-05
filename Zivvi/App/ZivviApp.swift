@@ -117,22 +117,22 @@ import OrchestrationCore
                 }.keyboardShortcut("n").disabled(workspace?.canManageProjects != true)
             }
             CommandMenu("会话") {
-                Button("聚焦任务输入") { workspace?.focusInput() }.keyboardShortcut("l").disabled(workspace?.viewed == nil)
+                Button("聚焦任务输入") { workspace?.focusInput() }.keyboardShortcut("l").disabled(workspace?.viewed == nil || delegate.tabsModel.activeDestination == .tasks)
                 if let workspace, workspace.executionIDs.count == 1, let id = workspace.executionIDs.first {
-                    Button("返回执行会话") { Task { await workspace.select(id) } }
+                    Button("返回执行会话") { delegate.tabsModel.reveal(id, in: workspace) }
                         .keyboardShortcut("r", modifiers: [.command, .shift])
                 } else if let workspace, !workspace.executionIDs.isEmpty {
                     Menu("执行会话") {
                         ForEach(workspace.executionIDs, id: \.self) { id in
                             if let session = workspace.state.sessions.first(where: { $0.id == id }) {
-                                Button(session.displayTitle) { Task { await workspace.select(id) } }
+                                Button(session.displayTitle) { delegate.tabsModel.reveal(id, in: workspace) }
                             }
                         }
                     }
                 }
                 Button("智能体与模型…") { workspace?.configurationRequest += 1 }
-                    .keyboardShortcut("m", modifiers: [.command, .shift]).disabled(workspace?.selected == nil || workspace?.viewed.map { workspace?.isOperating(on: $0.id) == true } == true)
-                Button("查看 / 关闭会话用量") { workspace?.usageExpanded.toggle() }
+                    .keyboardShortcut("m", modifiers: [.command, .shift]).disabled(delegate.tabsModel.activeDestination == .tasks || workspace?.selected == nil || workspace?.viewed.map { workspace?.isOperating(on: $0.id) == true } == true)
+                Button("查看 / 关闭会话用量") { if let workspace { delegate.tabsModel.toggleStatistics(in: workspace) } }
                     .keyboardShortcut("u", modifiers: [.command, .shift]).disabled(workspace?.selected == nil)
                 Divider()
                 let selectedID = workspace?.selected?.id
@@ -142,7 +142,7 @@ import OrchestrationCore
                     }
                 }
                 .keyboardShortcut(".", modifiers: .command)
-                .disabled(selectedID.map { workspace?.canStop($0) == true } != true)
+                .disabled(delegate.tabsModel.activeDestination == .tasks || selectedID.map { workspace?.canStop($0) == true } != true)
             }
         }
     }

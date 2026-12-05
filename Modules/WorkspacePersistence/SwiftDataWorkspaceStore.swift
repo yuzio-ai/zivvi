@@ -151,6 +151,9 @@ public actor SwiftDataWorkspaceStore: WorkspaceStore, CanonicalHistoryStore {
                 try setWritable(active.contains(segment), segment: segment, context: context)
             }
             try context.save()
+            if !removed.isEmpty || !committedProjects.isSubset(of: projects) {
+                NotificationCenter.default.post(name: .workTasksDidCommit, object: nil)
+            }
             loadedRevision = snapshot.revision
             recordedHandoffs = receipts
             committedProjects = projects

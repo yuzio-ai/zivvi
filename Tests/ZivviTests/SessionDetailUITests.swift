@@ -1346,7 +1346,7 @@ final class SessionDetailUITests: XCTestCase {
         let controller = try XCTUnwrap(workspace.execution(for: id))
         XCTAssertEqual(controller.phase, .running)
         var presented = false
-        let host = NSHostingView(rootView: ActiveRunBanner(workspace: workspace, sessionID: id) {
+        let host = NSHostingView(rootView: ActiveRunBanner(workspace: workspace, sessionID: id, selectSession: {}) {
             presented = true
         }.frame(width: 600, height: 38, alignment: .top).background(ZivviTheme.pageBackground))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 38),
@@ -4103,7 +4103,7 @@ final class SessionDetailUITests: XCTestCase {
         )
         controller.receive(.init(instanceID: runtime.instanceID, event: .interaction(request)))
 
-        let host = NSHostingView(rootView: ActiveRunBanner(workspace: workspace, sessionID: sessionID) {}
+        let host = NSHostingView(rootView: ActiveRunBanner(workspace: workspace, sessionID: sessionID, selectSession: {}) {}
             .frame(width: 600, height: 38, alignment: .top)
             .background(ZivviTheme.pageBackground))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 38),

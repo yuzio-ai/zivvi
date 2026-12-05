@@ -48,10 +48,42 @@ extension JSONRPCProcess {
     }
 }
 
+/// One host-issued stdio endpoint for a single work session. Never part of a pooled configuration.
+public final class ACPWorkToolsEndpoint: @unchecked Sendable {
+    private let lock = NSLock()
+    private let path: String
+    private var retire: (@Sendable () -> Void)?
+
+    public init(socketPath: String, revoke: @escaping @Sendable () -> Void) {
+        path = socketPath
+        retire = revoke
+    }
+
+    var servers: [ACPMCPServer] {
+        lock.withLock { retire == nil ? [] : [.stdio(name: "zivvi-task", command: "/usr/bin/nc", args: ["-U", path])] }
+    }
+
+    func sanitized(_ failure: RuntimeFailure) -> RuntimeFailure {
+        let redact: (String) -> String = { $0.replacingOccurrences(of: self.path, with: "[local MCP endpoint]") }
+        return RuntimeFailure(failure.kind, redact(failure.detail), rawDetail: failure.rawDetail.map(redact),
+                              resetHint: failure.resetHint.map(redact))
+    }
+
+    public func revoke() {
+        lock.withLock {
+            retire?()
+            retire = nil
+        }
+    }
+
+    deinit { revoke() }
+}
+
 /// Single supervised ACP v1 execution connection.
 /// Manages handshake, session creation/resume with replay isolation, non-blocking `session/prompt`,
 /// `session/cancel` with bounded settlement wait, dual-path config updates, and supervised close.
 final class ACPConnection: @unchecked Sendable {
+    private let workTools: ACPWorkToolsEndpoint?
     static let defaultControlTimeout: Double = 15
     static let sessionOpenTimeout: Double = 30
 
@@ -143,6 +175,7 @@ final class ACPConnection: @unchecked Sendable {
         configuration config: ACPConfiguration,
         instanceID: UUID,
         sink: RuntimeEventChannel,
+        workTools: ACPWorkToolsEndpoint? = nil,
         supervised: Bool = true,
         supervisionRoot: URL? = nil,
         precheckedEnvironment: [String: String]? = nil,
@@ -155,6 +188,7 @@ final class ACPConnection: @unchecked Sendable {
         initializeWriteGate: ACPWriteGate? = nil,
         onTransportReady: ((JSONRPCConnection) -> Void)? = nil
     ) throws {
+        self.workTools = workTools
         self.configuration = config
         self.instanceID = instanceID
         self.sink = sink
@@ -233,9 +267,10 @@ final class ACPConnection: @unchecked Sendable {
     }
 
     init(configuration: ACPConfiguration, instanceID: UUID, sink: RuntimeEventChannel,
-         host: ACPSharedHost, deferDisconnectEvents: Bool, isControl: Bool = false,
+         host: ACPSharedHost, workTools: ACPWorkToolsEndpoint? = nil, deferDisconnectEvents: Bool, isControl: Bool = false,
          sessionSetupTimeout: TimeInterval = ACPConnection.sessionOpenTimeout,
          elicitationTimeout: TimeInterval = ACPInteractionBroker.defaultTimeoutSeconds) throws {
+        self.workTools = workTools
         self.configuration = configuration
         self.instanceID = instanceID
         self.sink = sink
@@ -309,12 +344,16 @@ final class ACPConnection: @unchecked Sendable {
     }
 
     func openSession() throws -> RuntimeSession {
-        if let sharedHost {
-            return try sharedHost.open(self, isNew: configuration.expectedSessionID == nil) {
-                try self.openConfiguredSession()
+        do {
+            if let sharedHost {
+                return try sharedHost.open(self, isNew: configuration.expectedSessionID == nil) {
+                    try self.openConfiguredSession()
+                }
             }
+            return try openConfiguredSession()
+        } catch let failure as RuntimeFailure {
+            throw workTools?.sanitized(failure) ?? failure
         }
-        return try openConfiguredSession()
     }
 
     private func openConfiguredSession() throws -> RuntimeSession {
@@ -560,7 +599,7 @@ final class ACPConnection: @unchecked Sendable {
         let response: JSONRPCResponse
         do {
             response = try sessionSetupRequest(
-                .newSession(cwd: configuration.workspace.path, options: configuration.effectiveSessionSetup),
+                .newSession(cwd: configuration.workspace.path, mcpServerConfigurations: workTools?.servers ?? [], options: configuration.effectiveSessionSetup),
                 responseBoundary: JSONRPCResponseBoundary())
         } catch let failure as RuntimeFailure where failure.kind == .setup {
             throw failure
@@ -618,7 +657,7 @@ final class ACPConnection: @unchecked Sendable {
         let response: JSONRPCResponse
         do {
             response = try sessionSetupRequest(
-                .loadSession(id: expectedID, cwd: configuration.workspace.path, options: configuration.effectiveSessionSetup),
+                .loadSession(id: expectedID, cwd: configuration.workspace.path, mcpServerConfigurations: workTools?.servers ?? [], options: configuration.effectiveSessionSetup),
                 responseBoundary: boundary)
         } catch {
             drainInbound { finishReplay(response: nil) }
@@ -737,7 +776,7 @@ final class ACPConnection: @unchecked Sendable {
         let response: JSONRPCResponse
         do {
             response = try sessionSetupRequest(
-                .resumeSession(id: id, cwd: configuration.workspace.path, options: configuration.effectiveSessionSetup),
+                .resumeSession(id: id, cwd: configuration.workspace.path, mcpServerConfigurations: workTools?.servers ?? [], options: configuration.effectiveSessionSetup),
                 responseBoundary: boundary)
         } catch {
             drainInbound { finishReplay(response: nil) }
@@ -1322,6 +1361,7 @@ final class ACPConnection: @unchecked Sendable {
     }
 
     func close(force: Bool, notify: Bool = true) throws {
+        workTools?.revoke()
         closeLock.lock()
         defer { closeLock.unlock() }
         guard !stateLock.withLock({ disposed }) else { return }
@@ -1506,7 +1546,10 @@ final class ACPConnection: @unchecked Sendable {
         }
     }
 
+    func revokeWorkTools() { workTools?.revoke() }
+
     func sharedConnectionEnded(clean: Bool, failed: Bool) -> Bool {
+        workTools?.revoke()
         let first = stateLock.withLock {
             let first = !connectionEnded && !disposed
             connectionEnded = true
@@ -1574,9 +1617,11 @@ final class ACPConnection: @unchecked Sendable {
             let observation: (ended: Bool, failed: Bool) = inboundDispatchLock.withLock {
                 expirePendingInteractions()
                 let batch = client.rpc.drainInbound()
+                let stopped = !client.isRunning
+                if stopped || batch.ended || batch.failure != nil { revokeWorkTools() }
                 handleInboundMessages(batch.messages)
                 if batch.ended || batch.failure != nil { return (true, batch.failure != nil) }
-                guard !client.isRunning else { return (false, false) }
+                guard stopped else { return (false, false) }
                 return (true, client.dispatchFinalInbound(handleInboundMessages))
             }
 

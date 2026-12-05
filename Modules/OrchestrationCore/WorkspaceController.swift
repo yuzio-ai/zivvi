@@ -93,10 +93,12 @@ public struct RemoteHistoryDeletionTarget: Equatable, Sendable {
 public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
     public let workingDirectory: String
     public let canonicalDirectory: String
+    public let isWorkExecution: Bool
     public let handoffCleanupID: UUID?
 
     public init(workingDirectory: String, canonicalDirectory: String,
-                handoffCleanupID: UUID? = nil) {
+                handoffCleanupID: UUID? = nil, isWorkExecution: Bool = true) {
+        self.isWorkExecution = isWorkExecution
         self.workingDirectory = workingDirectory
         self.canonicalDirectory = canonicalDirectory
         self.handoffCleanupID = handoffCleanupID
@@ -131,6 +133,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
     @ObservationIgnored public var onLiveTurnFinished: (@MainActor (UUID, TurnRecord) -> Void)?
     @ObservationIgnored public var onLiveApprovalRequested: (@MainActor (UUID, RuntimeInteraction, SessionController) -> Void)?
     @ObservationIgnored public var generateSessionTitle: (@MainActor (SessionTitleSettings, String) async -> String?)?
+    public var isTaskPageVisible = false
     @ObservationIgnored public var isForegroundWindowActive: @MainActor () -> Bool = { false }
     @ObservationIgnored private var titleGenerationTasks: [UUID: Task<Void, Never>] = [:]
     public func focusInput() { inputFocusRequest += 1 }
@@ -138,6 +141,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         agentConnectionStatuses[agentID] = status
     }
     @ObservationIgnored private let store: any WorkspaceStore
+    @ObservationIgnored public var workOpeningFinished: ((SessionReference, UUID, Bool) -> Void)?
     public let tasks: (any TaskWorkspace)?
     public let history: (any HistoryReader)?
     @ObservationIgnored private let historyWriter: WorkspaceHistoryWriter?
@@ -411,6 +415,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
 
     @discardableResult public func createSession(
         in projectID: UUID, runtimeID: String,
+        shouldSelect: @MainActor () -> Bool = { true },
         validateProject: (@MainActor (ProjectRecord) async -> Bool)? = nil
     ) async -> UUID? {
         repeat {
@@ -423,7 +428,8 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             // A new default-model save may have started during project validation.
         } while defaultModelSaves[runtimeID] != nil
         let id = appendNewSession(to: projectID, runtimeID: runtimeID)
-        await select(id); _ = await flush()
+        if shouldSelect() { await select(id) }
+        _ = await flush()
         return id
     }
     public nonisolated static func reviewableACPDirectories(_ directories: [String]) async -> [String]? {
@@ -775,7 +781,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
     }
 
     private func isActivelyViewedInForeground(_ id: UUID) -> Bool {
-        isReadyViewedSession(id) && isForegroundWindowActive()
+        !isTaskPageVisible && isReadyViewedSession(id) && isForegroundWindowActive()
     }
     public func refreshHistory(_ id: UUID) async {
         recheckHandoffCleanup(id)
@@ -964,6 +970,11 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             (controller.transcript.isEmpty || (reference.resumableSession == true && reference.runtimeSessionID != nil))
     }
 
+    public func canReleaseForTaskTools(_ reference: SessionReference) -> Bool {
+        guard !isOperating(on: reference.id), let controller = execution(for: reference.id) else { return false }
+        return canReclaimRuntime(controller, for: reference)
+    }
+
     public func retireACPExecutions(for agents: Set<String>) {
         let ids = state.sessions.filter { agents.contains($0.runtimeID) && $0.isACPRuntime && activeExecutionIDs.contains($0.id) }.map(\.id)
         retireExecutions(ids)
@@ -1122,11 +1133,16 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         let launch = WorkspaceRuntimeLaunch(
             workingDirectory: verifiedDirectory,
             canonicalDirectory: verifiedCanonical,
-            handoffCleanupID: current.isACPRuntime && current.handoff?.delivered == false ? UUID() : nil
+            handoffCleanupID: current.isACPRuntime && current.handoff?.delivered == false ? UUID() : nil,
+            isWorkExecution: purpose == .execution
         )
         executionLaunches[id] = launch
         view.controller.reconnectingACPHistory = current.isACPRuntime && current.runtimeSessionID != nil
         let runtime = runtimeFactory(currentProject, current, launch)
+        var openingPrepared = false
+        defer {
+            if purpose == .execution && !openingPrepared { workOpeningFinished?(current, runtime.instanceID, false) }
+        }
         let scope = HistorySegment(sessionID: id, segmentID: current.segmentID)
         let binding = historyWriter.map { WorkspaceHistoryWriter.Binding(segment: scope, runtimeID: current.runtimeID, writer: $0) }
         view.verifiedHistoryInstance = nil
@@ -1179,8 +1195,9 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         case .history: return true
         case .composerControls: return await persistExecution(id)
         case .execution:
-            guard await applyInitialExecutionConfiguration(current, to: view) else { return false }
-            return await persistExecution(id)
+            guard await applyInitialExecutionConfiguration(current, to: view), await persistExecution(id) else { return false }
+            openingPrepared = true
+            return true
         }
     }
 
@@ -2370,6 +2387,8 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         }
         view.controller.prepareSubmission = { [weak self, weak controller = view.controller] prompt, preservesDraft in
             guard let self, let controller, let i = self.state.sessions.firstIndex(where: { $0.id == id }), self.storageError == nil else { throw RuntimeFailure(.setup, String(localized: "工作台不可写。", bundle: #bundle)) }
+            let opening = self.state.sessions[i]
+            let instance = controller.runtimeInstanceID
             let submittedAt = self.clock.now()
             let originalDirectory = self.state.sessions[i].boundWorkingDirectory
             let originalHandoff = self.state.sessions[i].handoff
@@ -2402,7 +2421,18 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                     }
                     self.synchronize(id)
                 }
+                if let instance { self.workOpeningFinished?(opening, instance, false) }
                 throw RuntimeFailure(.setup, String(localized: "提交状态未保存。", bundle: #bundle))
+            }
+            // An empty session intentionally has no durable remote ID until its first submission.
+            // This checkpoint binds it before the Agent can receive the prompt.
+            if let instance, self.executionLaunches[id]?.isWorkExecution == true {
+                let saved = self.state.sessions.first { $0.id == id }
+                let confirmed = saved?.activeHistorySegment == opening.activeHistorySegment &&
+                    saved?.runtimeID == opening.runtimeID && saved?.archivedAt == nil &&
+                    saved?.runtimeSessionID.map { sameRemoteSessionID(controller.session?.id, $0) } == true &&
+                    controller.runtimeInstanceID == instance && controller.connection == .connected && !self.isShuttingDown
+                self.workOpeningFinished?(opening, instance, confirmed)
             }
         }
         view.controller.resolveSubmission = { [weak self] promptID, delivery in

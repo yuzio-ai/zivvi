@@ -176,8 +176,21 @@ final class WorkbenchTabsModel {
     @ObservationIgnored private var externalOpenRequestID: UUID?
 
     // MARK: - Conversation Tabs
-    private(set) var conversationTabs: [UUID] = []
-    private(set) var activeConversationID: UUID?
+    enum Destination: Hashable {
+        case session(UUID)
+        case tasks
+
+        var sessionID: UUID? {
+            if case .session(let id) = self { return id }
+            return nil
+        }
+    }
+
+    private(set) var centralTabs: [Destination] = []
+    private(set) var activeDestination: Destination?
+    private(set) var navigationRevision = UUID()
+    var conversationTabs: [UUID] { centralTabs.compactMap(\.sessionID) }
+    var activeConversationID: UUID? { activeDestination?.sessionID }
 
     // MARK: - Editor Tabs
     private(set) var editorTabs: [EditorTab] = []
@@ -206,47 +219,82 @@ final class WorkbenchTabsModel {
     // MARK: - Conversation Tab Actions
 
     func syncActiveConversation(_ sessionID: UUID?) {
-        activeConversationID = sessionID
-        if let sessionID, !conversationTabs.contains(sessionID) {
-            conversationTabs.append(sessionID)
-        }
+        guard activeDestination != .tasks else { return }
+        if let sessionID { activate(.session(sessionID)) }
+        else { activeDestination = nil }
+    }
+
+    private func activate(_ destination: Destination) {
+        if !centralTabs.contains(destination) { centralTabs.append(destination) }
+        activeDestination = destination
+    }
+
+    func openTasks() {
+        navigationRevision = UUID()
+        activate(.tasks)
     }
 
     func openConversation(_ sessionID: UUID) {
-        if !conversationTabs.contains(sessionID) {
-            conversationTabs.append(sessionID)
-        }
-        activeConversationID = sessionID
+        navigationRevision = UUID()
+        activate(.session(sessionID))
     }
+
+    /// Dispatch explicit UI navigation immediately. Delayed work cannot override a newer tab intent.
+    @discardableResult
+    func reveal(_ id: UUID, in workspace: WorkspaceController, acknowledge: Bool = false) -> Task<Void, Never> {
+        openConversation(id)
+        let revision = navigationRevision
+        return Task {
+            guard navigationRevision == revision else { return }
+            if acknowledge { await workspace.openSessionForReview(id) }
+            else { await workspace.select(id) }
+        }
+    }
+
+    func toggleStatistics(in workspace: WorkspaceController) {
+        if activeDestination == .tasks, let id = workspace.selected?.id {
+            openConversation(id)
+            workspace.usageExpanded = true
+        } else { workspace.usageExpanded.toggle() }
+    }
+
+    func backgroundRuns(in workspace: WorkspaceController) -> [UUID] {
+        workspace.executionIDs.filter { id in
+            guard id != activeConversationID, let execution = workspace.execution(for: id) else { return false }
+            return execution.connection != .connected || execution.phase.isActive ||
+                !execution.queue.isEmpty || !execution.interactions.isEmpty
+        }
+    }
+
+    private func close(_ destination: Destination) {
+        guard let index = centralTabs.firstIndex(of: destination) else { return }
+        centralTabs.remove(at: index)
+        if activeDestination == destination {
+            navigationRevision = UUID()
+            activeDestination = centralTabs.indices.contains(index) ? centralTabs[index] : centralTabs.last
+        }
+    }
+
+    func closeTasks() { close(.tasks) }
 
     @discardableResult
     func closeConversation(_ sessionID: UUID) -> UUID? {
-        guard let index = conversationTabs.firstIndex(of: sessionID) else { return activeConversationID }
-        conversationTabs.remove(at: index)
-        if activeConversationID == sessionID {
-            let next: UUID? = if conversationTabs.indices.contains(index) {
-                conversationTabs[index]
-            } else {
-                conversationTabs.last
-            }
-            activeConversationID = next
-            return next
-        }
+        close(.session(sessionID))
         return activeConversationID
     }
 
     func moveConversation(draggedID: UUID, before targetID: UUID) {
         guard draggedID != targetID,
-              let fromIndex = conversationTabs.firstIndex(of: draggedID),
-              let toIndex = conversationTabs.firstIndex(of: targetID) else { return }
-        let moved = conversationTabs.remove(at: fromIndex)
-        conversationTabs.insert(moved, at: toIndex)
+              let from = centralTabs.firstIndex(of: .session(draggedID)),
+              let to = centralTabs.firstIndex(of: .session(targetID)) else { return }
+        let moved = centralTabs.remove(at: from)
+        centralTabs.insert(moved, at: to)
     }
 
     func pruneConversations(validIDs: Set<UUID>) {
-        conversationTabs.removeAll { !validIDs.contains($0) }
-        if let active = activeConversationID, !validIDs.contains(active) {
-            activeConversationID = conversationTabs.last
+        centralTabs.removeAll { $0.sessionID.map { !validIDs.contains($0) } == true }
+        if let activeDestination, !centralTabs.contains(activeDestination) {
+            self.activeDestination = centralTabs.last
         }
     }
 

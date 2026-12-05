@@ -321,6 +321,7 @@
 			isa = PBXFileSystemSynchronizedRootGroup;
 			explicitFolders = (
 				Resources/ACPAgentLogos,
+				Resources/ProductSkills,
 				Resources/ProviderLogos,
 			);
 			path = Zivvi;

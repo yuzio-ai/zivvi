@@ -17,6 +17,8 @@ import json
 import os
 import pathlib
 import subprocess
+import select
+import uuid
 import sys
 import threading
 import time
@@ -69,6 +71,8 @@ def parse_args():
     parser.add_argument("--close-queued-update", action="store_true")
     parser.add_argument("--session-mutation-result",
                         choices=["object", "null", "array", "number-meta", "null-meta", "extra"], default="object")
+    parser.add_argument("--task-eof-gate", default="")
+    parser.add_argument("--task-workspace", action="store_true")
     parser.add_argument("--worker", action="store_true")
     return parser.parse_args()
 
@@ -97,6 +101,7 @@ class FakeACPServer:
         self.pending_authentication = set()
         self.next_session_num = 0
         self.next_server_req_id = 100
+        self.task_endpoints = {}  # Per opening, deliberately absent from persisted history.
         self.sessions = {}
         self.pending_client_responses = {}  # id_key -> (threading.Event, result_box)
         self.active_cancel_events = {}  # session_id -> threading.Event
@@ -550,6 +555,7 @@ class FakeACPServer:
             self.send_update(session_id, {"sessionUpdate": "agent_message_chunk",
                                           "content": {"type": "text", "text": "stale-closed-endpoint"}})
         if method == "session/resume":
+            self.capture_task_configuration(session_id, params)
             self.record_optional_setup(method, params)
             if self.args.session_controls:
                 self.send_commands(session_id, "resumed")
@@ -591,6 +597,7 @@ class FakeACPServer:
             self.sessions[session_id] = session
             self.save_persisted_state()
         self.record_receipt("session/new", {"sessionId": session_id, "cwd": cwd})
+        self.capture_task_configuration(session_id, params)
         self.record_optional_setup("session/new", params)
         if self.args.session_new_gate:
             self.wait_for_gate(self.args.session_new_gate)
@@ -641,6 +648,7 @@ class FakeACPServer:
                 return
             history_snapshot = list(session["history"])
 
+        self.capture_task_configuration(session_id, params)
         self.record_receipt("session/load", {"sessionId": session_id, "historyCount": len(history_snapshot)})
         self.record_optional_setup("session/load", params)
 
@@ -977,6 +985,80 @@ class FakeACPServer:
             "options": [{"optionId": "no", "name": "Deny", "kind": "reject_once"}],
         })
 
+    def capture_task_configuration(self, session_id, params):
+        if not self.args.task_workspace:
+            return
+        servers = params.get("mcpServers", [])
+        self.task_endpoints.pop(session_id, None)
+        if len(servers) == 1:
+            server = servers[0]
+            args = server.get("args", [])
+            if (server.get("name") == "zivvi-task" and server.get("command") == "/usr/bin/nc"
+                    and len(args) == 2 and args[0] == "-U" and isinstance(args[1], str)):
+                self.task_endpoints[session_id] = args[1]
+        self.record_receipt("task configuration", {"configured": session_id in self.task_endpoints})
+
+    def exercise_task_tools(self, session_id, intent):
+        if intent == "仅回复已完成":
+            return "任务已完成"
+        path = self.task_endpoints.get(session_id)
+        if path is None:
+            return "未配置工具"
+        sequence = 0
+        with subprocess.Popen(["/usr/bin/nc", "-U", path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as relay:
+            def request(method, params, notify=False):
+                nonlocal sequence
+                sequence += 1
+                msg = {"jsonrpc": "2.0", "method": method, "params": params}
+                if not notify:
+                    msg["id"] = sequence
+                relay.stdin.write(json.dumps(msg).encode() + b"\n")
+                relay.stdin.flush()
+                if notify:
+                    return None
+                if not select.select([relay.stdout], [], [], 5)[0]:
+                    raise TimeoutError("task MCP")
+                response = json.loads(relay.stdout.readline())
+                assert response["id"] == sequence
+                return response["result"]
+
+            def call(name, arguments):
+                response = request("tools/call", {"name": name, "arguments": arguments})
+                outcome = response.get("structuredContent", {})
+                self.record_receipt("task tool", {"name": name, "error": bool(response.get("isError")),
+                                                 "status": outcome.get("status"), "reason": outcome.get("reason")})
+                return response
+
+            try:
+                request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                       "clientInfo": {"name": "zivvi-fixture", "version": "1"}})
+                request("notifications/initialized", {}, notify=True)
+                names = {tool["name"] for tool in request("tools/list", {})["tools"]}
+                assert {"task_create", "task_start", "task_context", "task_outcome", "task_management_skill"} <= names
+                skill = call("task_management_skill", {})["content"][0]["text"]
+                assert "task-management" in skill and "task_outcome" in skill
+                ctx = call("task_context", {})["structuredContent"]
+                command = {"target": ctx["target"], "expectedRevision": ctx["revision"],
+                           "operationID": str(uuid.uuid4()), "reason": intent}
+                if intent == "创建任务并关联本会话":
+                    name = "task_create"
+                    command.update(plan={"title": "集成任务", "goal": "验证已提交状态"}, linkPurpose="任务会话")
+                elif intent == "开始任务":
+                    name = "task_start"
+                else:
+                    return "没有任务意图"
+                result = call(name, command)["structuredContent"]
+                assert result["status"] == "committed"
+                original = call("task_outcome", {k: command[k] for k in ("target", "operationID")})["structuredContent"]
+                duplicate = call(name, command)["structuredContent"]
+                assert original["receipt"] == result["receipt"] == duplicate["receipt"]
+                return "已收到任务回执"
+            except (KeyError, ValueError, AssertionError, OSError, TimeoutError):
+                return "工具调用未确认"
+            finally:
+                relay.terminate()
+
     def _run_prompt_turn(self, req_id, session_id, prompt_blocks, cancel_event):
         try:
             texts = []
@@ -992,6 +1074,14 @@ class FakeACPServer:
             combined = "\n".join(texts).strip()
             lower = combined.lower()
             self.record_receipt("session/prompt", {"sessionId": session_id, "images": image_count})
+
+            if self.args.task_workspace:
+                result = self.exercise_task_tools(session_id, combined)
+                self.send_update(session_id, {"sessionUpdate": "agent_message_chunk",
+                                              "content": {"type": "text", "text": result}})
+                self.record_receipt("task fixture turn", {"reply": result})
+                self.send_result(req_id, {"stopReason": "end_turn"})
+                return
 
             if combined == "verify extension and cancellation fixture":
                 self.verify_extension_and_cancellation(session_id, cancel_event)
@@ -1722,6 +1812,16 @@ class FakeACPServer:
             elif method == "session/load":
                 self.handle_session_load(req_id, params)
             elif method == "session/prompt":
+                if self.args.task_eof_gate:
+                    # The Agent stops speaking ACP but stays alive while an independent
+                    # MCP relay is still connected. The test releases cleanup afterwards.
+                    self.record_receipt("ending ACP stream")
+                    # The supervisor also holds stdout open. A terminal framing error
+                    # makes the loss observable while the child is still at the gate.
+                    self.send({"jsonrpc": "2.0", "id": None, "result": {}})
+                    os.close(sys.stdout.fileno())
+                    self.wait_for_gate(self.args.task_eof_gate)
+                    return
                 self.handle_session_prompt(req_id, params)
             elif method == "session/set_config_option":
                 self.handle_set_config_option(req_id, params)

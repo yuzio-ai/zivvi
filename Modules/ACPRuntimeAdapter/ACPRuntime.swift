@@ -53,6 +53,7 @@ public actor ACPRuntime: AgentRuntime {
     public nonisolated let events: AsyncStream<RuntimeEnvelope>
 
     private let channel: RuntimeEventChannel
+    private let workTools: ACPWorkToolsEndpoint?
     private let configuration: ACPConfiguration
     private let pool: ACPConnectionPool?
     private var connection: ACPConnection?
@@ -68,10 +69,12 @@ public actor ACPRuntime: AgentRuntime {
     private var connectingShared = false
 
     public init(configuration: ACPConfiguration, pool: ACPConnectionPool? = nil,
+                workTools: ACPWorkToolsEndpoint? = nil,
                 authenticationTransaction: AuthenticationTransaction? = nil,
                 terminalAuthenticator: RuntimeTerminalAuthenticator? = nil,
                 observeConnectionEvidence: (@MainActor @Sendable (Bool) -> Void)? = nil) {
         self.configuration = configuration
+        self.workTools = workTools
         self.pool = pool
         self.authenticationTransaction = authenticationTransaction
         self.terminalAuthenticator = terminalAuthenticator
@@ -446,6 +449,7 @@ public actor ACPRuntime: AgentRuntime {
         let id = instanceID
         let sink = channel
 
+        let endpoint = authenticateInteractively ? workTools : nil
         let authenticator = authenticateInteractively ? terminalAuthenticator : nil
         connectingShared = true
         defer { connectingShared = false }
@@ -454,11 +458,11 @@ public actor ACPRuntime: AgentRuntime {
         guard epoch == ticket else { throw CancellationError() }
         let bridge: ACPConnection
         if let host {
-            bridge = try ACPConnection(configuration: launchConfig, instanceID: id, sink: sink, host: host,
+            bridge = try ACPConnection(configuration: launchConfig, instanceID: id, sink: sink, host: host, workTools: endpoint,
                                        deferDisconnectEvents: true)
         } else {
             bridge = try await startConnection {
-                try ACPConnection(configuration: launchConfig, instanceID: id, sink: sink,
+                try ACPConnection(configuration: launchConfig, instanceID: id, sink: sink, workTools: endpoint,
                                   terminalAuthentication: authenticator != nil, deferDisconnectEvents: true)
             }
         }
@@ -475,6 +479,7 @@ public actor ACPRuntime: AgentRuntime {
                 opened = try await openSession(over: bridge)
             } catch let failure as RuntimeFailure where authenticateInteractively && failure.kind == .authentication {
                 guard epoch == ticket, !Task.isCancelled else { throw CancellationError() }
+                endpoint?.revoke()
                 await pool?.authenticationRequired(on: bridge.sharedHost)
                 let method = try await bridge.chooseAuthenticationMethod(after: failure)
                 let authenticate: @Sendable () async throws -> Void = {
@@ -627,6 +632,7 @@ public actor ACPRuntime: AgentRuntime {
     }
 
     public func close(force: Bool) async throws {
+        workTools?.revoke()
         epoch = UUID()
         terminalLogin?.cancel()
         if let terminalLogin, case .failure(let pending as RuntimeTerminalCleanupPending) = await terminalLogin.result {

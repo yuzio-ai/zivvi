@@ -183,8 +183,9 @@ extension SwiftDataWorkspaceStore {
                 }
             }
             for turn in batch.turns { try upsertTurn(turn, stream: stream, replay: batch.replay) }
-            try reconcileTaskEvidence(in: batch.segment, context: context)
+            let changed = try reconcileTaskEvidence(in: batch.segment, context: context)
             try context.save()
+            if changed { NotificationCenter.default.post(name: .workTasksDidCommit, object: nil) }
         } catch {
             context.rollback()
             throw error

@@ -58,6 +58,7 @@ struct WorkbenchView: View {
     @State private var sidebarSearchFocusRequested = false
     @State private var gitStore: GitStatusStore
     @State private var navigatorModel: ProjectNavigatorModel
+    @State private var dashboard = TaskDashboardModel()
     @State private var tabsModel: WorkbenchTabsModel
 
     @State private var readingPositions: WindowTranscriptPositions
@@ -101,6 +102,9 @@ struct WorkbenchView: View {
 
     private var observedWindowContent: some View {
         windowWithEditorObservers
+            .onChange(of: tabsModel.activeDestination, initial: true) { _, destination in
+                workspace.isTaskPageVisible = destination == .tasks
+            }
             .onChange(of: workspace.newSessionRequest) { _, _ in requestNewSession() }
             .onChange(of: workspace.openProjectRequest) { _, _ in openProject() }
             .onChange(of: openSettingsRequest) { _, _ in presentSettings(.general) }
@@ -237,6 +241,7 @@ struct WorkbenchView: View {
                 projectSelectionSheet(fromWorkspaceHome: fromWorkspaceHome)
             case .importACPHistory(let projectID, let directory):
                 ACPHistoryImportView(workspace: workspace, settings: settings, projectID: projectID, directory: directory) {
+                    if let id = workspace.selected?.id { tabsModel.openConversation(id) }
                     sidebarFilter.reveal(in: projectID)
                 } openAgentSettings: { agentID in
                     actionAfterSheet = { presentConnectionSettings(for: agentID) }
@@ -304,7 +309,9 @@ struct WorkbenchView: View {
                     toolSearchPaths: settings.acpAgents.filter(\.enabled).flatMap(\.toolSearchPaths),
                     showsAntigravityQuota: settings.showsAntigravityQuota,
                     openSettings: { presentSettings(.general) },
-                    toggleDashboard: { workspace.usageExpanded.toggle() }
+                    toggleDashboard: { tabsModel.toggleStatistics(in: workspace) },
+                    openTasks: { tabsModel.openTasks() },
+                    showingTasks: tabsModel.activeDestination == .tasks
                 )
             }
             .allowsHitTesting(imagePreview == nil)
@@ -514,11 +521,7 @@ struct WorkbenchView: View {
     }
 
     private func selectSessionInTabs(_ id: UUID) {
-        tabsModel.openConversation(id)
-        Task {
-            guard tabsModel.activeConversationID == id else { return }
-            await workspace.openSessionForReview(id)
-        }
+        tabsModel.reveal(id, in: workspace, acknowledge: true)
     }
 
     private func closeConversationTab(_ id: UUID) {
@@ -636,7 +639,7 @@ struct WorkbenchView: View {
     }
 
     private var showsWorkspaceHome: Bool {
-        workspace.initialized && workspace.storageError == nil &&
+        tabsModel.activeDestination != .tasks && workspace.initialized && workspace.storageError == nil &&
             workspace.state.selectedSessionID == nil && workspace.viewed == nil &&
             !(showsEditorArea && tabsModel.activeEditorTab != nil)
     }
@@ -649,7 +652,12 @@ struct WorkbenchView: View {
     private func conversationContent(excludedTrailingWidth: CGFloat) -> some View {
         let showsHome = showsWorkspaceHome
         return ZStack {
-            if let viewed = workspace.viewed {
+            if tabsModel.activeDestination == .tasks {
+                VStack(spacing: 0) {
+                    TaskDashboardView(workspace: workspace, model: dashboard)
+                    TaskGrantBar(workspace: workspace, settings: settings, task: dashboard.selectedTask)
+                }
+            } else if let viewed = workspace.viewed {
                 SessionDetail(workspace: workspace, settings: settings, presentation: viewed,
                               windowScrollState: readingPositions.state(for: viewed.id),
                               blocksComposerPanels: modal != nil || actionAfterSheet != nil || preparingToQuit || imagePreview != nil,
@@ -793,11 +801,13 @@ struct WorkbenchView: View {
             isOpeningProjectOrCreatingSession = false
             return
         }
+        let revision = tabsModel.navigationRevision
         Task {
             defer { isOpeningProjectOrCreatingSession = false }
-            guard let project = await workspace.addProject(url) else { return }
+            guard let project = await workspace.addProject(url), revision == tabsModel.navigationRevision else { return }
             if workspace.defaultRuntimeID == nil { presentSettings(.providers) }
-            if workspace.selected?.projectID == project {
+            if let selected = workspace.selected, selected.projectID == project {
+                tabsModel.openConversation(selected.id)
                 sidebarFilter.reveal(in: project)
                 sidebarVisibility = .all
             }
@@ -977,7 +987,7 @@ struct WorkbenchView: View {
 
     private func openArchivedSession(_ id: UUID) {
         guard !preparingToQuit, case .settings = modal else { return }
-        actionAfterSheet = { Task { await workspace.select(id) } }
+        actionAfterSheet = { tabsModel.reveal(id, in: workspace) }
         modal = nil
     }
 
@@ -1012,6 +1022,7 @@ struct WorkbenchView: View {
         }
         guard let runtimeID = workspace.defaultRuntimeID else { presentSettings(.providers); return }
         let focusCheck = fromWorkspaceHome ? initialComposerFocusCheck() : nil
+        let navigationRevision = tabsModel.navigationRevision
         let initialSidebarFilter = sidebarFilter
         let initialSidebarVisibility = sidebarVisibility
         let validateProject: (@MainActor (ProjectRecord) async -> Bool)? =
@@ -1019,12 +1030,15 @@ struct WorkbenchView: View {
         isOpeningProjectOrCreatingSession = true
         Task {
             defer { isOpeningProjectOrCreatingSession = false }
-            guard let id = await workspace.createSession(in: project, runtimeID: runtimeID, validateProject: validateProject) else {
+            guard let id = await workspace.createSession(in: project, runtimeID: runtimeID,
+                                                         shouldSelect: { navigationRevision == tabsModel.navigationRevision },
+                                                         validateProject: validateProject) else {
                 if fromWorkspaceHome && showsWorkspaceHome && !filesAreBlocked { workspaceHomeCreationFailed = true }
                 return
             }
             workspaceHomeCreationFailed = false
-            guard workspace.state.selectedSessionID == id else { return }
+            guard workspace.state.selectedSessionID == id, navigationRevision == tabsModel.navigationRevision else { return }
+            tabsModel.openConversation(id)
             if !fromWorkspaceHome || sidebarFilter == initialSidebarFilter { sidebarFilter.reveal(in: project) }
             if showsSidebar, !fromWorkspaceHome || sidebarVisibility == initialSidebarVisibility { sidebarVisibility = .all }
             if let focusCheck { newSessionFocus = (id, focusCheck) }
@@ -1077,7 +1091,7 @@ struct WorkbenchView: View {
     }
 
     @ViewBuilder private var backgroundRuns: some View {
-        let ids = backgroundExecutionIDs
+        let ids = tabsModel.backgroundRuns(in: workspace)
         if ids.count > 3 {
             ScrollView {
                 LazyVStack(spacing: 0) { backgroundRunRows(ids) }
@@ -1090,18 +1104,10 @@ struct WorkbenchView: View {
 
     private func backgroundRunRows(_ ids: [UUID]) -> some View {
         ForEach(ids, id: \.self) { id in
-            ActiveRunBanner(workspace: workspace, sessionID: id, presentInteraction: { presentInteraction(for: id) })
+            ActiveRunBanner(workspace: workspace, sessionID: id, selectSession: { tabsModel.reveal(id, in: workspace) }, presentInteraction: { presentInteraction(for: id) })
                 .frame(maxWidth: WorkbenchReadingColumn.maximumWidth)
                 .padding(.horizontal, WorkbenchReadingColumn.minimumGutter)
                 .frame(maxWidth: .infinity)
-        }
-    }
-
-    private var backgroundExecutionIDs: [UUID] {
-        workspace.executionIDs.filter { id in
-            guard id != workspace.selected?.id, let execution = workspace.execution(for: id) else { return false }
-            return execution.connection != .connected || execution.phase.isActive ||
-                !execution.queue.isEmpty || !execution.interactions.isEmpty
         }
     }
 
@@ -1984,6 +1990,7 @@ private struct SessionArchivedBanner: View {
 struct ActiveRunBanner: View {
     let workspace: WorkspaceController
     let sessionID: UUID
+    let selectSession: () -> Void
     let presentInteraction: () -> Void
 
     private func statusText(for active: SessionController, request: RuntimeInteraction?) -> LocalizedStringKey {
@@ -2065,9 +2072,7 @@ struct ActiveRunBanner: View {
                     .foregroundStyle(needsAttention ? ZivviTheme.warningText : Color.secondary)
                     .fixedSize()
                     .accessibilityIdentifier("active-run-status")
-                Button {
-                    Task { await workspace.select(sessionID) }
-                } label: {
+                Button(action: selectSession) {
                     HStack(spacing: 4) {
                         if let executingName {
                             Text(executingName).lineLimit(1)

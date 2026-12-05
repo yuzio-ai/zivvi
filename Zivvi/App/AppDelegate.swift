@@ -113,6 +113,7 @@ import UserNotifications
         guard !terminating, !approved else { return }
         if let workspace {
             if let id = destination.sessionID(in: workspace.state.sessions) {
+                tabsModel.openConversation(id)
                 await workspace.openSessionForReview(id, acknowledging: destination.turnID)
             }
         } else if startupError == nil {
@@ -125,7 +126,10 @@ import UserNotifications
         guard !terminating, !approved else { return }
         revealWorkbench(in: NSApp)
         if let workspace, let sessionID {
+            tabsModel.openConversation(sessionID)
+            let revision = tabsModel.navigationRevision
             Task {
+                guard tabsModel.navigationRevision == revision else { return }
                 if acknowledgesCompletion { await workspace.openSessionForReview(sessionID) }
                 else { await workspace.select(sessionID) }
             }

@@ -1,5 +1,9 @@
 import Foundation
 
+public extension Notification.Name {
+    static let workTasksDidCommit = Notification.Name("Zivvi.WorkTasksDidCommit")
+}
+
 public struct WorkContext: Codable, Hashable, Sendable {
     public let projectID: UUID
     public let taskID: UUID

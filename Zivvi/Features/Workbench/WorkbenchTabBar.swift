@@ -48,8 +48,10 @@ struct ConversationTabBar: View {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: WorkbenchTabLayout.gap) {
-                        ForEach(tabsModel.conversationTabs, id: \.self) { id in
-                            if let session = workspace.state.sessions.first(where: { $0.id == id }),
+                        ForEach(tabsModel.centralTabs, id: \.self) { destination in
+                            if destination == .tasks {
+                                taskTab.id(destination)
+                            } else if let id = destination.sessionID, let session = workspace.state.sessions.first(where: { $0.id == id }),
                                let project = workspace.state.projects.first(where: { $0.id == session.projectID }) {
                                 ConversationTabItem(
                                     workspace: workspace,
@@ -60,7 +62,7 @@ struct ConversationTabBar: View {
                                     onSelect: { onSelectSession(id) },
                                     onClose: { onCloseSession(id) }
                                 )
-                                .id(id)
+                                .id(destination)
                                 .draggable(id.uuidString) {
                                     Text(verbatim: session.displayTitle)
                                         .zivviFont(.caption)
@@ -86,7 +88,7 @@ struct ConversationTabBar: View {
                             .frame(width: 12)
                     }
                 )
-                .onChange(of: tabsModel.activeConversationID) { _, id in
+                .onChange(of: tabsModel.activeDestination) { _, id in
                     if let id {
                         withAnimation(.easeOut(duration: 0.15)) {
                             proxy.scrollTo(id, anchor: .center)
@@ -95,7 +97,7 @@ struct ConversationTabBar: View {
                 }
             }
 
-            if tabsModel.conversationTabs.count > 4 {
+            if tabsModel.centralTabs.count > 4 {
                 overflowMenu
             }
 
@@ -135,11 +137,41 @@ struct ConversationTabBar: View {
         .accessibilityIdentifier("conversation-tab-bar")
     }
 
+    private var taskTab: some View {
+        let active = tabsModel.activeDestination == .tasks
+        return HStack(spacing: 2) {
+            Button { tabsModel.openTasks() } label: {
+                HStack(spacing: 5) {
+                    LightningBrandIconView(.queue, size: 13)
+                    Text("任务").zivviFont(.caption)
+                }.padding(.horizontal, 6)
+            }
+            .buttonStyle(FlatControlButtonStyle(isSelected: active))
+            Button {
+                tabsModel.closeTasks()
+                if active, let id = tabsModel.activeConversationID { onSelectSession(id) }
+            } label: {
+                LightningIconView(systemName: "xmark", size: 10)
+                    .frame(width: 18, height: 22)
+            }
+            .buttonStyle(FlatControlButtonStyle())
+            .accessibilityLabel("关闭任务标签")
+        }
+        .frame(height: WorkbenchTabLayout.height)
+        .accessibilityIdentifier("workspace-tasks-tab")
+    }
+
     private var overflowMenu: some View {
         FlatMenu(width: 220) {
             LightningIconView(.chevronDown, size: 12)
                 .frame(width: 22, height: 24)
         } content: { select in
+            if tabsModel.centralTabs.contains(.tasks) {
+                Button { select { tabsModel.openTasks() } } label: {
+                    FlatMenuRow(title: Text("任务"), selected: tabsModel.activeDestination == .tasks)
+                }
+                .buttonStyle(FlatControlButtonStyle(isSelected: tabsModel.activeDestination == .tasks))
+            }
             ForEach(tabsModel.conversationTabs, id: \.self) { id in
                 if let session = workspace.state.sessions.first(where: { $0.id == id }) {
                     Button { select { onSelectSession(id) } } label: {

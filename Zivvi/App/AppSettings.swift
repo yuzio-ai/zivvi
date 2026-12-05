@@ -115,6 +115,7 @@ struct ACPNewAgentVerification: Sendable {
     @ObservationIgnored private var historyControls: [ObjectIdentifier: ACPAgentConnection] = [:]
     @ObservationIgnored private var openingAuthenticationControl = false
     @ObservationIgnored private var authenticationShuttingDown = false
+    let taskTools = TaskToolGrants()
     var acpAgents: [RuntimeAgentProfile] = [] {
         didSet {
             acpClientPermissions.update(acpAgents)
@@ -270,9 +271,12 @@ struct ACPNewAgentVerification: Sendable {
             config.permissionStore = acpClientPermissions
             if let id = launch.handoffCleanupID { config.handoffCleanup = .init(root: cleanupRoot, id: id) }
             let evidence = ACPEvidenceTicket(acpConfigurationRevision(for: agent.id))
-            return ACPRuntime(
+            let endpoint = launch.isWorkExecution ? (store as? any TaskWorkspace).flatMap {
+                taskTools.endpoint(for: reference, domain: $0)
+            } : nil
+            let runtime = ACPRuntime(
                 configuration: config,
-                pool: acpPool,
+                pool: acpPool, workTools: endpoint,
                 authenticationTransaction: { [weak self] operation in
                     guard let self else { throw CancellationError() }
                     let currentRevision = self.acpConfigurationRevision(for: agent.id)
@@ -285,7 +289,12 @@ struct ACPNewAgentVerification: Sendable {
                     self?.recordACPEvidence(canUse, for: agent.id, revision: evidence.revision)
                 }
             )
+            if endpoint != nil { taskTools.bind(runtime.instanceID, to: reference.id) }
+            return runtime
         })
+        workspace.workOpeningFinished = { [weak self] reference, instance, confirmed in
+            self?.taskTools.finish(reference, instance: instance, confirmed: confirmed)
+        }
         workspace.generateSessionTitle = { [weak self] settings, text in
             await self?.generateTitle(settings, text: text)
         }
@@ -1136,6 +1145,7 @@ struct ACPNewAgentVerification: Sendable {
         let oldByID = Dictionary(uniqueKeysWithValues: oldAgents.map { ($0.id, $0) })
         let currentIDs = Set(acpAgents.map(\.id))
         for id in oldByID.keys where !currentIDs.contains(id) {
+            taskTools.revoke(agent: id)
             acpCheckTasks.removeValue(forKey: id)?.task.cancel()
             acpCheckResults.removeValue(forKey: id)
             acpCheckFinishedAt.removeValue(forKey: id)
@@ -1168,6 +1178,7 @@ struct ACPNewAgentVerification: Sendable {
     }
 
     private func advanceACPConfigurationRevision(for agentID: String, cancelCheck: Bool = true) {
+        taskTools.revoke(agent: agentID)
         if cancelCheck { cancelACPCheck(agentID) }
         acpLatestModelOptions[agentID] = nil
         acpLatestReasoningOptions[agentID] = nil

@@ -1,0 +1,249 @@
+@testable import ACPRuntimeAdapter
+import AgentRuntimeCore
+import Foundation
+import OrchestrationCore
+import WorkspacePersistence
+import XCTest
+@testable import Zivvi
+
+@MainActor final class TaskWorkbenchIntegrationTests: XCTestCase {
+    func testTypedTabPreservesSelectedConversationAndEditors() {
+        let tabs = WorkbenchTabsModel()
+        let first = UUID(), second = UUID()
+        tabs.openConversation(first)
+        tabs.openTasks()
+        tabs.openTasks()
+        tabs.syncActiveConversation(second)
+        XCTAssertEqual(tabs.centralTabs, [.session(first), .tasks])
+        XCTAssertEqual(tabs.activeDestination, .tasks)
+        XCTAssertNil(tabs.activeConversationID)
+        tabs.openConversation(second)
+        tabs.openTasks()
+        tabs.closeConversation(first)
+        XCTAssertEqual(tabs.activeDestination, .tasks)
+        tabs.closeTasks()
+        XCTAssertEqual(tabs.activeConversationID, second)
+        tabs.pruneConversations(validIDs: [])
+        XCTAssertTrue(tabs.centralTabs.isEmpty)
+        XCTAssertTrue(tabs.editorTabs.isEmpty)
+    }
+
+    func testBackgroundFakeTurnAndDraftSurviveClosingTaskTab() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let store = try SwiftDataWorkspaceStore(url: root.appendingPathComponent("workspace.store"))
+        let project = ProjectRecord(path: root.path)
+        let session = SessionReference(projectID: project.id, runtimeID: "acp:fixture")
+        var state = WorkspaceSnapshot()
+        state.projects = [project]
+        state.sessions = [session]
+        state.preferences.acpAgents = [.init(id: session.runtimeID, name: "Fake", executablePath: "/unused")]
+        state.revision = 1
+        try await store.save(state)
+        let workspace = WorkspaceController(store: store) { _, _ in FakeRuntime() }
+        await workspace.start()
+        await workspace.select(session.id)
+        await workspace.send(session.id, submitted: .init(text: "处理工作"))
+        let controller = try XCTUnwrap(workspace.execution(for: session.id))
+        controller.draft = "保留的草稿"
+        let tabs = WorkbenchTabsModel()
+        tabs.openConversation(session.id)
+        tabs.openTasks()
+        workspace.isTaskPageVisible = true
+        let dashboard = TaskDashboardModel()
+        await dashboard.reload(projects: [project], domain: workspace.tasks)
+        XCTAssertTrue(dashboard.records.isEmpty)
+        XCTAssertEqual(tabs.backgroundRuns(in: workspace), [session.id])
+        tabs.toggleStatistics(in: workspace)
+        XCTAssertEqual(tabs.activeDestination, .session(session.id))
+        XCTAssertTrue(workspace.usageExpanded)
+        tabs.openTasks()
+        let obsolete = tabs.reveal(session.id, in: workspace)
+        tabs.openTasks()
+        await obsolete.value
+        XCTAssertEqual(tabs.activeDestination, .tasks)
+        await tabs.reveal(session.id, in: workspace).value
+        XCTAssertEqual(tabs.activeDestination, .session(session.id))
+        XCTAssertTrue(tabs.backgroundRuns(in: workspace).isEmpty)
+        tabs.closeTasks()
+        workspace.isTaskPageVisible = false
+        XCTAssertEqual(workspace.selected?.id, tabs.activeConversationID)
+        XCTAssertEqual(workspace.executionIDs, [session.id])
+        XCTAssertEqual(controller.draft, "保留的草稿")
+        XCTAssertNotEqual(controller.phase, .stopping)
+        let result = await workspace.disconnectAll(force: true)
+        XCTAssertTrue(result)
+    }
+
+    func testSharedTransportLossRevokesLiveRelaysBeforeProcessCleanup() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let store = try SwiftDataWorkspaceStore(url: root.appendingPathComponent("workspace.store"))
+        let project = ProjectRecord(path: root.path)
+        let sessions = (0..<2).map { _ in SessionReference(projectID: project.id, runtimeID: "acp:fixture") }
+        var state = WorkspaceSnapshot()
+        state.projects = [project]
+        state.sessions = sessions
+        state.preferences.acpAgents = [.init(id: "acp:fixture", name: "Synthetic", executablePath: "/usr/bin/python3")]
+        state.revision = 1
+        try await store.save(state)
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Verification/Fixtures/fake-acp.py")
+        let gate = root.appendingPathComponent("release")
+        let receipt = root.appendingPathComponent("events")
+        let config = ACPConfiguration(executable: URL(fileURLWithPath: "/usr/bin/python3"),
+                                      arguments: ["-u", fixture.path, "--v1-extended", "--task-eof-gate", gate.path,
+                                                  "--receipt-path", receipt.path], workspace: root, runtimeID: "acp:fixture")
+        for force in [false, true] {
+            let pool = ACPConnectionPool()
+            addTeardownBlock {
+                try? Data().write(to: gate)
+                _ = await pool.shutdown(force: true)
+            }
+            await pool.configure([config], receipts: root, sequence: 1)
+            var peers: [ACPRuntime] = []
+            var scopes: [WorkAccess] = []
+            var relays: [TaskMCPTestClient] = []
+            var servers: [TaskMCPServer] = []
+            for session in sessions {
+                let target = WorkContext(projectID: project.id, taskID: UUID())
+                let access = WorkAccess(agent: session.runtimeID, segment: session.activeHistorySegment,
+                                        childID: nil, boundTo: target)
+                let server = try TaskMCPServer(domain: store, access: access) { _ in }
+                let endpoint = ACPWorkToolsEndpoint(socketPath: server.socketPath, revoke: { server.revoke() })
+                let runtime = ACPRuntime(configuration: config, pool: pool, workTools: endpoint)
+                _ = try await runtime.connect()
+                server.activate()
+                let client = try TaskMCPTestClient(server)
+                try client.initialize()
+                XCTAssertEqual(try client.value("task_context")["revision"] as? Int, 0)
+                peers.append(runtime)
+                relays.append(client)
+                scopes.append(access)
+                servers.append(server)
+            }
+            let impact = await peers[0].sharedConnectionImpact()
+            XCTAssertEqual(impact?.runtimeIDs.count, 2)
+            if force {
+                let acquired = try await pool.connection(for: config)
+                let host = try XCTUnwrap(acquired)
+                XCTAssertFalse(host.authorizeForce(matching: [peers[0].instanceID]))
+                XCTAssertTrue(host.authorizeForce(matching: Set(peers.map(\.instanceID))))
+                // Check before beginning process termination.
+            } else {
+                let beforeFailure = ContinuousClock.now
+                _ = try await peers[0].send(.init(text: "End synthetic ACP stream"))
+                try await wait("revoke both leases on ACP EOF", receipt) {
+                    servers.allSatisfy { !FileManager.default.fileExists(atPath: $0.socketPath) }
+                }
+                XCTAssertLessThan(beforeFailure.duration(to: .now), .seconds(5), "The fixture cleanup gate waits ten seconds")
+                try Data().write(to: gate)
+            }
+            for access in scopes { XCTAssertThrowsError(try access.whileAuthorized {}) }
+            XCTAssertTrue(servers.allSatisfy { !FileManager.default.fileExists(atPath: $0.socketPath) })
+            withExtendedLifetime(relays) {}
+            _ = await pool.shutdown(force: true)
+        }
+    }
+
+    func testSyntheticACPThroughHostAndCommittedDashboard() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let settings = AppSettings(arguments: ["--state-dir", root.path], applicationSupport: root)
+        XCTAssertFalse(settings.fake, "Run with an isolated diagnostic directory and a synthetic ACP process")
+        let store = try SwiftDataWorkspaceStore(url: settings.stateURL)
+        let project = ProjectRecord(path: root.path)
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Verification/Fixtures/fake-acp.py")
+        let receiptFile = root.appendingPathComponent("observations.jsonl")
+        let profile = RuntimeAgentProfile(id: "acp:task-fixture", name: "Synthetic", executablePath: "/usr/bin/python3",
+                                         arguments: [fixture.path, "--v1-extended", "--task-workspace", "--receipt-path", receiptFile.path])
+        let session = SessionReference(projectID: project.id, runtimeID: profile.id)
+        let ordinary = SessionReference(projectID: project.id, runtimeID: profile.id)
+        var snapshot = WorkspaceSnapshot()
+        snapshot.projects = [project]
+        snapshot.sessions = [session, ordinary]
+        snapshot.preferences.acpAgents = [profile]
+        snapshot.revision = 1
+        try await store.save(snapshot)
+        guard case .acquired(let lock) = try WorkspaceLaunchLock.acquire(for: settings.stateURL) else {
+            return XCTFail("isolated launch lock")
+        }
+        let workspace = try await settings.bootstrap(with: lock, store: store)
+        addTeardownBlock { @MainActor in
+            _ = await workspace.disconnectAll(force: true)
+            _ = await settings.stopACPConnections(force: true)
+        }
+        let dashboard = TaskDashboardModel()
+        let updates = Task { await dashboard.watch(projects: [project], domain: workspace.tasks) }
+        defer { updates.cancel() }
+        let target = WorkContext(projectID: project.id, taskID: UUID())
+        await workspace.select(session.id)
+        settings.taskTools.authorize(target, for: session)
+        await workspace.send(session.id, submitted: .init(text: "创建任务并关联本会话"))
+        try await wait("committed create", receiptFile) { dashboard.records.first?.revision == 1 }
+        let task = try XCTUnwrap(dashboard.records.first)
+        XCTAssertEqual(task.id, target.taskID)
+        XCTAssertEqual(task.facts.links.count, 1)
+        dashboard.open(task)
+        for grouping in TaskDashboardGrouping.allCases {
+            dashboard.grouping = grouping
+            XCTAssertEqual(dashboard.groups.flatMap(\.tasks), [task])
+        }
+        try await wait("turn idle", receiptFile) { workspace.execution(for: session.id)?.phase == .idle }
+        await workspace.send(session.id, submitted: .init(text: "开始任务"))
+        try await wait("active detail", receiptFile) { dashboard.selectedTask?.state == .active }
+        XCTAssertEqual(dashboard.selectedTask?.revision, 2)
+        try await wait("second turn idle", receiptFile) { workspace.execution(for: session.id)?.phase == .idle }
+        await workspace.send(session.id, submitted: .init(text: "仅回复已完成"))
+        try await wait("unsubmitted claim", receiptFile) {
+            self.contains("任务已完成", in: receiptFile) && workspace.execution(for: session.id)?.phase == .idle
+        }
+        XCTAssertEqual(dashboard.selectedTask?.state, .active)
+        XCTAssertEqual(settings.taskTools.grants[session.id]?.events, [.discovered, .skillRead, .invoked, .committed])
+        await workspace.send(ordinary.id, submitted: .init(text: "创建任务并关联本会话"))
+        try await wait("second session received no grant", receiptFile) {
+            self.contains("未配置工具", in: receiptFile) && workspace.execution(for: ordinary.id)?.phase == .idle
+        }
+        XCTAssertEqual(dashboard.records.count, 1)
+        let impact = await workspace.execution(for: session.id)?.sharedConnectionImpact()
+        XCTAssertEqual(impact?.runtimeIDs.count, 2)
+        let server = try XCTUnwrap(settings.taskTools.grants[session.id]?.server)
+        let closed = await workspace.disconnectAll()
+        XCTAssertTrue(closed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: server.socketPath))
+        let removed = await settings.removeACPAgent(id: profile.id)
+        XCTAssertTrue(removed)
+        let stopped = await settings.stopACPConnections(force: true)
+        XCTAssertTrue(stopped)
+        let reopened = try SwiftDataWorkspaceStore(url: settings.stateURL)
+        let saved = try await reopened.load()
+        XCTAssertFalse((saved.preferences.acpAgents ?? []).contains { $0.id == profile.id })
+        let restarted = TaskDashboardModel()
+        await restarted.reload(projects: saved.projects, domain: reopened)
+        XCTAssertEqual(restarted.records, dashboard.records)
+        let history = try await reopened.historyTail(session.activeHistorySegment, childID: nil, before: nil, limit: 40)
+        XCTAssertFalse(history.messages.isEmpty)
+    }
+
+    private func contains(_ reply: String, in file: URL) -> Bool {
+        let raw = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        return raw.split(separator: "\n").contains { line in
+            let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+            return (json?["detail"] as? [String: Any])?["reply"] as? String == reply
+        }
+    }
+
+    private func wait(_ detail: String, _ receiptFile: URL, until condition: () -> Bool) async throws {
+        let clock = ContinuousClock()
+        let limit = clock.now + .seconds(12)
+        while clock.now < limit {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let observations = (try? String(contentsOf: receiptFile, encoding: .utf8)) ?? ""
+        XCTFail("\(detail): \(observations)")
+        throw WorkRefusal.missing
+    }
+}

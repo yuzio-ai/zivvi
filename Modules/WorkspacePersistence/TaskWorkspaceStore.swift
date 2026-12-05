@@ -111,6 +111,7 @@ extension SwiftDataWorkspaceStore: TaskWorkspace {
                 context.insert(try WorkOperationRow(request, result: result, fingerprint: fingerprint, owner: owner))
                 try taskTransactionCheckpoint?(.beforeSave)
                 try context.save()
+                if case .committed = result { NotificationCenter.default.post(name: .workTasksDidCommit, object: nil) }
                 try taskTransactionCheckpoint?(.afterSave)
                 return result
             }
@@ -255,7 +256,8 @@ extension SwiftDataWorkspaceStore: TaskWorkspace {
             .filter { $0.state != .invalidated }.flatMap(\.evidence)
     }
 
-    func reconcileTaskEvidence(in segment: HistorySegment, context: ModelContext) throws {
+    func reconcileTaskEvidence(in segment: HistorySegment, context: ModelContext) throws -> Bool {
+        var changed = false
         let id = segment.segmentID
         let index = try context.fetch(FetchDescriptor<WorkEvidenceRow>(predicate: #Predicate { $0.segmentID == id }))
         for entry in index {
@@ -265,10 +267,12 @@ extension SwiftDataWorkspaceStore: TaskWorkspace {
                 try $0.anchor.segment == segment && witness($0.anchor, in: context)?.digest != $0.fingerprint
             }
             if !affected.isEmpty {
+                changed = true
                 task.historyChanged(removed: [], changed: Set(affected.map(\.anchor)), date: Date())
                 try persist(task, deleting: false, row: row, in: context)
             }
         }
+        return changed
     }
 }
 
