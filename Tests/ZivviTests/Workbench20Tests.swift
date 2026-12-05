@@ -154,6 +154,8 @@ final class Workbench20Tests: XCTestCase {
         }
 
         try git(["init", "-b", "main"])
+        let unborn = await GitRepositoryInspector.headCommit(in: tempDir.path)
+        XCTAssertNil(unborn)
         try git(["config", "core.autocrlf", "false"])
         let srcDir = tempDir.appendingPathComponent("Sources", isDirectory: true)
         try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
@@ -200,6 +202,8 @@ final class Workbench20Tests: XCTestCase {
         let commits = await GitRepositoryInspector.commits(in: tempDir.path, limit: 10, skip: 0)
         XCTAssertEqual(commits.count, 1)
         XCTAssertEqual(commits[0].subject, "Initial commit")
+        let observedHead = await GitRepositoryInspector.headCommit(in: srcDir.path)
+        XCTAssertEqual(observedHead, commits[0].hash)
         let detail = await GitRepositoryInspector.commitDetail(hash: commits[0].hash, in: tempDir.path)
         XCTAssertNotNil(detail)
         XCTAssertEqual(detail?.files.first?.path, "Sources/App.swift")

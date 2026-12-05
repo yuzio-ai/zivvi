@@ -710,7 +710,9 @@ struct WorkbenchView: View {
         return ZStack {
             if tabsModel.activeDestination == .tasks {
                 VStack(spacing: 0) {
-                    TaskDashboardView(workspace: workspace, model: dashboard) { item in
+                    TaskDashboardView(workspace: workspace, model: dashboard, revealContinuation: { id in
+                        if tabsModel.activeDestination == .tasks { tabsModel.reveal(id, in: workspace) }
+                    }) { item in
                         guard !item.unavailable, let session = workspace.state.sessions.first(where: {
                             $0.projectID == item.context.projectID && $0.id == item.anchor.sessionID
                         }) else { return }
@@ -1477,6 +1479,7 @@ struct WorkbenchView: View {
 }
 
 struct SessionDetail: View {
+    @State private var continuationReview: WorkContinuationRoute?
     let workspace: WorkspaceController
     let settings: AppSettings
     let presentation: SessionPresentation
@@ -1569,6 +1572,7 @@ struct SessionDetail: View {
               presentation.loadError == nil, presentation.executionIssue == nil,
               reference?.submissions.contains(where: \.needsReview) != true else { return false }
         if let handoff = reference?.handoff, !handoff.delivered, handoff.firstSubmissionID != nil { return false }
+        if let continuation = reference?.workContinuation, !continuation.delivered, continuation.submissionID != nil { return false }
         if workspace.execution(for: presentation.id) != nil, presentation.controller.connection == .connected {
             if reference?.pendingSelection != nil, presentation.controller.phase.isActive || !presentation.controller.queue.isEmpty { return false }
             return presentation.controller.canSend
@@ -2185,6 +2189,15 @@ struct SessionDetail: View {
                 if let reference, !reference.submissions.isEmpty {
                     SubmissionReview(workspace: workspace, reference: reference)
                 }
+                if let pending = reference?.workContinuation, !pending.delivered, pending.submissionID == nil {
+                    Button("审阅首次发送的任务上下文") {
+                        continuationReview = .init(target: pending.materials.target, destination: .revise(pending))
+                    }
+                    .buttonStyle(FlatControlButtonStyle())
+                    .sheet(item: $continuationReview) { route in
+                        WorkContinuationView(workspace: workspace, route: route) { _ in }
+                    }
+                }
                 ComposerNoticesStack(items: buildComposerNotices(), maxHeight: maxNoticesHeight)
                 composer(isStarter: isStarter, maxEditorHeight: maxEditorHeight)
             }
@@ -2472,8 +2485,7 @@ struct SubmissionReview: View {
 
     var body: some View {
         if !unresolved.isEmpty {
-            let reviewingHandoff = reference.handoff?.delivered == false &&
-                unresolved.contains { $0.id == reference.handoff?.firstSubmissionID }
+            let reviewingHandoff = unresolved.contains { reference.isPendingHandoffSubmission($0.id) }
             VStack(alignment: .leading, spacing: 2) {
                 if reviewingHandoff {
                     SessionTransitionRow(title: String(localized: "送达待核实"), detail: String(localized: "核对送达"),
@@ -2506,7 +2518,7 @@ struct SubmissionReview: View {
                     if !submission.text.isEmpty { Text(submission.text).lineLimit(4).textSelection(.enabled) }
                     if let files = submission.files { Text(files.map(\.lastPathComponent).joined(separator: String(localized: "、"))).lineLimit(2) }
                     Text("关联标识：\(submission.id.uuidString)").zivviFont(.caption2)
-                    if let handoff = reference.handoff, !handoff.delivered, handoff.firstSubmissionID == submission.id {
+                    if reference.isPendingHandoffSubmission(submission.id) {
                         Button("确认交接已送达") { Task { await workspace.confirmHandoffDelivery(submission.id, in: reference.id) } }
                             .disabled(workspace.isOperating(on: reference.id) || workspace.storageError != nil)
                         if submission.needsReview {
@@ -2517,7 +2529,7 @@ struct SubmissionReview: View {
                         }
                     } else if submission.needsReview {
                         Button("已核对，解除发送限制") { Task { await workspace.reviewSubmission(submission.id, in: reference.id) } }
-                    } else if reference.handoff?.firstSubmissionID != submission.id {
+                    } else if !reference.isFirstHandoffSubmission(submission.id) {
                         Button("放回草稿") { Task { await workspace.restoreReviewedSubmission(submission.id, in: reference.id) } }
                             .disabled(workspace.isOperating(on: reference.id) || workspace.storageError != nil)
                     }

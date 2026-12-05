@@ -5,11 +5,27 @@ struct TaskDashboardView: View {
     let workspace: WorkspaceController
     let model: TaskDashboardModel
 
+    var revealContinuation: ((UUID) -> Void)?
+    @State private var route: WorkContinuationRoute?
     var openHistory: ((TaskHistoryDestination) -> Void)?
 
     var body: some View {
-        TaskDashboardPage(model: model, sessions: workspace.state.sessions, domain: workspace.tasks, openHistory: openHistory) {
+        TaskDashboardPage(model: model, sessions: workspace.state.sessions, domain: workspace.tasks, openHistory: openHistory,
+                          continueWork: { target, same in
+            if same {
+                guard let source = workspace.selected, source.projectID == target.projectID else { return }
+                route = .init(target: target, destination: .handoff(source.activeHistorySegment))
+            } else {
+                route = .init(target: target, destination: .new)
+            }
+        }, canSwitchForContinuation: workspace.selected.map { source in
+            source.projectID == model.selectedTask?.projectID && workspace.handoffBlockReason(for: source.id) == nil &&
+            workspace.availableRuntimeIDs.contains { $0 != source.runtimeID }
+        } ?? false) {
             await model.reload(projects: workspace.state.projects, domain: workspace.tasks)
+        }
+        .sheet(item: $route) { route in
+            WorkContinuationView(workspace: workspace, route: route) { id in revealContinuation?(id) }
         }
     }
 }
@@ -19,6 +35,8 @@ struct TaskDashboardPage: View {
     let sessions: [SessionReference]
     let domain: (any TaskWorkspace)?
     var openHistory: ((TaskHistoryDestination) -> Void)? = nil
+    var continueWork: ((WorkContext, Bool) -> Void)? = nil
+    var canSwitchForContinuation = false
     let retry: () async -> Void
     @State private var intent: TaskDashboardIntent?
     @State private var creating = false
@@ -37,7 +55,7 @@ struct TaskDashboardPage: View {
                 }
             case .ready:
                 if let task = model.selectedTask {
-                    TaskExecutionRail(model: model, openHistory: openHistory, task: task, project: model.projectName(task.projectID), sessions: sessions, actionsEnabled: domain != nil && !model.inFlight && model.uncertainRequest == nil, back: model.back) {
+                    TaskExecutionRail(model: model, openHistory: openHistory, continueWork: continueWork, canSwitchForContinuation: canSwitchForContinuation, task: task, project: model.projectName(task.projectID), sessions: sessions, actionsEnabled: domain != nil && !model.inFlight && model.uncertainRequest == nil, back: model.back) {
                         intent = $0
                     }
                     .id(task.id)

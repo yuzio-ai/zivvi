@@ -9,6 +9,7 @@ final class TaskMCPServer: @unchecked Sendable {
     let socketPath: String
     private let directory: String
     private let listener: DispatchSourceRead
+    private let workingDirectory: String?
     private let domain: any TaskWorkspace
     private let access: WorkAccess
     private let guidance: SemanticGuidanceChannel?
@@ -19,11 +20,12 @@ final class TaskMCPServer: @unchecked Sendable {
     private var clients = Set<Int32>()
     private let admission = TaskMCPAdmission()
 
-    init(domain: any TaskWorkspace, access: WorkAccess, guidance: SemanticGuidanceChannel? = nil,
+    init(domain: any TaskWorkspace, access: WorkAccess, workingDirectory: String? = nil, guidance: SemanticGuidanceChannel? = nil,
          onEvent: @escaping @Sendable (TaskToolEvent) -> Void) throws {
         guard access.binding != nil, case .agent = access.author else { throw WorkRefusal.forbidden }
         self.guidance = guidance
         self.domain = domain
+        self.workingDirectory = workingDirectory
         self.access = access
         self.onEvent = onEvent
         directory = "/tmp/zivvi-task-" + UUID().uuidString
@@ -114,7 +116,7 @@ final class TaskMCPServer: @unchecked Sendable {
                         let state = self.lock.withLock { self.state }
                         guard state != .revoked else { return }
                         let reply = await session.reply(to: data, domain: self.domain, access: self.access,
-                                                        active: state == .active, guidance: self.guidance, event: self.onEvent)
+                                                        active: state == .active, guidance: self.guidance, directory: self.workingDirectory, event: self.onEvent)
                         if let reply {
                             guard await TaskMCPSocket.write(reply, to: fd) else { return }
                             if let event = session.deliveryEvent { self.onEvent(event) }
@@ -204,7 +206,7 @@ private final class TaskMCPProtocol {
     init(admission: TaskMCPAdmission) { self.admission = admission }
 
     func reply(to data: Data, domain: any TaskWorkspace, access: WorkAccess, active: Bool,
-               guidance: SemanticGuidanceChannel?,
+               guidance: SemanticGuidanceChannel?, directory: String?,
                event: @Sendable (TaskToolEvent) -> Void) async -> Data? {
         deliveryEvent = nil
         let json: Any
@@ -258,8 +260,13 @@ private final class TaskMCPProtocol {
             }
             do {
                 result = try await tool.call(params["arguments"] as? [String: Any] ?? [:], domain: domain,
-                                             access: access, active: active, guidance: guidance, event: event)
+                                             access: access, active: active, guidance: guidance, directory: directory, event: event)
                 if tool == .skill { deliveryEvent = .skillRead }
+            } catch WorkContinuityError.stale(let current) {
+                guard let body = try? TaskMCPTool.result(["status": "conflict", "current": current], error: true) else {
+                    return rpcError(id, -32603, "Tool unavailable")
+                }
+                result = body
             } catch let refusal as WorkRefusal {
                 guard let body = try? TaskMCPTool.refusal(refusal) else { return rpcError(id, -32603, "Tool unavailable") }
                 result = body

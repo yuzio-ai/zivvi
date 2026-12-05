@@ -8,9 +8,8 @@ import XCTest
 
 @MainActor final class TaskDashboardTests: XCTestCase {
     func testRealStoreNotifiesBothGroupsAndOpenRailAndRestoresAfterRestart() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = try makeStoreFixtureDirectory()
         let url = root.appendingPathComponent("dashboard.store")
-        defer { try? FileManager.default.removeItem(at: root) }
         let store = try SwiftDataWorkspaceStore(url: url)
         let project = ProjectRecord(id: WorkTaskFixtures.projectID, path: root.path)
         var workspace = WorkspaceSnapshot()
@@ -49,8 +48,7 @@ import XCTest
     }
 
     func testStorageFailureNeverPublishesGuessedStateAndLostReceiptRecoversOriginalOperation() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
+        let root = try makeStoreFixtureDirectory()
         let store = try SwiftDataWorkspaceStore(url: root.appendingPathComponent("faults.store"))
         let project = ProjectRecord(id: WorkTaskFixtures.projectID, path: root.path)
         var workspace = WorkspaceSnapshot()
@@ -77,8 +75,7 @@ import XCTest
     }
 
     func testHumanAssessmentUsesFrozenRevisionAndFingerprintableHistoryThenShowsInvalidation() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
+        let root = try makeStoreFixtureDirectory()
         let store = try SwiftDataWorkspaceStore(url: root.appendingPathComponent("assessment.store"))
         let project = ProjectRecord(path: root.path)
         let session = SessionReference(projectID: project.id, runtimeID: "fixture")

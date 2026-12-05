@@ -49,8 +49,7 @@ final class TaskWorkspaceTests: XCTestCase {
     private let simple = WorkCommand.create(.init("Same title", goal: "Verify work"), phases: [], links: [])
 
     private func fixture() async throws -> Fixture {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let root = try makeStoreFixtureDirectory()
         return try await Fixture(root: root)
     }
 

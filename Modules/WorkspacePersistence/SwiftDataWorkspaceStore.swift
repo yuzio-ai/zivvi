@@ -68,10 +68,15 @@ public actor SwiftDataWorkspaceStore: WorkspaceStore, CanonicalHistoryStore {
     private static func handoffReceipts(in snapshot: WorkspaceSnapshot) -> [HistorySegment: [UUID: DeliveryState]] {
         var result: [HistorySegment: [UUID: DeliveryState]] = [:]
         for session in snapshot.sessions {
-            guard let handoff = session.handoff else { continue }
             var receipts: [UUID: DeliveryState] = [:]
-            if let id = handoff.lastRejectedSubmissionID { receipts[id] = .rejected }
-            if handoff.delivered, let id = handoff.firstSubmissionID { receipts[id] = .accepted }
+            if let handoff = session.handoff {
+                if let id = handoff.lastRejectedSubmissionID { receipts[id] = .rejected }
+                if handoff.delivered, let id = handoff.firstSubmissionID { receipts[id] = .accepted }
+            }
+            if let continuation = session.workContinuation {
+                if let id = continuation.lastRejectedSubmissionID { receipts[id] = .rejected }
+                if continuation.delivered, let id = continuation.submissionID { receipts[id] = .accepted }
+            }
             if !receipts.isEmpty { result[session.activeHistorySegment] = receipts }
         }
         return result

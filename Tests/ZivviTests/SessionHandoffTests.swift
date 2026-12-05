@@ -6,7 +6,7 @@ import AgentRuntimeCore
 import WorkspacePersistence
 @testable import ACPRuntimeAdapter
 
-private actor HandoffRuntime: AgentRuntime {
+actor HandoffRuntime: AgentRuntime {
     nonisolated let instanceID = UUID()
     nonisolated let events: AsyncStream<RuntimeEnvelope>
     private let continuation: AsyncStream<RuntimeEnvelope>.Continuation
@@ -88,8 +88,7 @@ private actor HandoffRuntime: AgentRuntime {
     private let acp = RuntimeAgentProfile.antigravityRuntimeID
 
     func testOfflineArchivePagesChildrenAndPreservesLocalReferencesAfterAgentRemoval() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let url = directory.appendingPathComponent("workspace.store")
         let store = try SwiftDataWorkspaceStore(url: url)
         let runtime = HandoffRuntime(agent: acp, sessionID: "root")
@@ -138,8 +137,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testReconnectUpdatesAlreadyVisibleMessageByExactReference() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let store = try SwiftDataWorkspaceStore(url: directory.appendingPathComponent("workspace.store"))
         let initial = HandoffRuntime(agent: acp, sessionID: "root")
         let workspace = makeWorkspace(store) { _, _, _ in initial }
@@ -169,8 +167,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testPendingWriteFailureAllowsReadingAnotherCommittedSession() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let store = try SwiftDataWorkspaceStore(url: directory.appendingPathComponent("workspace.store"))
         let workspace = makeWorkspace(store) { _, reference, _ in HandoffRuntime(agent: reference.runtimeID) }
         let savedID = try await startSession(workspace, in: directory)
@@ -193,8 +190,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testRemoteHistoryConfirmationCannotDeleteReplacementHandoffBinding() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let source = HandoffRuntime(agent: acp, sessionID: "same-remote-id", canDelete: true)
         let nextAgent = "acp:alternate"
         let next = HandoffRuntime(agent: nextAgent, sessionID: "same-remote-id", canDelete: true)
@@ -222,8 +218,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testStructuredHandoffSendsAllSelectedFilesAcrossSegmentsWithoutTruncating() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let storeURL = directory.appendingPathComponent("workspace.store")
         let before = "Sources/Before.swift"
         let after = "Sources/After.swift"
@@ -295,8 +290,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testModelsAreRecordedOnlyWhenUsedAndPlacedBeforeTheAssociatedInput() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let storeURL = directory.appendingPathComponent("workspace.store")
         let runtime = HandoffRuntime(agent: acp)
         let workspace = makeWorkspace(try SwiftDataWorkspaceStore(url: storeURL)) { _, _, _ in runtime }
@@ -363,8 +357,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testACPModelChangeSurvivesReplayCacheTruncationAndAgentSwitch() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let storeURL = directory.appendingPathComponent("workspace.store")
         let sessionID = UUID().uuidString
         let source = HandoffRuntime(agent: acp, sessionID: sessionID)
@@ -458,8 +451,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testSuccessfulHandoffMarkerFollowsARejectedAttempt() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let store = try SwiftDataWorkspaceStore(url: directory.appendingPathComponent("workspace.store"))
         let source = HandoffRuntime(agent: acp)
         let destination = HandoffRuntime(agent: "acp:alternate", firstSendFailure: .init(.model, "Request too large"))
@@ -493,8 +485,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testTwoACPProcessesHandOffAConversationOverStdio() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Verification/Fixtures/fake-acp.py")
@@ -535,8 +526,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testHandoffPreservesConversationAndSendsContextOnlyOnce() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let storeURL = directory.appendingPathComponent("workspace.store")
         let store = try SwiftDataWorkspaceStore(url: storeURL)
         var runtimes: [HandoffRuntime] = []
@@ -608,8 +598,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testOfflineACPReplayAndRetargetReuseOriginalSegment() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let store = try SwiftDataWorkspaceStore(url: directory.appendingPathComponent("workspace.store"))
         let remote = HandoffRuntime(agent: acp, sessionID: "remote", replay: [
             .init(id: "request", kind: .user, text: "Keep my history"),
@@ -642,8 +631,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testUnconfirmedCleanupLeavesSourceAndDraftInPlace() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let source = HandoffRuntime(agent: acp, refusesClose: true)
         let store = try SwiftDataWorkspaceStore(url: directory.appendingPathComponent("workspace.store"))
         let workspace = makeWorkspace(store) { _, _, _ in source }
@@ -665,8 +653,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testUnknownFirstDeliveryIsNotResentAfterRestart() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let storeURL = directory.appendingPathComponent("workspace.store")
         let store = try SwiftDataWorkspaceStore(url: storeURL)
         let workspace = makeWorkspace(store) { _, reference, _ in
@@ -716,8 +703,7 @@ private actor HandoffRuntime: AgentRuntime {
 
     func testLocalHistoryRemainsAvailableWithoutReplayThroughHandoffAndRestart() async throws {
         for replay in [nil, [HistoryItem]()] {
-            let directory = try makeDirectory()
-            defer { try? FileManager.default.removeItem(at: directory) }
+            let directory = try makeStoreFixtureDirectory()
             let storeURL = directory.appendingPathComponent("workspace.store")
             let source = HandoffRuntime(agent: acp, sessionID: "source")
             let workspace = makeWorkspace(try SwiftDataWorkspaceStore(url: storeURL)) { _, _, _ in source }
@@ -745,8 +731,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testLateAcceptanceAfterDisconnectPreservesConfirmedReceiptAcrossRestart() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let storeURL = directory.appendingPathComponent("workspace.store")
         let source = HandoffRuntime(agent: acp)
         let target = HandoffRuntime(agent: "acp:other", awaitsAcceptance: true)
@@ -771,6 +756,7 @@ private actor HandoffRuntime: AgentRuntime {
         let reopened = makeWorkspace(try SwiftDataWorkspaceStore(url: storeURL)) { _, _, _ in target }
         await reopened.start()
         XCTAssertEqual(reopened.selected?.handoff?.delivered, true)
+        XCTAssertFalse(reopened.selected?.submissions.contains { $0.id == prompt.id } ?? true)
         await reopened.reviewSubmission(prompt.id, in: id)
         await reopened.restoreReviewedSubmission(prompt.id, in: id)
         XCTAssertEqual(reopened.viewed?.controller.draft, "")
@@ -779,8 +765,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testConfirmedNonDeliveryLetsNonResumableACPCreateAFreshSession() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let storeURL = directory.appendingPathComponent("workspace.store")
         let source = HandoffRuntime(agent: acp)
         let oldTarget = HandoffRuntime(agent: "acp:other", sessionID: "old-target",
@@ -824,8 +809,7 @@ private actor HandoffRuntime: AgentRuntime {
 
     func testLateExplicitRejectionLetsNonResumableACPCreateAFreshSession() async throws {
         for cleanupConfirmed in [true, false] {
-            let directory = try makeDirectory()
-            defer { try? FileManager.default.removeItem(at: directory) }
+            let directory = try makeStoreFixtureDirectory()
             let storeURL = directory.appendingPathComponent("workspace.store")
             let source = HandoffRuntime(agent: acp)
             let target = HandoffRuntime(agent: "acp:other", sessionID: "old-target",
@@ -886,8 +870,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testRestartBlocksExecutionAndRetargetUntilMatchingACPCleanupIsConfirmed() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let rejected = try await persistRejectedHandoffWithUnknownCleanup(in: directory)
         let store = try SwiftDataWorkspaceStore(url: rejected.storeURL)
         var launched: [String] = []
@@ -942,8 +925,7 @@ private actor HandoffRuntime: AgentRuntime {
     }
 
     func testRestartWithMatchingACPCleanupLetsOriginalTargetRetryOnce() async throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeStoreFixtureDirectory()
         let rejected = try await persistRejectedHandoffWithUnknownCleanup(in: directory)
         let receipt = ACPHandoffCleanup(root: directory, id: rejected.cleanupID).directory
         try writeCleanupReport(in: receipt)
@@ -978,8 +960,7 @@ private actor HandoffRuntime: AgentRuntime {
 
     func testHandoffContextEditKeepsACPCleanupAcrossRestart() async throws {
         for resumable in [false, true] {
-            let directory = try makeDirectory()
-            defer { try? FileManager.default.removeItem(at: directory) }
+            let directory = try makeStoreFixtureDirectory()
             let context = "Edited before the target finished cleaning up"
             let rejected = try await persistRejectedHandoffWithUnknownCleanup(in: directory, resumable: resumable,
                                                                             editedContext: context)
@@ -1109,12 +1090,6 @@ private actor HandoffRuntime: AgentRuntime {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTFail("Condition did not become true")
-    }
-
-    private func makeDirectory() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-        return directory.resolvingSymlinksInPath()
     }
 
     private func startSession(_ workspace: WorkspaceController, in directory: URL) async throws -> UUID {

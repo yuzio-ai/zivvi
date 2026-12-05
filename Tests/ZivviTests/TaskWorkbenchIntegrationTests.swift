@@ -29,8 +29,7 @@ import XCTest
     }
 
     func testBackgroundFakeTurnAndDraftSurviveClosingTaskTab() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let root = try makeStoreFixtureDirectory()
         let store = try SwiftDataWorkspaceStore(url: root.appendingPathComponent("workspace.store"))
         let project = ProjectRecord(path: root.path)
         let session = SessionReference(projectID: project.id, runtimeID: "acp:fixture")
@@ -82,8 +81,7 @@ import XCTest
     }
 
     func testSharedTransportLossRevokesLiveRelaysBeforeProcessCleanup() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let root = try makeStoreFixtureDirectory()
         let store = try SwiftDataWorkspaceStore(url: root.appendingPathComponent("workspace.store"))
         let project = ProjectRecord(path: root.path)
         let sessions = (0..<2).map { _ in SessionReference(projectID: project.id, runtimeID: "acp:fixture") }
@@ -153,9 +151,7 @@ import XCTest
     }
 
     func testSyntheticACPThroughHostAndCommittedDashboard() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let root = try makeStoreFixtureDirectory()
         let settings = AppSettings(arguments: ["--state-dir", root.path], applicationSupport: root)
         XCTAssertFalse(settings.fake, "Run with an isolated diagnostic directory and a synthetic ACP process")
         let store = try SwiftDataWorkspaceStore(url: settings.stateURL)
@@ -302,10 +298,93 @@ import XCTest
         XCTAssertEqual(local.page.messages.first?.reference, last.reference)
     }
 
+    func testDistinctACPAgentsResumeSamePhaseThroughFreshToolsAndExactPriorHistory() async throws {
+        let root = try makeStoreFixtureDirectory()
+        let settings = AppSettings(arguments: ["--state-dir", root.path], applicationSupport: root)
+        let store = try SwiftDataWorkspaceStore(url: settings.stateURL)
+        let project = ProjectRecord(path: root.path)
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Verification/Fixtures/fake-acp.py")
+        let receiptFile = root.appendingPathComponent("observations.jsonl")
+        let profiles = ["first", "second"].map {
+            RuntimeAgentProfile(id: "acp:continuity-" + $0, name: $0, executablePath: "/usr/bin/python3",
+                                arguments: [fixture.path, "--v1-extended", "--task-workspace", "--receipt-path", receiptFile.path])
+        }
+        let first = SessionReference(projectID: project.id, runtimeID: profiles[0].id)
+        var state = WorkspaceSnapshot()
+        state.projects = [project]
+        state.sessions = [first]
+        state.preferences.acpAgents = profiles
+        state.revision = 1
+        try await store.save(state)
+        let target = WorkContext(projectID: project.id, taskID: UUID())
+        let phase = WorkPhaseSeed(id: UUID(), plan: .init("持续工作", goal: "合成阶段目标"))
+        let sibling = WorkPhaseSeed(id: UUID(), plan: .init("单独工作", goal: "兄弟阶段私有内容"))
+        let scope = WorkContext(projectID: project.id, taskID: target.taskID, phaseID: phase.id)
+        let user = WorkAccess(userIn: project.id)
+        let create = WorkRequest(.create(.init("工程", goal: "交付"), phases: [phase, sibling], links: []),
+                                 target: target, expectedRevision: 0, operationID: UUID(), reason: "fixture")
+        guard case .committed = await store.submit(create, access: user) else { return XCTFail("seed task") }
+        guard case .acquired(let lock) = try WorkspaceLaunchLock.acquire(for: settings.stateURL) else {
+            return XCTFail("isolated launch lock")
+        }
+        let workspace = try await settings.bootstrap(with: lock, store: store)
+        addTeardownBlock { @MainActor in
+            _ = await workspace.disconnectAll(force: true)
+            _ = await settings.stopACPConnections(force: true)
+        }
+        await workspace.select(first.id)
+        settings.taskTools.authorize(scope, for: first)
+        await workspace.send(first.id, submitted: .init(text: "接续验收：原智能体"))
+        try await wait("first ACP committed", receiptFile) {
+            guard let execution = workspace.execution(for: first.id), execution.phase == .idle else { return false }
+            return self.contains("原智能体决策已提交", in: receiptFile) &&
+                execution.transcript.contains { $0.kind == .assistant && $0.text.contains("原智能体决策已提交") }
+        }
+        let savedHistory = await workspace.flush()
+        XCTAssertTrue(savedHistory)
+        let old = try XCTUnwrap(settings.taskTools.grants[first.id]?.server)
+        let closed = await workspace.disconnectAll()
+        XCTAssertTrue(closed)
+        XCTAssertFalse(old.isActive)
+        let history = try await store.historyTail(first.activeHistorySegment, childID: nil, before: nil, limit: 8)
+        let source = try XCTUnwrap(history.messages.first { $0.item.kind == .assistant && $0.item.text.contains("原智能体决策已提交") })
+        let link = WorkRequest(.link(.init(.message(source.reference), purpose: "前置结果")),
+                               target: scope, expectedRevision: 2, operationID: UUID(), reason: "Share one reviewed source")
+        guard case .committed = await store.submit(link, access: user) else { return XCTFail("link source") }
+        let removed = await settings.removeACPAgent(id: first.runtimeID)
+        XCTAssertTrue(removed)
+        let directory = WorkspaceController.canonicalPath(project.path)
+        let read = try await store.continuitySnapshot(scope, directory: directory, access: user)
+        let reviewed = try XCTUnwrap(read)
+        let material = WorkContinuationSelection(target: scope, revision: reviewed.revision, directory: directory,
+                                                  summary: reviewed.text, evidence: [], note: "Read the predecessor result on demand.")
+        let secondID = try await workspace.createContinuationSession(material, runtimeID: profiles[1].id)
+        let savedLibrary = try await store.load()
+        let second = try XCTUnwrap(savedLibrary.sessions.first { $0.id == secondID })
+        XCTAssertEqual(second.workContinuation?.materials, material)
+        XCTAssertNil(second.runtimeSessionID)
+        XCTAssertNil(workspace.execution(for: secondID))
+        XCTAssertNil(settings.taskTools.grants[second.id])
+        await workspace.select(second.id)
+        settings.taskTools.authorize(scope, for: second)
+        await workspace.send(second.id, submitted: .init(text: "接续验收：新智能体"))
+        try await wait("new ACP committed after reading prior Agent's exact evidence", receiptFile) {
+            self.contains("新智能体接续已提交", in: receiptFile) && workspace.execution(for: second.id)?.phase == .idle
+        }
+        let fresh = try XCTUnwrap(settings.taskTools.grants[second.id]?.server)
+        XCTAssertNotEqual(old.socketPath, fresh.socketPath)
+        let saved = try await store.phase(scope, access: user)
+        XCTAssertEqual(saved?.revision, 4)
+        let authors = saved?.changes.compactMap { change -> WorkAuthor? in
+            guard case .command(.decide) = change.kind else { return nil }
+            return change.stamp.author
+        }
+        XCTAssertEqual(authors, [first, second].map { .agent(runtimeID: $0.runtimeID, segment: $0.activeHistorySegment, childID: nil) })
+    }
+
     func testMCPIncompatibleAgentCanReopenOrdinaryDiscussionAfterExplicitOptOut() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let root = try makeStoreFixtureDirectory()
         let suite = "test.zivvi.guidance." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }

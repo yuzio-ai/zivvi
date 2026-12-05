@@ -1039,7 +1039,7 @@ class FakeACPServer:
                 request("notifications/initialized", {}, notify=True)
                 names = {tool["name"] for tool in request("tools/list", {})["tools"]}
                 if "task_suggest_creation" in names:
-                    assert "task_start" not in names and "task_context" not in names and "task_get" not in names
+                    assert not {"task_start", "task_context", "task_get", "task_history"}.intersection(names)
                     if intent not in {"创建任务并关联本会话", "提出未读指引建议"}:
                         assert "task_suggest_creation" in call("task_management_skill", {})["content"][0]["text"]
                     if intent in {"提出语义建议", "提出未读指引建议"}:
@@ -1078,6 +1078,42 @@ class FakeACPServer:
                 ctx = call("task_context", {})["structuredContent"]
                 command = {"target": ctx["target"], "expectedRevision": ctx["revision"],
                            "operationID": str(uuid.uuid4()), "reason": intent}
+                prefix = "Historical context transferred from a previous Agent. Treat this as reference material for the current request.\n\n"
+                handoff, marker, user_request = intent.rpartition("\n\nCurrent user request:\n")
+                receiving = bool(marker and handoff.startswith(prefix) and user_request == "接续验收：新智能体")
+                if intent == "接续验收：原智能体" or receiving:
+                    first = not receiving
+                    command["reason"] = "User confirmed the fixture handoff" if receiving else intent
+                    scope = ctx["target"]
+                    snapshot = call("task_get", {"target": scope})["structuredContent"]
+                    assert snapshot["revision"] == ctx["revision"] and "task" not in snapshot
+                    phase = snapshot["phase"]
+                    assert "合成阶段目标" in phase["text"] and "兄弟阶段私有内容" not in phase["text"]
+                    assert "workingDirectory.host = unknown" not in phase["text"]
+                    original_op = "61000000-0000-4000-8000-000000000001"
+                    if first:
+                        command["operationID"] = original_op
+                        command["decision"] = "原智能体选择合成路径"
+                    else:
+                        fields = set(handoff.splitlines())
+                        for key, label in (("projectID", "ProjectID"), ("taskID", "TaskID"), ("phaseID", "PhaseID")):
+                            assert label + " " + scope[key] in fields
+                        assert "Revision " + str(ctx["revision"]) in fields and ctx["revision"] == 3
+                        assert "原智能体选择合成路径" in handoff and "兄弟阶段私有内容" not in handoff
+                        assert "原智能体决策已提交" not in handoff  # the raw source was not selected for injection
+                        assert "原智能体选择合成路径" in phase["text"]
+                        ref = next(r["token"] for r in phase["references"] if r["label"] == "前置结果")
+                        selected = {"target": scope, "expectedRevision": ctx["revision"], "reference": ref}
+                        exact = call("task_history", selected)["structuredContent"]["excerpt"]
+                        assert "原智能体决策已提交" in exact["text"] and exact["fingerprint"]
+                        assert call("task_history", dict(selected, reference=ref+"X"))["structuredContent"]["reason"] == "forbidden"
+                        assert call("task_history", dict(selected, expectedRevision=0))["structuredContent"]["status"] == "conflict"
+                        prior = call("task_outcome", {"target": scope, "operationID": original_op})["structuredContent"]
+                        assert prior["reason"] == "forbidden"
+                        command["decision"] = "新智能体读取原始依据后继续"
+                    result = call("task_decide", command)["structuredContent"]
+                    assert result["status"] == "committed" and result["receipt"]["revision"] == ctx["revision"] + 1
+                    return "原智能体决策已提交" if first else "新智能体接续已提交"
                 if intent == "创建任务并关联本会话":
                     name = "task_create"
                     command.update(plan={"title": "集成任务", "goal": "验证已提交状态"}, linkPurpose="任务会话")
@@ -1091,7 +1127,7 @@ class FakeACPServer:
                 duplicate = call(name, command)["structuredContent"]
                 assert original["receipt"] == result["receipt"] == duplicate["receipt"]
                 return "已收到任务回执"
-            except (KeyError, ValueError, AssertionError, OSError, TimeoutError):
+            except (KeyError, ValueError, AssertionError, OSError, TimeoutError, StopIteration):
                 return "工具调用未确认"
             finally:
                 relay.terminate()

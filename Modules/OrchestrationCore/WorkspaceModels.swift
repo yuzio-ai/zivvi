@@ -282,6 +282,14 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
     public var cachedHistoryItems: [CachedTranscriptItem]?
     var frozenSegments: [FrozenSessionSegment]?
     var activeSegmentID: UUID?
+    public internal(set) var workContinuation: WorkContinuation?
+    public func isFirstHandoffSubmission(_ id: UUID) -> Bool {
+        handoff?.firstSubmissionID == id || workContinuation?.submissionID == id
+    }
+    public func isPendingHandoffSubmission(_ id: UUID) -> Bool {
+        (handoff?.delivered == false && handoff?.firstSubmissionID == id) ||
+        (workContinuation?.delivered == false && workContinuation?.submissionID == id)
+    }
     public internal(set) var handoff: SessionHandoff?
     public internal(set) var handoffCleanupID: UUID?
     public var isACPRuntime: Bool { RuntimeAgentProfile.isACPRuntimeID(runtimeID) }
@@ -292,8 +300,12 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
         hasBoundWorkingDirectory || runtimeSessionID != nil ||
             (isACPRuntime && (cachedHistoryItems?.isEmpty == false || recordedTurns?.isEmpty == false))
     }
+    var awaitingFirstDelivery: Bool { handoff?.delivered == false || workContinuation?.delivered == false }
+    private var hasUnacceptedDestination: Bool {
+        awaitingFirstDelivery && handoff?.firstSubmissionID == nil && workContinuation?.submissionID == nil
+    }
     var hasNonResumableACPHistory: Bool {
-        isACPRuntime && hasBoundRuntime && (handoff == nil || handoff?.delivered == true || runtimeSessionID != nil) &&
+        isACPRuntime && hasBoundRuntime && (!awaitingFirstDelivery || runtimeSessionID != nil) &&
             (remoteHistoryDeleted == true || resumableSession != true || runtimeSessionID == nil)
     }
     public var segmentID: UUID { activeSegmentID ?? id }
@@ -304,14 +316,18 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
     }
 
     var requiresHandoffCleanupConfirmation: Bool {
-        guard isACPRuntime, let handoff else { return false }
+        guard isACPRuntime else { return false }
         // Older snapshots can retain a rejected target's binding without a receipt.
-        return handoffCleanupID != nil || (!handoff.delivered && handoff.firstSubmissionID == nil &&
+        return handoffCleanupID != nil || (hasUnacceptedDestination &&
                                            runtimeSessionID != nil && resumableSession != true &&
                                            recordedMessages?.isEmpty != false)
     }
 
     mutating func discardUnacceptedHandoffSubmission(_ submissionID: UUID) {
+        if workContinuation?.submissionID == submissionID {
+            workContinuation?.lastRejectedSubmissionID = submissionID
+            workContinuation?.submissionID = nil
+        }
         handoff?.firstSubmissionID = nil
         handoff?.lastSubmissionRejected = true
         handoff?.lastRejectedSubmissionID = submissionID
@@ -327,7 +343,7 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
 
     mutating func releaseUnacceptedACPBinding() {
         guard runtimeSessionID != nil, resumableSession != true,
-              let handoff, !handoff.delivered, handoff.firstSubmissionID == nil,
+              hasUnacceptedDestination,
               recordedMessages?.isEmpty != false else { return }
         runtimeSessionID = nil
         clearAgentSessionInfo()
@@ -337,6 +353,7 @@ public struct SessionReference: Codable, Sendable, Identifiable, Equatable {
 
     mutating func beginHandoff(_ handoff: SessionHandoff, target: SessionReference, selection: RuntimeSelection?,
                                modelName: String?, directory: String, frozenSegments: [FrozenSessionSegment]) {
+        workContinuation = nil
         self.handoff = handoff
         clearAgentSessionInfo()
         handoffCleanupID = nil

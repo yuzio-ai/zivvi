@@ -150,9 +150,7 @@ import XCTest
     }
 
     func testGuidedAgentPickerActuallyPreparesSavedHistoryAndPresentsAlternatives() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
+        let root = try makeStoreFixtureDirectory()
         let store = try SwiftDataWorkspaceStore(url: root.appendingPathComponent("guidance.store"))
         let project = ProjectRecord(path: root.path)
         var session = SessionReference(projectID: project.id, runtimeID: "acp:removed", title: "Saved work")

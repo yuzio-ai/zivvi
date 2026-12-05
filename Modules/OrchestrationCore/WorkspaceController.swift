@@ -49,6 +49,7 @@ public struct RemoteHistoryDeletionTarget: Equatable, Sendable {
     public internal(set) var earlierHistoryAvailable = false
     @ObservationIgnored var historyWindow: WorkspaceHistoryWindow?
     @ObservationIgnored var frozenSegmentIDs: [UUID] = []
+    @ObservationIgnored var continuationSubmissionID: UUID?
     @ObservationIgnored var handoffPreviewToken: UUID?
     @ObservationIgnored var readGeneration = UUID()
     @ObservationIgnored var replayRevision: UUID?
@@ -158,6 +159,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
     @ObservationIgnored private var defaultModelSaves: [String: Task<Bool, Never>] = [:]
     @ObservationIgnored private var savingSnapshot = false
     @ObservationIgnored private var snapshotWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private let inspectWorkHead: @Sendable (String) async -> String?
     @ObservationIgnored private let validateWorktree: @MainActor (String, String) async -> Bool
     private var draftIndicators: [UUID: Bool] = [:]
     public var executionIDs: [UUID] { state.sessions.compactMap { activeExecutionIDs.contains($0.id) ? $0.id : nil } }
@@ -196,7 +198,8 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
     public var selectedProject: ProjectRecord? { selected.flatMap { item in state.projects.first { $0.id == item.projectID } } }
     public var canManageProjects: Bool { initialized && !isShuttingDown && !savingProject && !refreshingHistoryIndex && storageError == nil }
     public func hasDraft(_ session: SessionReference) -> Bool {
-        (draftIndicators[session.id] ?? (!session.draft.isEmpty || session.draftFiles?.isEmpty == false)) || !session.recovered.isEmpty
+        (draftIndicators[session.id] ?? (!session.draft.isEmpty || session.draftFiles?.isEmpty == false)) || !session.recovered.isEmpty ||
+            session.workContinuation?.delivered == false
     }
     public convenience init(store: any WorkspaceStore,
                             clock: any RuntimeClock = SystemRuntimeClock(),
@@ -221,11 +224,13 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
     public init(store: any WorkspaceStore,
                 clock: any RuntimeClock = SystemRuntimeClock(),
                 validateWorktree: @escaping @MainActor (String, String) async -> Bool = { _, _ in true },
+                inspectWorkHead: @escaping @Sendable (String) async -> String? = { _ in nil },
                 verifyHandoffCleanup: @escaping @MainActor (UUID) -> Bool = { _ in false },
                 inspectRuntimeModels: @escaping @MainActor (String, RuntimeModel?) async throws -> RuntimeConfigurationOptions,
                 runtimeFactory: @escaping @MainActor (ProjectRecord, SessionReference, WorkspaceRuntimeLaunch) -> any AgentRuntime) {
         self.store = store; self.clock = clock; self.runtimeFactory = runtimeFactory
         self.inspectRuntimeModels = inspectRuntimeModels; self.validateWorktree = validateWorktree
+        self.inspectWorkHead = inspectWorkHead
         self.verifyHandoffCleanup = verifyHandoffCleanup
         tasks = store as? any TaskWorkspace
         history = store as? any CanonicalHistoryStore
@@ -271,6 +276,12 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                 }
                 if state.sessions[i].wasExecuting { notice = String(localized: "上次运行已中断。仅恢复历史和草稿，没有恢复推理或执行队列。", bundle: #bundle) }
                 state.sessions[i].wasExecuting = false
+                // A receipt for delivery survives process exit. It says nothing about whether the run finished.
+                let handoff = state.sessions[i].handoff
+                let continuation = state.sessions[i].workContinuation
+                let confirmed = [handoff.flatMap { $0.delivered ? $0.firstSubmissionID : nil },
+                                 continuation.flatMap { $0.delivered ? $0.submissionID : nil }].compactMap { $0 }
+                state.sessions[i].submissions.removeAll { confirmed.contains($0.id) }
                 for j in state.sessions[i].submissions.indices {
                     if [.pending, .queued, .accepted].contains(state.sessions[i].submissions[j].delivery) {
                         state.sessions[i].submissions[j].delivery = .unknown
@@ -929,7 +940,8 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
     /// Establish a supervised connection without changing the viewed session.
     @discardableResult public func activate(_ id: UUID) async -> Bool {
         guard initialized, !isOperating(on: id), storageError == nil,
-              state.sessions.first(where: { $0.id == id })?.handoff?.delivered != false else { return false }
+              let reference = state.sessions.first(where: { $0.id == id }),
+              reference.handoff?.delivered != false, reference.workContinuation?.delivered != false else { return false }
         sessionOperations.insert(id)
         presentations[id]?.handoffPreviewToken = nil
         defer { endOperation(id) }
@@ -941,7 +953,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
               isReadyViewedSession(id),
               let reference = state.sessions.first(where: { $0.id == id && $0.archivedAt == nil }),
               reference.isACPRuntime, isRuntimeAvailable(reference.runtimeID),
-              !reference.hasBoundRuntime, reference.handoff == nil,
+              !reference.hasBoundRuntime, reference.handoff == nil, reference.workContinuation?.delivered != false,
               !reference.submissions.contains(where: \.needsReview),
               let view = presentations[id], view.executionIssue == nil else { return false }
         return view.controller.canConnect
@@ -1134,7 +1146,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         let launch = WorkspaceRuntimeLaunch(
             workingDirectory: verifiedDirectory,
             canonicalDirectory: verifiedCanonical,
-            handoffCleanupID: current.isACPRuntime && current.handoff?.delivered == false ? UUID() : nil,
+            handoffCleanupID: current.isACPRuntime && current.awaitingFirstDelivery ? UUID() : nil,
             isWorkExecution: purpose == .execution
         )
         executionLaunches[id] = launch
@@ -1389,7 +1401,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                   execution(for: id) === controller, controller.connection == .connected,
                   let session = state.sessions.first(where: { $0.id == id }), session.archivedAt == nil,
                   session.remoteHistoryDeleted != true, session.pendingSelection == nil,
-                  session.handoff?.delivered != false, !session.submissions.contains(where: \.needsReview) else { return false }
+                  session.handoff?.delivered != false, session.workContinuation?.delivered != false, !session.submissions.contains(where: \.needsReview) else { return false }
             return isValid()
         }
         guard matches() else { return .rejected }
@@ -1405,7 +1417,8 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
               let reference = state.sessions.first(where: { $0.id == id && $0.archivedAt == nil }) else { return }
         let view = presentation(id)
         guard !reference.submissions.contains(where: \.needsReview),
-              reference.handoff?.delivered != false || reference.handoff?.firstSubmissionID == nil else {
+              reference.handoff?.delivered != false || reference.handoff?.firstSubmissionID == nil,
+              reference.workContinuation?.delivered != false || reference.workContinuation?.submissionID == nil else {
             view.executionError = String(localized: "该会话有未核实的发送记录。请先核对执行结果，避免重复操作。", bundle: #bundle)
             return
         }
@@ -1427,6 +1440,12 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             if sendingHandoff { view.setSubmittingHandoff(false) }
             endOperation(id)
         }
+        let continuation = reference.workContinuation.flatMap { $0.delivered ? nil : $0 }
+        var reviewed: String?
+        if let continuation {
+            do { reviewed = try await confirmedContinuation(continuation, submissionID: nil) }
+            catch { view.executionError = error.localizedDescription; return }
+        }
         guard await openExecution(id), !isShuttingDown, let controller = execution(for: id) else {
             if !isShuttingDown, !Task.isCancelled, view.controller.failure?.kind == .authentication {
                 authenticationRequiredBeforeSubmission?()
@@ -1440,18 +1459,36 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             return
         }
         if let canResumeAfterAuthentication, (Task.isCancelled || !canResumeAfterAuthentication()) { return }
-        let context = reference.handoff.flatMap { $0.delivered ? nil : $0.context }
+        var context = reference.handoff.flatMap { $0.delivered ? nil : $0.context }
+        var finalCheck: (@MainActor () async -> Bool)?
+        if let continuation, let reviewed {
+            do {
+                guard try await confirmedContinuation(continuation, submissionID: nil) == reviewed else { throw WorkContinuationError.stale }
+            } catch { view.executionError = error.localizedDescription; return }
+            context = reviewed
+            view.continuationSubmissionID = submitted.id
+            finalCheck = {
+                do {
+                    guard try await self.confirmedContinuation(continuation, submissionID: submitted.id) == reviewed else {
+                        throw WorkContinuationError.stale
+                    }
+                    return true
+                } catch { view.executionError = error.localizedDescription; return false }
+            }
+        }
+        defer { view.continuationSubmissionID = nil }
         let message = UserPrompt(id: submitted.id, text: submitted.text, mode: submitted.mode,
                                  files: submitted.files, handoffContext: context)
-        await submit(message, to: controller, in: id, canResumeAfterAuthentication: canResumeAfterAuthentication)
+        await submit(message, to: controller, in: id, canResumeAfterAuthentication: canResumeAfterAuthentication, continuationCheck: finalCheck)
     }
 
     private func submit(_ prompt: UserPrompt, to controller: SessionController, in id: UUID,
                         continuingAfter recovery: ApprovalTimeoutRecovery? = nil,
                         canResumeAfterAuthentication: (@MainActor () -> Bool)? = nil,
-                        canSendRecovery: (@MainActor () async -> Bool)? = nil) async {
+                        canSendRecovery: (@MainActor () async -> Bool)? = nil,
+                        continuationCheck: (@MainActor () async -> Bool)? = nil) async {
         await controller.send(prompt, continuingAfter: recovery, canSendRecovery: canSendRecovery,
-                              canResumeAfterAuthentication: canResumeAfterAuthentication)
+                              canResumeAfterAuthentication: canResumeAfterAuthentication, continuationCheck: continuationCheck)
         synchronize(id)
         _ = await flush()
     }
@@ -1526,7 +1563,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
     public func confirmHandoffDelivery(_ submissionID: UUID, in id: UUID) async {
         guard !isOperating(on: id), storageError == nil,
               let i = state.sessions.firstIndex(where: { $0.id == id }),
-              let handoff = state.sessions[i].handoff, !handoff.delivered, handoff.firstSubmissionID == submissionID,
+              state.sessions[i].isPendingHandoffSubmission(submissionID),
               let submission = state.sessions[i].submissions.first(where: { $0.id == submissionID && $0.delivery == .unknown }),
               presentation(id).controller.canReviewHandoffSubmission(submissionID) else { return }
         sessionOperations.insert(id)
@@ -1535,12 +1572,13 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             guard let index = snapshot.sessions.firstIndex(where: { $0.id == id }) else { return }
             let targetModel = snapshot.sessions[index].recordedTurns?.first?.model
                 ?? SessionTurnModel(self.presentations[id]?.controller.session)
+            if snapshot.sessions[index].workContinuation?.submissionID == submissionID { snapshot.sessions[index].workContinuation?.delivered = true }
             snapshot.sessions[index].handoff?.delivered = true
             snapshot.sessions[index].handoff?.targetModel = targetModel
             var messages = snapshot.sessions[index].recordedMessages ?? []
             if !messages.contains(where: { $0.id == submissionID }) {
                 messages.append(.init(id: submissionID, text: submission.text, files: submission.files,
-                                      sentAt: submission.sentAt, handoffContext: handoff.context))
+                                      sentAt: submission.sentAt, handoffContext: snapshot.sessions[index].handoff?.context))
                 snapshot.sessions[index].recordedMessages = messages
             }
             snapshot.sessions[index].submissions.removeAll { $0.id == submissionID }
@@ -1559,9 +1597,9 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         guard !isHandoffCleanupPending(for: id),
               let reference = state.sessions.first(where: { $0.id == id }), reviewedSubmission(in: reference) != nil else { return }
         let view = presentation(id)
-        let isFirstHandoff = reference.handoff?.firstSubmissionID == submissionID
+        let isFirstHandoff = reference.isFirstHandoffSubmission(submissionID)
         if isFirstHandoff {
-            guard reference.handoff?.delivered == false, view.controller.canReviewHandoffSubmission(submissionID) else { return }
+            guard reference.isPendingHandoffSubmission(submissionID), view.controller.canReviewHandoffSubmission(submissionID) else { return }
         }
         sessionOperations.insert(id)
         defer { endOperation(id) }
@@ -1578,7 +1616,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             }
         }
         guard let i = state.sessions.firstIndex(where: { $0.id == id }), let j = reviewedSubmission(in: state.sessions[i]),
-              !isFirstHandoff || (state.sessions[i].handoff?.delivered == false && view.controller.canReviewHandoffSubmission(submissionID)) else { return }
+              !isFirstHandoff || (state.sessions[i].isPendingHandoffSubmission(submissionID) && view.controller.canReviewHandoffSubmission(submissionID)) else { return }
         let submission = state.sessions[i].submissions.remove(at: j)
         if isFirstHandoff {
             state.sessions[i].discardUnacceptedHandoffSubmission(submissionID)
@@ -1614,7 +1652,8 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             return String(localized: "当前无法切换智能体。", bundle: #bundle)
         }
         if reference.submissions.contains(where: \.needsReview) ||
-            (reference.handoff?.delivered == false && reference.handoff?.firstSubmissionID != nil) {
+            (reference.handoff?.delivered == false && reference.handoff?.firstSubmissionID != nil) ||
+            (reference.workContinuation?.delivered == false && reference.workContinuation?.submissionID != nil) {
             return String(localized: "请先核对未确认的消息，再切换智能体。", bundle: #bundle)
         }
         if isHandoffCleanupPending(for: id) { return Self.handoffCleanupIssue }
@@ -1625,7 +1664,123 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         return nil
     }
 
-    public func prepareHandoff(for id: UUID) async throws -> SessionHandoffPreview {
+    public func continuationDirectory(projectID: UUID, sessionID: UUID? = nil) async throws -> String {
+        guard let project = state.projects.first(where: { $0.id == projectID }) else { throw WorkContinuationError.missing }
+        var path = project.path
+        if let sessionID {
+            guard let ref = state.sessions.first(where: { $0.id == sessionID && $0.projectID == projectID && $0.archivedAt == nil }),
+                  let validated = await validatedExecutionDirectory(for: ref, in: project, view: presentation(sessionID)) else {
+                throw WorkContinuationError.directory
+            }
+            path = validated
+        }
+        guard let directory = await Self.reviewableACPDirectories([path])?.first,
+              state.projects.contains(where: { $0.id == projectID && $0.path == project.path }),
+              sessionID.map({ workingDirectory(for: $0) == path }) ?? true else { throw WorkContinuationError.directory }
+        return Self.canonicalPath(directory)
+    }
+
+    public func confirmedWorkHead(_ candidate: String?, in directory: String) async throws -> String? {
+        guard let candidate, [40, 64].contains(candidate.utf8.count),
+              candidate.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }) else { return nil }
+        guard let head = await inspectWorkHead(directory), head.lowercased() == candidate.lowercased() else {
+            throw WorkContinuationError.candidate
+        }
+        return head.lowercased()
+    }
+
+    private func continuationText(_ materials: WorkContinuationSelection, using domain: any TaskWorkspace) async throws -> String {
+        guard let snapshot = try await domain.continuitySnapshot(materials.target, directory: materials.directory,
+                                                                  access: .init(userIn: materials.target.projectID)),
+              snapshot.revision == materials.revision else { throw WorkContinuationError.stale }
+        let text = try await materials.rendered(snapshot: snapshot, using: domain)
+        let checked = try await confirmedWorkHead(snapshot.candidate, in: materials.directory)
+        guard checked == materials.confirmedHead else { throw WorkContinuationError.candidate }
+        return text
+    }
+
+    public func createContinuationSession(_ materials: WorkContinuationSelection, runtimeID: String,
+                                          isCurrent: @MainActor () -> Bool = { true }) async throws -> UUID {
+        guard await waitForSessionDefaults(for: { runtimeID }), canManageProjects, let tasks else { throw WorkContinuationError.busy }
+        let projectID = materials.target.projectID
+        guard let project = state.projects.first(where: { $0.id == projectID }) else { throw WorkContinuationError.missing }
+        var worktree: String?
+        if Self.canonicalPath(project.path) != materials.directory {
+            guard let source = state.sessions.first(where: { $0.projectID == projectID && $0.archivedAt == nil &&
+                $0.worktreePath.map(Self.canonicalPath) == materials.directory }),
+                  try await continuationDirectory(projectID: projectID, sessionID: source.id) == materials.directory else {
+                throw WorkContinuationError.directory
+            }
+            worktree = materials.directory
+        } else if try await continuationDirectory(projectID: projectID) != materials.directory {
+            throw WorkContinuationError.directory
+        }
+        _ = try await continuationText(materials, using: tasks)
+        var session = makeNewSession(in: projectID, runtimeID: runtimeID)
+        session.worktreePath = worktree
+        session.workContinuation = WorkContinuation(materials: materials, recipient: session.activeHistorySegment, runtimeID: runtimeID)
+        guard await saveSnapshot(validating: {
+            isCurrent() && !Task.isCancelled && self.canManageProjects && self.isRuntimeAvailable(runtimeID) &&
+            self.state.projects.contains { $0.id == projectID && $0.path == project.path } &&
+            (worktree == nil || self.state.sessions.contains { $0.projectID == projectID && $0.archivedAt == nil && $0.worktreePath.map(Self.canonicalPath) == worktree })
+        }, applying: { $0.sessions.append(session) }) else { throw WorkContinuationError.storage }
+        return session.id
+    }
+
+    public func updateContinuation(_ materials: WorkContinuationSelection?, replacing original: WorkContinuation,
+                                   isCurrent: @MainActor () -> Bool = { true }) async throws {
+        let id = original.recipient.sessionID
+        guard let tasks, !isOperating(on: id), !original.delivered, original.submissionID == nil else { throw WorkContinuationError.busy }
+        sessionOperations.insert(id)
+        defer { endOperation(id) }
+        if materials == nil {
+            recheckHandoffCleanup(id)
+            guard !isHandoffCleanupPending(for: id) else { throw WorkContinuationError.busy }
+            if let ref = state.sessions.first(where: { $0.id == id }), ref.requiresHandoffCleanupConfirmation,
+               let active = execution(for: id) {
+                guard active.canReclaimIdleRuntime, await closeExecution(id) else { throw WorkContinuationError.busy }
+            }
+        }
+        if let materials {
+            guard materials.target == original.materials.target,
+                  try await continuationDirectory(projectID: materials.target.projectID, sessionID: id) == materials.directory else {
+                throw WorkContinuationError.directory
+            }
+            _ = try await continuationText(materials, using: tasks)
+        }
+        guard await saveSnapshot(validating: {
+            guard isCurrent(), !Task.isCancelled, let ref = self.state.sessions.first(where: { $0.id == id }) else { return false }
+            return ref.archivedAt == nil && ref.workContinuation == original && ref.activeHistorySegment == original.recipient &&
+                   (materials == nil || (self.isRuntimeAvailable(original.runtimeID) && ref.runtimeID == original.runtimeID))
+        }, applying: { snapshot in
+            guard let index = snapshot.sessions.firstIndex(where: { $0.id == id }) else { return }
+            snapshot.sessions[index].workContinuation = materials.map {
+                WorkContinuation(materials: $0, recipient: original.recipient, runtimeID: original.runtimeID)
+            }
+        }) else { throw WorkContinuationError.stale }
+    }
+
+    private func confirmedContinuation(_ binding: WorkContinuation, submissionID: UUID?) async throws -> String {
+        guard let tasks, !isShuttingDown, isRuntimeAvailable(binding.runtimeID) else { throw WorkContinuationError.missing }
+        let id = binding.recipient.sessionID
+        guard try await continuationDirectory(projectID: binding.materials.target.projectID, sessionID: id) == binding.materials.directory else {
+            throw WorkContinuationError.directory
+        }
+        let text = try await continuationText(binding.materials, using: tasks)
+        guard !isShuttingDown, isRuntimeAvailable(binding.runtimeID), !Task.isCancelled,
+              let ref = state.sessions.first(where: { $0.id == id && $0.archivedAt == nil }),
+              ref.activeHistorySegment == binding.recipient, ref.projectID == binding.materials.target.projectID,
+              ref.runtimeID == binding.runtimeID, let current = ref.workContinuation, !current.delivered,
+              current.materials == binding.materials, current.recipient == binding.recipient,
+              current.runtimeID == binding.runtimeID, current.submissionID == submissionID,
+              let project = state.projects.first(where: { $0.id == ref.projectID }),
+              Self.canonicalPath(ref.workingDirectory(in: project)) == binding.materials.directory,
+              executionLaunches[id] == nil || matchesLaunchConfiguration(id, directory: binding.materials.directory)
+        else { throw WorkContinuationError.stale }
+        return text
+    }
+
+    public func prepareHandoff(for id: UUID, localOnly: Bool = false) async throws -> SessionHandoffPreview {
         recheckHandoffCleanup(id)
         if let reason = handoffBlockReason(for: id) { throw RuntimeFailure(.setup, reason) }
         guard let reference = state.sessions.first(where: { $0.id == id }), let directory = workingDirectory(for: id) else {
@@ -1635,6 +1790,22 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         let token = UUID()
         sessionOperations.insert(id)
         defer { endOperation(id) }
+        if localOnly {
+            try await flushHistory()
+            let previous = reference.handoff.flatMap { $0.delivered ? nil : $0 }
+            let scope = HistorySegment(sessionID: id, segmentID: previous?.source ?? reference.segmentID)
+            let page = try await history?.historyTail(scope, childID: nil, before: nil, limit: 1)
+            let coverage: SessionHistoryCoverage = page?.messages.isEmpty != false ? .unavailable :
+                (page?.partial == true ? .partial : .available)
+            // The handoff saves a segment reference. Historical bodies are only read by explicitly selected anchors.
+            let metadata = SessionHistorySnapshot(messages: [], coverage: coverage)
+            guard !Task.isCancelled, state.sessions.contains(where: { $0.id == id && $0.segmentID == reference.segmentID }) else {
+                throw WorkContinuationError.stale
+            }
+            view.handoffPreviewToken = token
+            return metadata.preview(source: reference.segmentID, agent: previous?.sourceAgent ?? runtimeDisplayName(for: reference.runtimeID),
+                                    directory: directory, token: token, retainingHistory: previous == nil, fileHistory: [])
+        }
         if let pending = reference.handoff, !pending.delivered {
             if let draft = pending.draft {
                 let history = try? await savedHistory(sessionID: id, segmentID: pending.source)
@@ -1713,7 +1884,8 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
     @discardableResult public func commitHandoff(_ preview: SessionHandoffPreview, to runtimeID: String,
                                                   selection: RuntimeSelection?, modelName: String?, context: String,
                                                   draft: SessionHandoffDraft? = nil,
-                                                  for id: UUID) async throws -> Bool {
+                                                  continuation: WorkContinuationSelection? = nil,
+                                                  isCurrent: @MainActor () -> Bool = { true }, for id: UUID) async throws -> Bool {
         recheckHandoffCleanup(id)
         if let reason = handoffBlockReason(for: id) { throw RuntimeFailure(.setup, reason) }
         let view = presentation(id)
@@ -1738,6 +1910,14 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             } else if canonicalDirectory != Self.canonicalPath(project.path) {
                 throw RuntimeFailure(.setup, String(localized: "历史工作目录与当前位置不同。旧会话可只读查看；请在当前位置新建会话。", bundle: #bundle))
             }
+        }
+        if let continuation {
+            guard let tasks, continuation.target.projectID == source.projectID,
+                  try await continuationDirectory(projectID: source.projectID, sessionID: id) == continuation.directory else {
+                throw WorkContinuationError.directory
+            }
+            _ = try await continuationText(continuation, using: tasks)
+            guard isCurrent(), !Task.isCancelled else { throw WorkContinuationError.stale }
         }
         var segments = source.frozenSegments ?? []
         let sourceID: UUID
@@ -1782,10 +1962,16 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                                      targetAgent: runtimeDisplayName(for: runtimeID), coverage: preview.coverage,
                                      context: draft?.context ?? context, draft: draft, sentTextContext: draft?.textContext)
         // Only replace runtime-owned fields. Drafts and other conversation fields may change while saving.
-        guard await saveSnapshot(applying: { snapshot in
+        guard await saveSnapshot(validating: {
+            isCurrent() && !Task.isCancelled && self.state.selectedSessionID == id && self.isRuntimeAvailable(runtimeID) &&
+            self.state.sessions.contains { $0.id == id && $0.segmentID == preview.source && $0.archivedAt == nil }
+        }, applying: { snapshot in
             guard let index = snapshot.sessions.firstIndex(where: { $0.id == id }) else { return }
             snapshot.sessions[index].beginHandoff(handoff, target: target, selection: selection, modelName: modelName,
                                                   directory: preview.directory, frozenSegments: segments)
+            if let continuation {
+                snapshot.sessions[index].workContinuation = WorkContinuation(materials: continuation, recipient: .init(sessionID: id, segmentID: handoff.id), runtimeID: runtimeID)
+            }
         }) else { return false }
 
         view.handoffPreviewToken = nil
@@ -1804,7 +1990,8 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
 
     public func updateHandoffContext(_ context: String, draft: SessionHandoffDraft? = nil, for id: UUID) async -> Bool {
         guard handoffBlockReason(for: id) == nil,
-              let old = state.sessions.first(where: { $0.id == id })?.handoff, !old.delivered,
+              let ref = state.sessions.first(where: { $0.id == id }), ref.workContinuation?.delivered != false,
+              let old = ref.handoff, !old.delivered,
               old.firstSubmissionID == nil else { return false }
         sessionOperations.insert(id)
         defer { endOperation(id) }
@@ -1831,7 +2018,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
     }
 
     public func canSwitchDraftAgent(for reference: SessionReference) -> Bool {
-        !reference.hasBoundRuntime && reference.archivedAt == nil && canReleaseDraftRuntime(reference.id) &&
+        reference.workContinuation?.delivered != false && !reference.hasBoundRuntime && reference.archivedAt == nil && canReleaseDraftRuntime(reference.id) &&
             availableRuntimeIDs.contains { $0 != reference.runtimeID }
     }
 
@@ -1841,7 +2028,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         guard initialized, !isOperating(on: id),
               isRuntimeAvailable(runtimeID),
               let reference = state.sessions.first(where: { $0.id == id && $0.archivedAt == nil }),
-              !reference.hasBoundRuntime, canReleaseDraftRuntime(id) else { return false }
+              reference.workContinuation?.delivered != false, !reference.hasBoundRuntime, canReleaseDraftRuntime(id) else { return false }
         if reference.runtimeID == runtimeID { return true }
         sessionOperations.insert(id)
         defer { endOperation(id) }
@@ -2411,6 +2598,11 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         view.controller.prepareSubmission = { [weak self, weak controller = view.controller] prompt, preservesDraft in
             guard let self, let controller, let i = self.state.sessions.firstIndex(where: { $0.id == id }), self.storageError == nil else { throw RuntimeFailure(.setup, String(localized: "工作台不可写。", bundle: #bundle)) }
             let opening = self.state.sessions[i]
+            if opening.workContinuation?.delivered == false {
+                guard self.presentations[id]?.continuationSubmissionID == prompt.id,
+                      opening.workContinuation?.submissionID == nil else { throw WorkContinuationError.busy }
+                self.state.sessions[i].workContinuation?.submissionID = prompt.id
+            }
             let instance = controller.runtimeInstanceID
             let submittedAt = self.clock.now()
             let originalDirectory = self.state.sessions[i].boundWorkingDirectory
@@ -2422,8 +2614,8 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
             if self.state.sessions[i].handoff?.delivered == false {
                 self.state.sessions[i].handoff?.firstSubmissionID = prompt.id
                 self.state.sessions[i].handoff?.lastSubmissionRejected = false
-                if let launchCleanupID { self.state.sessions[i].handoffCleanupID = launchCleanupID }
             }
+            if opening.awaitingFirstDelivery, let launchCleanupID { self.state.sessions[i].handoffCleanupID = launchCleanupID }
             self.state.sessions[i].submissions.append(.init(prompt, sentAt: submittedAt))
             if self.state.sessions[i].awaitsAutomaticTitle == true && originalTitleSubmissionID == nil {
                 self.state.sessions[i].automaticTitleSubmissionID = prompt.id
@@ -2438,6 +2630,7 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
                     self.state.sessions[index].submissions.removeAll { $0.id == prompt.id }
                     self.state.sessions[index].boundWorkingDirectory = originalDirectory
                     self.state.sessions[index].handoff = originalHandoff
+                    self.state.sessions[index].workContinuation = opening.workContinuation
                     self.state.sessions[index].automaticTitleSubmissionID = originalTitleSubmissionID
                     if self.state.sessions[index].handoffCleanupID == launchCleanupID {
                         self.state.sessions[index].handoffCleanupID = originalCleanupID
@@ -2461,15 +2654,20 @@ public struct WorkspaceRuntimeLaunch: Sendable, Equatable {
         view.controller.resolveSubmission = { [weak self] promptID, delivery in
             guard let self, let i = self.state.sessions.firstIndex(where: { $0.id == id }), let j = self.state.sessions[i].submissions.firstIndex(where: { $0.id == promptID }) else { return }
             let firstHandoff = self.state.sessions[i].handoff.flatMap { $0.firstSubmissionID == promptID ? $0 : nil }
-            if firstHandoff?.delivered == true { return }
+            let firstContinuation = self.state.sessions[i].workContinuation.flatMap { $0.submissionID == promptID ? $0 : nil }
+            if firstHandoff?.delivered == true || firstContinuation?.delivered == true { return }
+            let previous = self.state.sessions[i].submissions[j]
             self.state.sessions[i].submissions[j].delivery = delivery
             self.state.sessions[i].submissions[j].acknowledged = [.accepted, .queued, .handled].contains(delivery)
-            self.state.sessions[i].submissions[j].needsReview = delivery == .unknown
-            if firstHandoff != nil {
+            // synchronize may already have exposed this same unknown outcome for human review.
+            self.state.sessions[i].submissions[j].needsReview = delivery == .unknown &&
+                (previous.delivery != .unknown || previous.needsReview)
+            if firstHandoff != nil || firstContinuation != nil {
                 switch delivery {
                 case .accepted, .queued, .handled:
                     let targetModel = self.state.sessions[i].recordedTurns?.first?.model
                         ?? SessionTurnModel(self.presentations[id]?.controller.session)
+                    if firstContinuation != nil { self.state.sessions[i].workContinuation?.delivered = true }
                     self.state.sessions[i].handoff?.delivered = true
                     self.state.sessions[i].handoff?.targetModel = targetModel
                     if let handoff = self.state.sessions[i].handoff { self.presentations[id]?.activeHandoffMarker = Self.handoffMarker(handoff) }

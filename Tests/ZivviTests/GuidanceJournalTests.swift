@@ -51,8 +51,7 @@ import XCTest
     }
 
     func testUnknownAfterCommitRecoversOriginalAuthorAndTargetAfterRestartAndUninstall() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let root = try makeStoreFixtureDirectory()
         var f = try await Fixture(root: root)
         let fingerprint = try await f.store.planFingerprint(f.proposal, access: f.author)
         let hash = try XCTUnwrap(fingerprint)
@@ -95,8 +94,7 @@ import XCTest
     }
 
     func testSealedColdOperationWithoutReceiptFailsAndWrongIntentCannotConfirm() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let root = try makeStoreFixtureDirectory()
         let f = try await Fixture(root: root)
         let url = root.appendingPathComponent("guidance.json")
         let journal = GuidanceJournal(url: url)
@@ -120,8 +118,7 @@ import XCTest
     }
 
     func testEmptyReadThatPredatesRevocationCannotDiscardConcurrentCommit() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let root = try makeStoreFixtureDirectory()
         let f = try await Fixture(root: root)
         let savedHash = try await f.store.planFingerprint(f.proposal, access: f.author)
         let hash = try XCTUnwrap(savedHash)
@@ -151,8 +148,7 @@ import XCTest
     }
 
     func testChangedSourceAndOtherCommandFailInsideTransaction() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let root = try makeStoreFixtureDirectory()
         let f = try await Fixture(root: root)
         let original = try await f.store.planFingerprint(f.proposal, access: f.author)
         let hash = try XCTUnwrap(original)
@@ -170,8 +166,7 @@ import XCTest
     }
 
     func testDismissalSurvivesRefreshRestartAndSameSource() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let root = try makeStoreFixtureDirectory()
         let f = try await Fixture(root: root)
         let url = root.appendingPathComponent("guidance.json")
         let journal = GuidanceJournal(url: url)
@@ -196,8 +191,7 @@ import XCTest
     }
 
     func testDomainGuidanceUsesOriginalReceiptAfterLostResponseAndRejectsCompetingRevision() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let root = try makeStoreFixtureDirectory()
         let f = try await Fixture(root: root)
         guard case .committed = await f.store.submit(f.request(UUID()), access: f.user) else { return XCTFail() }
         let url = root.appendingPathComponent("guidance.json")
@@ -223,8 +217,7 @@ import XCTest
     }
 
     func testDirectedSendNeverStartsRuntimePreservesIdenticalDraftAndChecksAgainAfterSaving() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let root = try makeStoreFixtureDirectory()
         let store = try SwiftDataWorkspaceStore(url: root.appendingPathComponent("work.store"))
         let project = ProjectRecord(path: root.path)
         let session = SessionReference(projectID: project.id, runtimeID: "acp:fixture")

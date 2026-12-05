@@ -1,6 +1,286 @@
 {
   "sourceLanguage" : "zh-Hans",
   "strings" : {
+    "工作引用" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Work references"
+          }
+        }
+      }
+    },
+    "没有可用的接收智能体" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No receiving agent is available"
+          }
+        }
+      }
+    },
+    "工作概览已截断" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Work summary truncated"
+          }
+        }
+      }
+    },
+    "未登记候选" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No candidate registered"
+          }
+        }
+      }
+    },
+    "登记值已截断" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Registered value truncated"
+          }
+        }
+      }
+    },
+    "登记的候选（未核验）" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Registered candidate (unverified)"
+          }
+        }
+      }
+    },
+    "在新会话中接续" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Continue in a new conversation"
+          }
+        }
+      }
+    },
+    "在选中会话切换智能体接续" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switch agents in the selected conversation"
+          }
+        }
+      }
+    },
+    "审阅首次发送的任务上下文" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Review task context for the first message"
+          }
+        }
+      }
+    },
+    "审阅接续上下文" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Review continuation context"
+          }
+        }
+      }
+    },
+    "目的会话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Destination conversation"
+          }
+        }
+      }
+    },
+    "接收智能体" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Receiving agent"
+          }
+        }
+      }
+    },
+    "旧段的本地历史不完整。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The previous segment has incomplete local history."
+          }
+        }
+      }
+    },
+    "附上已提交的工作概览" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Include the saved work summary"
+          }
+        }
+      }
+    },
+    "附上摘录：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Include excerpt: %@"
+          }
+        }
+      }
+    },
+    "移除摘录：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove excerpt: %@"
+          }
+        }
+      }
+    },
+    "给接收智能体的附注（可选）" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Note for the receiving agent (optional)"
+          }
+        }
+      }
+    },
+    "移除接续上下文" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove continuation context"
+          }
+        }
+      }
+    },
+    "保存到会话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save to conversation"
+          }
+        }
+      }
+    },
+    "新的本地会话" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "New local conversation"
+          }
+        }
+      }
+    },
+    "会话不可用" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conversation unavailable"
+          }
+        }
+      }
+    },
+    "已核对 Git HEAD" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verified Git HEAD"
+          }
+        }
+      }
+    },
+    "此前选中的部分材料已变化，请重新选择。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some previously selected material changed. Review your choices again."
+          }
+        }
+      }
+    },
+    "项目目录" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Project directory"
+          }
+        }
+      }
+    },
+    "接续目录" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Continuation directory"
+          }
+        }
+      }
+    },
+    "历史来源不完整" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "History is partial"
+          }
+        }
+      }
+    },
+    "摘录已截断" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Excerpt truncated"
+          }
+        }
+      }
+    },
+    "仅显示已保存的部分历史。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Only the saved portion of history is shown."
+          }
+        }
+      }
+    },
     "普通会话的方案建议" : {
       "localizations" : {
         "en" : {

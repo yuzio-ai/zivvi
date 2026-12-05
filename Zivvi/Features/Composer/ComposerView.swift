@@ -186,7 +186,7 @@ struct ComposerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let reference, let handoff = reference.handoff, !handoff.delivered {
+            if let reference, reference.workContinuation?.delivered != false, let handoff = reference.handoff, !handoff.delivered {
                 let first = reference.submissions.first { $0.id == handoff.firstSubmissionID }
                 if first?.delivery != .unknown {
                     ComposerHandoffStatus(handoff: handoff, isSending: isSubmittingHandoff || first?.delivery == .pending,

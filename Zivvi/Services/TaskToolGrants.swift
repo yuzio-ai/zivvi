@@ -42,7 +42,7 @@ import OrchestrationCore
         for (sessionID, grant) in grants where grant.agent == agent { revoke(sessionID) }
     }
 
-    func endpoint(for reference: SessionReference, domain: any TaskWorkspace) -> ACPWorkToolsEndpoint? {
+    func endpoint(for reference: SessionReference, domain: any TaskWorkspace, directory: String? = nil) -> ACPWorkToolsEndpoint? {
         let sessionID = reference.id
         guard var grant = grants[sessionID], grant.server == nil, !grant.unavailable else { return nil }
         guard reference.segmentID == grant.segment.segmentID, reference.projectID == grant.target.projectID,
@@ -50,7 +50,7 @@ import OrchestrationCore
         let id = grant.id
         let access = WorkAccess(agent: grant.agent, segment: grant.segment, childID: nil, boundTo: grant.target)
         do {
-            let server = try TaskMCPServer(domain: domain, access: access) { [weak self] event in
+            let server = try TaskMCPServer(domain: domain, access: access, workingDirectory: directory) { [weak self] event in
                 Task { @MainActor in
                     guard self?.grants[sessionID]?.id == id else { return }
                     self?.grants[sessionID]?.events.insert(event)

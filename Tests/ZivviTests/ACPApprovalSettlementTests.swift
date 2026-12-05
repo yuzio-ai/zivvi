@@ -5,7 +5,7 @@ import XCTest
 @testable import ACPRuntimeAdapter
 
 final class ACPApprovalSettlementTests: XCTestCase {
-    func testApprovalLimitsSettleManagedRequestsWithoutClosingTheConnection() throws {
+    func testApprovalLimitsSettleManagedRequestsWithoutClosingTheConnection() async throws {
         let workspace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: workspace) }
@@ -28,7 +28,7 @@ final class ACPApprovalSettlementTests: XCTestCase {
             "protocolVersion": 1, "clientCapabilities": ["fs": ["writeTextFile": true]]
         ])
         transport.start()
-        let inbound = try incomingRequests(count: requests.count, from: client)
+        let inbound = try await incomingRequests(count: requests.count, from: client)
         let broker = ACPInteractionBroker(instanceID: UUID(), emit: { _ in })
         for permission in inbound.dropLast() { try broker.accept(permission) }
 
@@ -48,12 +48,12 @@ final class ACPApprovalSettlementTests: XCTestCase {
         XCTAssertFalse(client.rpc.isTransportEnding)
     }
 
-    func testExpiryContinuesWhenSDKCancelsTheFirstAlreadyDrainedRequest() throws {
+    func testExpiryContinuesWhenSDKCancelsTheFirstAlreadyDrainedRequest() async throws {
         let transport = try ApprovalTestTransport(requests: [Self.permission(.int(1)), Self.permission(.string("1"))])
         let client = ACPClient(transport: transport, managesIncomingRequests: true)
         defer { client.close() }
         transport.start()
-        let inbound = try incomingRequests(count: 2, from: client)
+        let inbound = try await incomingRequests(count: 2, from: client)
         let first = try XCTUnwrap(inbound.first?.managed)
         let start = Date(timeIntervalSince1970: 1_700_000_000)
         let broker = ACPInteractionBroker(instanceID: UUID(), emit: { event in
@@ -75,26 +75,26 @@ final class ACPApprovalSettlementTests: XCTestCase {
         XCTAssertFalse(client.rpc.isTransportEnding)
     }
 
-    func testProtectedWriteApprovalRejectsInPlaceByteChange() throws {
+    func testProtectedWriteApprovalRejectsInPlaceByteChange() async throws {
         let composed = Data("\u{00E9}".utf8)
         let decomposed = Data("e\u{0301}".utf8)
-        try checkProtectedWrite(initial: composed, expected: decomposed,
+        try await checkProtectedWrite(initial: composed, expected: decomposed,
                                 errorCode: ACPProtocol.ErrorCode.requestCancelled) { file in
             try overwriteInPlace(file, with: decomposed)
         }
     }
 
-    func testProtectedWriteApprovalRejectsFileCreatedAfterAnAbsentPreview() throws {
+    func testProtectedWriteApprovalRejectsFileCreatedAfterAnAbsentPreview() async throws {
         let localChange = Data("Created while waiting".utf8)
-        try checkProtectedWrite(initial: nil, expected: localChange,
+        try await checkProtectedWrite(initial: nil, expected: localChange,
                                 errorCode: ACPProtocol.ErrorCode.requestCancelled) { file in
             try localChange.write(to: file)
         }
     }
 
-    func testProtectedWriteApprovalAcceptsUnchangedFileOrAbsence() throws {
+    func testProtectedWriteApprovalAcceptsUnchangedFileOrAbsence() async throws {
         for initial in [Data("original".utf8), Data(), nil] {
-            try checkProtectedWrite(initial: initial, expected: Data("approved".utf8), errorCode: nil) { _ in }
+            try await checkProtectedWrite(initial: initial, expected: Data("approved".utf8), errorCode: nil) { _ in }
         }
     }
 
@@ -127,7 +127,7 @@ final class ACPApprovalSettlementTests: XCTestCase {
 
     private func checkProtectedWrite(
         initial: Data?, expected: Data, errorCode: Int?, change: (URL) throws -> Void
-    ) throws {
+    ) async throws {
         let workspace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: workspace) }
@@ -143,7 +143,8 @@ final class ACPApprovalSettlementTests: XCTestCase {
             "protocolVersion": 1, "clientCapabilities": ["fs": ["writeTextFile": true]]
         ])
         transport.start()
-        let request = try XCTUnwrap(incomingRequests(count: 1, from: client).first)
+        let inbound = try await incomingRequests(count: 1, from: client)
+        let request = try XCTUnwrap(inbound.first)
         let captured = ApprovalTestCapture()
         let broker = ACPInteractionBroker(instanceID: UUID(), emit: { event in
             if case .interaction(let interaction) = event { captured.record(interaction) }
@@ -185,14 +186,17 @@ final class ACPApprovalSettlementTests: XCTestCase {
         ]
     }
 
-    private func incomingRequests(count: Int, from client: ACPClient) throws -> [JSONRPCRequest] {
+    private func incomingRequests(count: Int, from client: ACPClient) async throws -> [JSONRPCRequest] {
         let deadline = Date().addingTimeInterval(3)
         var requests: [JSONRPCRequest] = []
         while requests.count < count && Date() < deadline {
-            requests.append(contentsOf: client.rpc.waitInbound(timeout: 0.05).messages.compactMap { message in
+            let batch = client.rpc.drainInbound()
+            requests.append(contentsOf: batch.messages.compactMap { message in
                 if case .request(let request) = message { return request }
                 return nil
             })
+            if batch.failure != nil || batch.ended { break }
+            if requests.count < count { try await Task.sleep(for: .milliseconds(2)) }
         }
         guard requests.count == count, requests.allSatisfy({ $0.managed != nil }) else {
             throw CocoaError(.fileReadCorruptFile)

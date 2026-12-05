@@ -4,6 +4,8 @@ import OrchestrationCore
 struct TaskExecutionRail: View {
     let model: TaskDashboardModel
     var openHistory: ((TaskHistoryDestination) -> Void)?
+    var continueWork: ((WorkContext, Bool) -> Void)?
+    var canSwitchForContinuation = false
     let task: WorkTask
     let project: String
     let sessions: [SessionReference]
@@ -118,8 +120,14 @@ struct TaskExecutionRail: View {
 
     @ViewBuilder private func actions(phase: WorkPhase?) -> some View {
         let items = TaskDashboardAction.suggestions(task: task, phase: phase)
-        if !items.isEmpty {
+        if !items.isEmpty || continueWork != nil {
             Menu {
+                if let continueWork {
+                    let target = WorkContext(projectID: task.projectID, taskID: task.id, phaseID: phase?.id)
+                    Button("在新会话中接续") { continueWork(target, false) }
+                    Button("在选中会话切换智能体接续") { continueWork(target, true) }.disabled(!canSwitchForContinuation)
+                    if !items.isEmpty { Divider() }
+                }
                 ForEach(items, id: \.self) { action in
                     Button(action.title) { act(.init(action, task: task, phase: phase)) }
                 }

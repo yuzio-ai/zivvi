@@ -1,6 +1,126 @@
 {
   "sourceLanguage" : "zh-Hans",
   "strings" : {
+    "工作概览已截断" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Work summary truncated"
+          }
+        }
+      }
+    },
+    "历史来源不完整" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "History is partial"
+          }
+        }
+      }
+    },
+    "摘录已截断" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Excerpt truncated"
+          }
+        }
+      }
+    },
+    "接续工作目录已变化或不可用。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The continuation directory changed or is unavailable."
+          }
+        }
+      }
+    },
+    "用户附注：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "User note: %@"
+          }
+        }
+      }
+    },
+    "接续目标或材料已变化，请重新审阅。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The work target or selected material changed. Review it again."
+          }
+        }
+      }
+    },
+    "接续目录：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Continuation directory: %@"
+          }
+        }
+      }
+    },
+    "接续目标或选中的历史已不可用。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The work target or selected history is unavailable."
+          }
+        }
+      }
+    },
+    "请先核对待处理的发送或会话操作。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resolve the pending message or conversation operation first."
+          }
+        }
+      }
+    },
+    "选中的接续材料过长，请减少摘录或附注。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The continuation material is too long. Shorten the note or select fewer excerpts."
+          }
+        }
+      }
+    },
+    "接续意图未能保存。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not save the continuation selection."
+          }
+        }
+      }
+    },
+    "登记的 Git 候选与目录 HEAD 未能核对，请检查后重新审阅。" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The registered Git candidate could not be matched to this directory’s HEAD. Check the checkout and review again."
+          }
+        }
+      }
+    },
     "仅显示已保存的部分历史。" : {
       "localizations" : {
         "en" : {

@@ -7,7 +7,7 @@ import XCTest
 
 @MainActor final class SemanticGuidanceTests: XCTestCase {
     @MainActor private struct Fixture {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root: URL
         let instance = UUID()
         let store: SwiftDataWorkspaceStore
         let journal: GuidanceJournal
@@ -15,7 +15,8 @@ import XCTest
         let channel: SemanticGuidanceChannel
         let session: SessionReference
 
-        init() async throws {
+        init(root: URL) async throws {
+            self.root = root
             let project = ProjectRecord(path: root.path)
             var session = SessionReference(projectID: project.id, runtimeID: "acp:fixture")
             session.runtimeSessionID = "synthetic-root"
@@ -54,8 +55,8 @@ import XCTest
     }
 
     func testChangedCommittedPlanSignalsTheExactSourceAndRetiresItsAvailableOffer() async throws {
-        let f = try await Fixture()
-        defer { f.channel.revoke(); try? FileManager.default.removeItem(at: f.root) }
+        let f = try await Fixture(root: makeStoreFixtureDirectory())
+        defer { f.channel.revoke() }
         f.channel.confirm(f.instance)
         let sources = try await f.channel.sources()
         let source = try XCTUnwrap(sources.first)
@@ -82,9 +83,7 @@ import XCTest
     }
 
     func testSourceChangesCloseOnlyTheMatchingActivePermitAndPreserveCommittedResults() async throws {
-        let f = try await Fixture()
-        let root = f.root
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let f = try await Fixture(root: makeStoreFixtureDirectory())
         defer { f.channel.revoke() }
         let old = try await f.arm()
         guard case let .create(ref, _, _, _) = old.item.action else { return XCTFail("Expected plan") }
@@ -129,8 +128,8 @@ import XCTest
     }
 
     func testExactSubmissionActivatesAndUnknownAfterSaveIsRecoveredWithoutSecondWrite() async throws {
-        let f = try await Fixture()
-        defer { f.channel.revoke(); try? FileManager.default.removeItem(at: f.root) }
+        let f = try await Fixture(root: makeStoreFixtureDirectory())
+        defer { f.channel.revoke() }
         do { _ = try await f.channel.sources(); XCTFail("Unconfirmed connection") } catch WorkRefusal.forbidden {}
         let entry = try await f.arm()
         let request = f.request(entry)
@@ -154,8 +153,8 @@ import XCTest
     }
 
     func testRevokedPermitWithConfirmedAbsentReceiptEndsFailed() async throws {
-        let f = try await Fixture()
-        defer { f.channel.revoke(); try? FileManager.default.removeItem(at: f.root) }
+        let f = try await Fixture(root: makeStoreFixtureDirectory())
+        defer { f.channel.revoke() }
         let entry = try await f.arm()
         f.channel.boundary(instance: f.instance, submission: entry.operationID, ended: false)
         await f.store.setTaskCheckpoint { if $0 == .beforeSave { throw POSIXError(.EIO) } }
@@ -169,8 +168,8 @@ import XCTest
     }
 
     func testSealedOperationWithUnqueryableProjectRemainsUnknown() async throws {
-        let f = try await Fixture()
-        defer { f.channel.revoke(); try? FileManager.default.removeItem(at: f.root) }
+        let f = try await Fixture(root: makeStoreFixtureDirectory())
+        defer { f.channel.revoke() }
         let entry = try await f.arm()
         var snapshot = try await f.store.load()
         snapshot.sessions = []
@@ -195,8 +194,8 @@ import XCTest
     }
 
     func testJournalWriteFailureAfterCommitStillReturnsDurableReceipt() async throws {
-        let f = try await Fixture()
-        defer { f.channel.revoke(); try? FileManager.default.removeItem(at: f.root) }
+        let f = try await Fixture(root: makeStoreFixtureDirectory())
+        defer { f.channel.revoke() }
         let entry = try await f.arm()
         f.channel.boundary(instance: f.instance, submission: entry.operationID, ended: false)
         let backup = f.root.appendingPathComponent("journal-copy")

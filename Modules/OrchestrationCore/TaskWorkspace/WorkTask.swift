@@ -145,6 +145,7 @@ public struct WorkTask: Codable, Equatable, Sendable, Identifiable {
 
 public struct WorkPhaseSnapshot: Sendable {
     public let revision: Int
+    public let planAuthor: WorkAuthor?
     public let taskState: WorkTaskState
     public let archived: Bool
     public let phase: WorkPhase
@@ -153,6 +154,7 @@ public struct WorkPhaseSnapshot: Sendable {
     public init?(_ task: WorkTask, phaseID: UUID) {
         guard let phase = task.phases.first(where: { $0.id == phaseID }) else { return nil }
         revision = task.revision
+        planAuthor = task.planAuthor(phaseID: phaseID)
         taskState = task.state
         archived = task.archived
         self.phase = phase

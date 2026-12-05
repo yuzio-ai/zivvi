@@ -260,6 +260,8 @@ struct ACPNewAgentVerification: Sendable {
         else { store = try await Task.detached { try SwiftDataWorkspaceStore(url: url) }.value }
         let workspace = WorkspaceController(store: store, validateWorktree: { project, path in
             await GitRepositoryInspector.isUsableWorktree(path, in: project)
+        }, inspectWorkHead: { directory in
+            await GitRepositoryInspector.headCommit(in: directory)
         }, verifyHandoffCleanup: { id in
             ACPHandoffCleanup(root: cleanupRoot, id: id).isConfirmed
         }, inspectRuntimeModels: { [self] runtimeID, model in
@@ -283,7 +285,9 @@ struct ACPNewAgentVerification: Sendable {
             let endpoint: ACPWorkToolsEndpoint?
             if launch.isWorkExecution, let domain = store as? any TaskWorkspace {
                 semanticGuidance.revoke(reference.id)
-                if taskTools.grants[reference.id] != nil { endpoint = taskTools.endpoint(for: reference, domain: domain) }
+                if taskTools.grants[reference.id] != nil {
+                    endpoint = taskTools.endpoint(for: reference, domain: domain, directory: launch.workingDirectory)
+                }
                 else if planSuggestionsEnabled(for: reference.runtimeID), let guided = domain as? any GuidedTaskWorkspace {
                     endpoint = semanticGuidance.endpoint(for: reference, domain: guided)
                 } else { endpoint = nil }

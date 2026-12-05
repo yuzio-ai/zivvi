@@ -27,8 +27,9 @@ final class TaskMCPTestClient {
 
     deinit {
         try? input.fileHandleForWriting.close()
-        if child.isRunning { child.terminate() }
-        child.waitUntilExit()
+        // The disposable test relay can outlive stdin EOF and SIGTERM while its socket is open.
+        // Foundation monitors child exit. Teardown must not wait synchronously on an XCTest executor.
+        if child.isRunning { _ = Darwin.kill(child.processIdentifier, SIGKILL) }
     }
 
     func send(_ method: String, _ params: [String: Any], id: Int?) throws {
@@ -84,7 +85,7 @@ private final class TaskMCPTestEvents: @unchecked Sendable {
 
 final class TaskMCPTests: XCTestCase {
     private struct Fixture {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root: URL
         let store: SwiftDataWorkspaceStore
         let target: WorkContext
         let access: WorkAccess
@@ -92,7 +93,8 @@ final class TaskMCPTests: XCTestCase {
         let client: TaskMCPTestClient
         let events = TaskMCPTestEvents()
 
-        init() async throws {
+        init(root: URL) async throws {
+            self.root = root
             store = try SwiftDataWorkspaceStore(url: root.appendingPathComponent("workspace.store"))
             let project = ProjectRecord(path: root.path)
             let session = SessionReference(projectID: project.id, runtimeID: "acp:test")
@@ -117,8 +119,8 @@ final class TaskMCPTests: XCTestCase {
     }
 
     func testDiscoverySkillAndPermissionGatesOnActualStdio() async throws {
-        let f = try await Fixture()
-        defer { f.server.revoke(); try? FileManager.default.removeItem(at: f.root) }
+        let f = try await Fixture(root: makeStoreFixtureDirectory())
+        defer { f.server.revoke() }
         XCTAssertEqual((try f.client.request("tools/list")["error"] as? [String: Any])?["code"] as? Int, -32002)
         try f.client.initialize()
         let listed = try XCTUnwrap((f.client.request("tools/list")["result"] as? [String: Any])?["tools"] as? [[String: Any]])
@@ -144,8 +146,8 @@ final class TaskMCPTests: XCTestCase {
     }
 
     func testPhaseGrantCanReportAndLinkWithoutReadingSiblingOrAssessingAcceptance() async throws {
-        let f = try await Fixture()
-        defer { f.server.revoke(); try? FileManager.default.removeItem(at: f.root) }
+        let f = try await Fixture(root: makeStoreFixtureDirectory())
+        defer { f.server.revoke() }
         try f.client.initialize()
         f.server.activate()
         let phaseID = UUID(), sibling = UUID()
@@ -194,8 +196,8 @@ final class TaskMCPTests: XCTestCase {
     }
 
     func testLegacyAndCurrentClientsRecoverTheSameCommittedReceipt() async throws {
-        let f = try await Fixture()
-        defer { f.server.revoke(); try? FileManager.default.removeItem(at: f.root) }
+        let f = try await Fixture(root: makeStoreFixtureDirectory())
+        defer { f.server.revoke() }
         try f.client.initialize(version: "2024-11-05")
         f.server.activate()
         let command = f.create
@@ -213,8 +215,8 @@ final class TaskMCPTests: XCTestCase {
     }
 
     func testBatchRevisionNegotiatesAnAvailableVersion() async throws {
-        let f = try await Fixture()
-        defer { f.server.revoke(); try? FileManager.default.removeItem(at: f.root) }
+        let f = try await Fixture(root: makeStoreFixtureDirectory())
+        defer { f.server.revoke() }
         let parameters: [String: Any] = ["protocolVersion": "2025-03-26", "capabilities": [String: Any](),
                                          "clientInfo": ["name": "batch-client", "version": "1"]]
         let result = try XCTUnwrap(f.client.request("initialize", parameters)["result"] as? [String: Any])
@@ -222,8 +224,8 @@ final class TaskMCPTests: XCTestCase {
     }
 
     func testRateLimitIsSharedAcrossConnectionsWithReservedReceiptQueries() async throws {
-        let f = try await Fixture()
-        defer { f.server.revoke(); try? FileManager.default.removeItem(at: f.root) }
+        let f = try await Fixture(root: makeStoreFixtureDirectory())
+        defer { f.server.revoke() }
         try f.client.initialize()
         f.server.activate()
         let command = f.create
@@ -254,8 +256,8 @@ final class TaskMCPTests: XCTestCase {
     }
 
     func testUnknownLostResponseAndConflictReturnOriginalScopedOutcome() async throws {
-        let f = try await Fixture()
-        defer { f.server.revoke(); try? FileManager.default.removeItem(at: f.root) }
+        let f = try await Fixture(root: makeStoreFixtureDirectory())
+        defer { f.server.revoke() }
         try f.client.initialize()
         f.server.activate()
         let command = f.create

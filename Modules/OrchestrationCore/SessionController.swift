@@ -525,13 +525,14 @@ public struct TranscriptToolSummary: Equatable {
     @discardableResult func send(_ prompt: UserPrompt, continuingAfter recovery: ApprovalTimeoutRecovery?,
               canSendRecovery: (@MainActor () async -> Bool)? = nil,
               canResumeAfterAuthentication: (@MainActor () -> Bool)? = nil,
-              guidanceCheck: (@MainActor () -> Bool)? = nil) async -> DeliveryState {
+              guidanceCheck: (@MainActor () -> Bool)? = nil,
+              continuationCheck: (@MainActor () async -> Bool)? = nil) async -> DeliveryState {
         guard acceptsInput, prompt.hasContent, let runtime,
               recovery == nil || approvalTimeoutRecovery == recovery else { return .rejected }
         let text = prompt.runtimeText
         let origin = runtime.instanceID
         regularPending = true
-        do { try await prepareSubmission?(prompt, recovery != nil || canResumeAfterAuthentication != nil || guidanceCheck != nil) }
+        do { try await prepareSubmission?(prompt, recovery != nil || canResumeAfterAuthentication != nil || guidanceCheck != nil || continuationCheck != nil) }
         catch {
             failure = .init(.setup, String(localized: "发送状态未能持久化，没有发送任务。请先修复本地存储。", bundle: #bundle))
             regularPending = false; onControlChanged?(); return .rejected
@@ -539,6 +540,15 @@ public struct TranscriptToolSummary: Equatable {
         if let recovery {
             let canSend = await canSendRecovery?() ?? true
             guard canSend, settledApprovalTimeout == recovery, instance == origin else {
+                if instance == origin { regularPending = false }
+                await resolveSubmission?(prompt.id, .rejected)
+                onControlChanged?()
+                return .rejected
+            }
+        }
+        if let continuationCheck {
+            let current = await continuationCheck()
+            guard current, !Task.isCancelled, instance == origin, connection == .connected else {
                 if instance == origin { regularPending = false }
                 await resolveSubmission?(prompt.id, .rejected)
                 onControlChanged?()

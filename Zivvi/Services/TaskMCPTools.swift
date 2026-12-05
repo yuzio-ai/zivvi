@@ -9,7 +9,7 @@ enum TaskToolEvent: Hashable, Sendable {
 /// Only these business operations cross the Agent boundary. The same field descriptions
 /// advertise the wire format and reject extra keys (including purported authority).
 enum TaskMCPTool: String, CaseIterable {
-    case skill = "task_management_skill", context = "task_context", get = "task_get"
+    case skill = "task_management_skill", context = "task_context", get = "task_get", history = "task_history"
     case outcome = "task_outcome", create = "task_create", start = "task_start"
     case pause = "task_pause", resume = "task_resume", complete = "task_complete"
     case link = "task_link", report = "task_report_execution", observe = "task_observe_execution"
@@ -27,7 +27,8 @@ enum TaskMCPTool: String, CaseIterable {
         case .approved: "Read the exact source and authorized task-create arguments for this user-confirmed turn."
         case .skill: "Read the built-in task-management skill when the user intends to manage tracked work."
         case .context: "Read the host-authorized target, source and committed revision before choosing an action."
-        case .get: "Read the committed task or scoped phase, including its plan, evidence and change history."
+        case .get: "Read the bounded, committed task snapshot or phase context with scoped reference tokens and revision."
+        case .history: "Read one linked message or turn excerpt using the token and revision returned by task_get."
         case .outcome: "Recover the original outcome after an unknown or lost response."
         case .create: "Create the authorized task. Optional phases contain stable IDs and plans. Supply linkPurpose to link the invoking history."
         case .start: "Start the explicitly targeted task or phase."
@@ -54,6 +55,7 @@ enum TaskMCPTool: String, CaseIterable {
         case .skill, .context, .sources, .approved: return .object([:], [:])
         case .propose: return .object(["messageID": .uuid, "fingerprint": .text], [:])
         case .get: return .object(["target": target], [:])
+        case .history: return .object(["target": target, "expectedRevision": .revision, "reference": .text], [:])
         case .outcome: return .object(["target": target, "operationID": .uuid], [:])
         case .create:
             required["plan"] = plan
@@ -79,7 +81,7 @@ enum TaskMCPTool: String, CaseIterable {
     }
 
     func call(_ args: [String: Any], domain: any TaskWorkspace, access: WorkAccess,
-              active: Bool, guidance: SemanticGuidanceChannel?, event: @Sendable (TaskToolEvent) -> Void) async throws -> [String: Any] {
+              active: Bool, guidance: SemanticGuidanceChannel?, directory: String?, event: @Sendable (TaskToolEvent) -> Void) async throws -> [String: Any] {
         guard input.accepts(args) else { throw WorkRefusal.invalidInput }
         if self == .skill {
             guard let url = Bundle.main.url(forResource: "SKILL", withExtension: "md",
@@ -106,34 +108,38 @@ enum TaskMCPTool: String, CaseIterable {
             }
         }
         let target: WorkContext = self == .context ? binding : try args.decode("target")
-        if self == .context || self == .get {
-            var content: [String: Any] = ["target": try Self.json(target)]
+        if self == .get || self == .history {
+            guard let snapshot = try await domain.continuitySnapshot(target, directory: directory, access: access) else {
+                throw WorkRefusal.missing
+            }
+            if self == .get {
+                let references = snapshot.references.map { ["token": $0.token, "label": $0.label, "unavailable": $0.unavailable] as [String: Any] }
+                var body: [String: Any] = ["title": snapshot.title, "text": snapshot.text, "references": references, "truncated": snapshot.truncated]
+                body["registeredCandidate"] = snapshot.candidate
+                return try Self.result(["target": Self.json(target), "revision": snapshot.revision,
+                                        target.phaseID == nil ? "task" : "phase": body])
+            }
+            let revision: Int = try args.decode("expectedRevision")
+            guard revision == snapshot.revision else { throw WorkContinuityError.stale(current: snapshot.revision) }
+            let token: String = try args.decode("reference")
+            guard let reference = snapshot.references.first(where: { $0.token == token }) else { throw WorkRefusal.forbidden }
+            guard let reader = domain as? any WorkContinuityReading else { throw WorkRefusal.historyUnavailable }
+            guard let excerpt = try await reader.continuityHistory(reference.anchor, target: target,
+                                                                   expectedRevision: revision, access: access) else {
+                throw WorkRefusal.historyUnavailable
+            }
+            return try Self.result(["target": Self.json(target), "revision": revision, "reference": token,
+                                    "excerpt": Self.json(excerpt)])
+        }
+        if self == .context {
             let revision: Int
             if target.phaseID != nil {
                 guard let phase = try await domain.phase(target, access: access) else { throw WorkRefusal.missing }
                 revision = phase.revision
-                if self == .get {
-                    content["phase"] = try Self.json(phase.phase)
-                    content["taskState"] = phase.taskState.rawValue
-                    content["archived"] = phase.archived
-                    content["changes"] = try Self.json(phase.changes)
-                    content["unavailable"] = try Self.json(phase.unavailable)
-                }
-            } else {
-                let task = try await domain.task(target, access: access)
-                revision = task?.revision ?? 0
-                if self == .get {
-                    guard let task else { throw WorkRefusal.missing }
-                    content["task"] = try Self.json(task)
-                }
-            }
-            content["revision"] = revision
-            if self == .context {
-                var source = ["sessionID": segment.sessionID.uuidString, "segmentID": segment.segmentID.uuidString]
-                source["childID"] = childID?.uuidString
-                content["source"] = source
-            }
-            return try Self.result(content)
+            } else { revision = try await domain.task(target, access: access)?.revision ?? 0 }
+            var source = ["sessionID": segment.sessionID.uuidString, "segmentID": segment.segmentID.uuidString]
+            source["childID"] = childID?.uuidString
+            return try Self.result(["target": Self.json(target), "revision": revision, "source": source])
         }
         let operationID: UUID = try args.decode("operationID")
         let outcome: WorkOutcome?
@@ -186,7 +192,7 @@ enum TaskMCPTool: String, CaseIterable {
         case .decision: return try .decide(args.decode("decision"))
         case .block: return try .block(id: args.decode("blockerID"), issue: args.decode("issue"))
         case .resolve: return try .resolve(args.decode("blockerID"))
-        case .skill, .context, .get, .outcome, .sources, .propose, .approved: throw WorkRefusal.invalidInput
+        case .skill, .context, .get, .history, .outcome, .sources, .propose, .approved: throw WorkRefusal.invalidInput
         }
     }
 

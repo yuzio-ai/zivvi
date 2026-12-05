@@ -52,7 +52,7 @@ struct WorkWitness {
     var execution: WorkExecutionState?
 }
 
-extension SwiftDataWorkspaceStore: GuidedTaskWorkspace {
+extension SwiftDataWorkspaceStore: GuidedTaskWorkspace, WorkContinuityReading {
     private func snapshot(in context: ModelContext) throws -> WorkspaceSnapshot {
         try context.fetch(FetchDescriptor<WorkspaceSchema.Library>()).first.map {
             try JSONDecoder().decode(WorkspaceSnapshot.self, from: $0.payload)
@@ -306,6 +306,51 @@ extension SwiftDataWorkspaceStore: GuidedTaskWorkspace {
         let fd = try lockWrites()
         defer { close(fd) }
         return try access.whileAuthorized { try read(target, access: access).flatMap { .init($0, phaseID: id) } }
+    }
+
+    /// Source membership, revision and the canonical record are checked in the same locked read.
+    public func continuityHistory(_ anchor: WorkAnchor, target: WorkContext, expectedRevision: Int,
+                                  access: WorkAccess) throws -> WorkContinuityExcerpt? {
+        let fd = try lockWrites()
+        defer { close(fd) }
+        return try access.whileAuthorized {
+            guard let task = try read(target, access: access) else { throw WorkRefusal.missing }
+            guard task.revision == expectedRevision else { throw WorkContinuityError.stale(current: task.revision) }
+            let facts: WorkFacts
+            if let phaseID = target.phaseID {
+                guard let phase = task.phases.first(where: { $0.id == phaseID }) else { throw WorkRefusal.missing }
+                facts = phase.facts
+            } else { facts = task.facts }
+            guard facts.links.contains(where: { $0.anchor == anchor }) ||
+                    facts.assessment?.evidence.contains(where: { $0.anchor == anchor }) == true ||
+                    facts.executions.contains(where: { $0.turn.map(WorkAnchor.turn) == anchor }) else {
+                throw WorkRefusal.forbidden
+            }
+            guard !task.unavailable.contains(anchor), let segment = anchor.segment else { return nil }
+            let context = modelContext()
+            let library = try snapshot(in: context)
+            guard library.sessions.contains(where: {
+                $0.projectID == target.projectID && $0.id == segment.sessionID && $0.historySegments.contains(segment)
+            }) else { return nil }
+            switch anchor {
+            case .message(let ref):
+                guard let message = try historyMessage(ref, in: context) else { return nil }
+                let partial = try historyIsPartial(segment, childID: ref.childID, in: context) || !message.missingFiles.isEmpty
+                if message.item.kind == .tool, let tool = message.item.tool {
+                    let output = tool.historicalOutput
+                    return .init(source: output.text, role: "runtime tool · " + tool.state.rawValue,
+                                 runtimeID: message.runtimeID, upstreamTruncated: output.truncated, partial: partial)
+                }
+                guard !message.item.text.isEmpty else { return nil }
+                return .init(source: message.item.text, role: message.item.kind.rawValue, runtimeID: message.runtimeID,
+                             delivery: message.delivery, partial: partial)
+            case .turn(let ref):
+                guard let turn = try historyTurn(ref, in: context) else { return nil }
+                return .init(source: "runtime turn · " + turn.record.status.rawValue,
+                             partial: try historyIsPartial(segment, childID: ref.childID, in: context))
+            default: return nil
+            }
+        }
     }
 
     public func tasks(access: WorkAccess) throws -> [WorkTask] {

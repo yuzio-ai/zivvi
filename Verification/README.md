@@ -128,3 +128,14 @@ Scripts/run-isolated-verify.sh -- bash -ec '
   Scripts/verify-task-transaction-crash.sh
 '
 ```
+
+### 工作连续性与最终验收
+
+以下两个分组只使用工程夹具和隔离数据。可选环境变量 `ZIVVI_SWIFTPM_CACHE` 指向本机已有的 Xcode SourcePackages，脚本会复制到本次独立 DerivedData。证据目录须使用新路径。
+
+```sh
+Scripts/run-isolated-verify.sh --label continuity-workbench --evidence-dir /tmp/zivvi-continuity-workbench -- Scripts/verify-task-continuity.sh workbench
+Scripts/run-isolated-verify.sh --label continuity-runtime --evidence-dir /tmp/zivvi-continuity-runtime -- Scripts/verify-task-continuity.sh runtime
+```
+
+工作台分组导出 xcresult 摘要和离屏附件，日志包含 `ZIVVI_CONTINUITY_SCALE` 和 `ZIVVI_HISTORY_SCALE` 的负载测量。Runtime 分组覆盖 ACP、接力与会话控制。真实推理、窗口交互、VoiceOver 和原生性能使用独立授权和记录。[完整验收矩阵与实测步骤](../docs/reports/task-workspace-acceptance.md)

@@ -175,10 +175,12 @@ final class CanonicalHistoryStoreTests: XCTestCase {
             XCTAssertEqual(located?.ordinal, last.ordinal)
             let metadata = try await reopened.load()
             XCTAssertEqual(metadata.revision, f.snapshot.revision)
+            let locateStart = clock.now
             let anchor = try await reopened.historyMessage(first)
+            let locateMS = milliseconds(since: locateStart)
             XCTAssertEqual(anchor?.item.text, body)
-            print(String(format: "ZIVVI_HISTORY_SCALE rows=%d tail=120 tail_ms=%.3f dirty=1 update_ms=%.3f revision=%lld",
-                         scale, pageMS, writeMS, metadata.revision))
+            print(String(format: "ZIVVI_HISTORY_SCALE rows=%d tail=120 tail_ms=%.3f dirty=1 update_ms=%.3f exact_ms=%.3f revision=%lld",
+                         scale, pageMS, writeMS, locateMS, metadata.revision))
         }
     }
 

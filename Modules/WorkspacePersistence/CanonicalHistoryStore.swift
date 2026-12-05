@@ -354,11 +354,20 @@ extension SwiftDataWorkspaceStore {
         let rows = try context.fetch(query)
         var messages = try rows.prefix(count).map(readMessage)
         if reverse { messages.reverse() }
+        let partial = try historyIsPartial(stream, in: context) || messages.contains(where: { !$0.missingFiles.isEmpty })
+        return HistoryPage(messages: messages, hasMore: rows.count > count, partial: partial)
+    }
+
+    func historyIsPartial(_ segment: HistorySegment, childID: UUID?, in context: ModelContext) throws -> Bool {
+        try historyIsPartial(streamKey(segment, childID), in: context)
+    }
+
+    private func historyIsPartial(_ stream: String, in context: ModelContext) throws -> Bool {
         let source = try context.fetch(FetchDescriptor<HistoryStreamEntity>(predicate: #Predicate { $0.key == stream })).first
         var incomplete = FetchDescriptor<HistoryTurnEntity>(predicate: #Predicate { $0.stream == stream && $0.incomplete == true })
         incomplete.fetchLimit = 1
         let hasUnsettledTurn = try !context.fetchIdentifiers(incomplete).isEmpty
-        return HistoryPage(messages: messages, hasMore: rows.count > count, partial: (source?.partial ?? true) || hasUnsettledTurn || messages.contains(where: { !$0.missingFiles.isEmpty }))
+        return (source?.partial ?? true) || hasUnsettledTurn
     }
 
     public func historyTurn(_ ref: HistoryTurnReference) throws -> HistoryTurn? {

@@ -1080,9 +1080,10 @@ enum GitRepositoryInspector {
         var data = Data()
     }
 
-    private static func runGit(_ args: [String], cwd: String) -> GitCommandOutput {
+    private static func runGit(_ args: [String], cwd: String, environment: [String: String]? = nil) -> GitCommandOutput {
         let process = Process()
         process.executableURL = gitExecutable
+        if let environment { process.environment = environment }
         process.arguments = ["--no-optional-locks", "-C", cwd] + args
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
@@ -1138,6 +1139,16 @@ enum GitWorktreeError: LocalizedError {
 }
 
 extension GitRepositoryInspector {
+    /// Read the commit of the reviewed directory. A dirty worktree can share this HEAD.
+    static func headCommit(in directory: String) async -> String? {
+        await Task.detached(priority: .utility) {
+            let result = runGit(["rev-parse", "--verify", "HEAD^{commit}"], cwd: directory,
+                                environment: ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") })
+            guard result.exitCode == 0 else { return nil }
+            return result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.value
+    }
+
     static func worktrees(in projectPath: String) async -> [GitWorktree]? {
         await Task.detached(priority: .utility) {
             guard let commonDirectory = gitPath("--git-common-dir", in: projectPath),
